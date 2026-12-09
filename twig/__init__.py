@@ -1,0 +1,69 @@
+"""Twig v2: a small, interpreted, gradually typed, functional language. See docs/SPEC.md.
+
+    import twig
+    twig.evaluate("let double = x => x * 2; double(21)")          # 42
+    twig.run("1 / 0")                                               # {"fault": {"code": "div_zero", ...}}
+    host = twig.demo_host()
+    plan = twig.evaluate('content.get({of: "a"})', host=host)
+    twig.execute(plan, host, caller="user")                         # {"content": "hello"}
+"""
+
+from .values import Fault, dumps
+from .syntax import parse, parse_type, ParseError, VERSION
+from .core import validate, CoreError
+from .eval import Budget, Ctx, Host
+from .encoding import encode, decode, pack
+from .host import MockHost, demo_host
+from . import plans as _plans
+
+__all__ = ["parse", "parse_type", "compile", "evaluate", "run", "execute", "encode", "decode", "pack", "dumps",
+           "Fault", "ParseError", "CoreError", "Budget", "Host", "MockHost", "demo_host", "VERSION"]
+
+
+def compile(src_or_core):  # noqa: A001
+    """Source text or a core -> a validated core."""
+    core = parse(src_or_core) if isinstance(src_or_core, str) else src_or_core
+    try:
+        validate(core)
+    except CoreError as e:
+        raise Fault("bad_core", str(e))
+    return core
+
+
+def evaluate(src_or_core, env=None, host=None, budget=None, ctx=None):
+    """Evaluate to a value (raises Fault, or ParseError for bad source). env: constants (plain JSON or values)."""
+    from .eval import ev
+    from .values import decode_json
+    core = compile(src_or_core)
+    cx = ctx or Ctx(host, budget)
+    env_chain = None
+    for k, v in (env or {}).items():
+        env_chain = (k, decode(v, cx.host) if _is_json(v) else v, env_chain)
+    try:
+        return ev(cx, core[2], env_chain)
+    except RecursionError:
+        raise Fault("depth", "evaluation nested too deeply")
+
+
+def _is_json(v):
+    return v is None or isinstance(v, (bool, int, float, str, list, dict))
+
+
+def run(src_or_core, env=None, host=None, budget=None):
+    """Never raises (but for a parse error): {"ok": encoded value} or {"fault": {code, message}}."""
+    try:
+        v = evaluate(src_or_core, env, host, budget)
+        return {"ok": encode(v)}
+    except Fault as e:
+        return {"fault": e.as_record()}
+
+
+def execute(plan, host, caller, budget=None, ctx=None):
+    """Execute a Plan against a host as `caller` (SPEC §11.3). Raises Fault on failure."""
+    cx = ctx or Ctx(host, budget)
+    if cx.host is not host:
+        cx.host = host
+    try:
+        return _plans.execute(cx, plan, caller)
+    except RecursionError:
+        raise Fault("depth", "plan nested too deeply")
