@@ -74,8 +74,6 @@ class Desugar:
             return self.fn(e, scope, under)
         if h == "call":
             return [x(a) for a in e[1:]]
-        if h == "method":
-            return [L("method", scope), x(e[1]), ["quote", e[2]]] + [x(a) for a in e[3:]]
         if h == "partial":
             return [L("bind", scope), x(e[1]), x(e[2])]
         if h in (".", "?."):

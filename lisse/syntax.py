@@ -468,8 +468,12 @@ class Parser:
                 self.i += 1
                 left = self.postfix(["call", t.value, left] + self.args(t.value, offset=1))
             else:
+                # x |> g(a, b) is g(x, a, b); x |> g is g(x)
                 rhs = self.boundary(lambda: self.postfix(self.primary()))
-                left = ["call", rhs, left]
+                if isinstance(rhs, list) and rhs and rhs[0] == "call":
+                    left = ["call", rhs[1], left] + rhs[2:]
+                else:
+                    left = ["call", rhs, left]
         return left
 
     def ternary(self):
@@ -568,11 +572,7 @@ class Parser:
                 if f.kind == "num":
                     e = [".", e, f.value]
                     continue
-                if self.at("(") and not self.tok.space:
-                    b = f.value if f.value in BUILTINS else None
-                    e = ["method", e, f.value] + self.args(b, offset=1)
-                else:
-                    e = [".", e, f.value]
+                e = [".", e, f.value]       # Lisse: no library methods; r.f(x) reads the field, then calls it
                 continue
             if t.value == "?.":
                 self.i += 1

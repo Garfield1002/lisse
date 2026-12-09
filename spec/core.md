@@ -126,7 +126,12 @@ Lisse does not guarantee termination and has no fuel. Time, memory, cancellation
 an evaluator offers a hook to stop an evaluation (`cancelled`), polled regularly. Hosts running untrusted programs
 must use it, and bound memory by other means.
 
-## 10. What the core does not have
+## 10. Surface notes that affect the core
+
+Field access `x.name` is `["get", x, ["quote", "name"]]`, so `x.name(a)` reads the field and calls it: there are
+no library methods (the user's decision). The pipeline `x |> f(a)` is `f(x, a)`, and `x |> f` is `f(x)`.
+
+## 11. What the core does not have
 
 Operators, field access, `@`, `do`, `??`, types, Plans and modules are not core forms: they are library functions
 and desugarings. The canonical AST is not normalised or optimised by desugaring.

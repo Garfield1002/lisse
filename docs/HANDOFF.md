@@ -7,9 +7,9 @@ staged plan.
 
 ## Where things are
 
-* Repo: `~/dev/twig-next`, branch `main`, local only (**no remote: don't add or push one without the user's approval;
+* Repo: `~/dev/lisse` (renamed from `~/dev/twig-next`), branch `main`, local only (**no remote: don't add or push one without the user's approval;
   publish nothing**). Independent of Grovy: don't modify `~/dev/grovy`.
-* `lisse/`: the new implementation. **Stage 1 done** (commit `6be22e5`): canonical core (`spec/core.md`),
+* `lisse/`: the new implementation. **Stage 1 done** (commits `6be22e5`..; two review rounds fixed): canonical core (`spec/core.md`),
   explicit-stack evaluator (`machine.py`: tail calls, deep recursion, no fuel, generator natives), library
   (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` is Twig's, unchanged).
 * `twig/`, `js/twig.js`, `conformance/`, `docs/SPEC.md`, `docs/PORTABILITY.md`: Twig 2, frozen as reference. They are
@@ -19,7 +19,7 @@ staged plan.
 
 ## Next
 
-1. The user's answers to LISSE-REPORT.md §6 (method syntax; fault messages; directory name).
+1. (Done) The user answered LISSE-REPORT.md §6: no library methods (`x.f(a)` reads field `f`; `x |> f(a)` is `f(x, a)`), fault messages not normative, directory renamed. Recorded in OPEN-QUESTIONS.md.
 2. Stage 2: type descriptors as values (`Int`, `List(T)`, record-shaped types, `Record`, `Union`, `Tag`, `Fn`,
    `nominal`, `refine`, `Lazy`), `check`/`conforms` natives (the machine already calls them for parameter and return
    contracts and `check` patterns), higher-order contracts, `sig` with dependent residual signatures, contracts at

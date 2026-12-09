@@ -35,9 +35,34 @@ def enc(v):
     return {"$opaque": type(v).__name__}
 
 
+def twig_source(src):
+    """Read a Twig 2 source: Twig's parser, with each library method call `x.f(a)` (Twig's sugar for the built-in
+    `f(x, a)`) turned into that call, then Lisse's desugaring. A test-harness bridge only: Lisse has no library
+    methods (the user's decision), and `twig/` goes away when the fixtures are rewritten in Lisse (stage 5)."""
+    import twig.syntax as T
+    from lisse.desugar import Desugar
+
+    def conv(e):
+        contexts = ("Option", "Result", "Known", "List", "Plan")    # Twig: a context's member, as in Lisse
+        if isinstance(e, list) and e and e[0] == "method" and e[2] in T.BUILTINS and e[1] not in contexts:
+            return ["call", e[2], conv(e[1])] + [conv(a) for a in e[3:]]
+        if isinstance(e, list) and e and e[0] == "method":
+            return ["call", [".", conv(e[1]), e[2]]] + [conv(a) for a in e[3:]]
+        if isinstance(e, list) and e and e[0] == "lit":
+            return e
+        if isinstance(e, list):
+            return [conv(a) if isinstance(a, list) else a for a in e]
+        return e
+    try:
+        tree = T.parse(src)
+    except T.ParseError as ex:
+        raise ParseError(ex.message, ex.line, ex.col)
+    return Desugar().expr(conv(tree[2]), frozenset(), None)
+
+
 def run(case):
     try:
-        ast = lisse.parse(case["src"])
+        ast = twig_source(case["src"])
     except ParseError as e:
         return ("parse_error", e.message)
     steps = [0]

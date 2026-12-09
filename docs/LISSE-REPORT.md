@@ -136,7 +136,7 @@ The spec lists these as open (§56) and says to document a choice rather than st
    by `sig` when their dependencies are bound. That single rule gives dependent contracts and dependent residual
    signatures; a contract that mentions a later parameter or itself is rejected when the function is built
    (forward/cyclic dependency), so evaluation order is always parameter order.
-7. **Method syntax** (§9, the one real ambiguity): the spec's own examples need both `M.flat_map(m, f)` (a field of a
+7. **Method syntax** — *superseded by the user's answer: no library methods; `x.name` is always a field, `x |> f(a)` is `f(x, a)`.* Original proposal (§9, the one real ambiguity): the spec's own examples need both `M.flat_map(m, f)` (a field of a
    dictionary) and `xs.reduce(...)` (a library function on a list). Rule: **`r.name(args)` on a record reads the
    field and calls it; on any other kind of value it calls the standard library's `name` with the receiver first.**
    Chosen by the receiver's kind, never by whether a field exists, so it is not a fallback. Canonically it is the
@@ -168,7 +168,7 @@ The spec lists these as open (§56) and says to document a choice rather than st
 15. **CLI and effects**: `lisse run f.lisse` evaluates and prints the value; if the value is a Plan it **does not**
    execute it unless `--execute` is given with a host. Execution is always intentional.
 
-## 6. Questions for you (recommendation first)
+## 6. Questions for you (answered 2026-12-09: no library methods; messages not normative; directory renamed to `~/dev/lisse`; see OPEN-QUESTIONS.md)
 
 1. **Method syntax** (decision 7). Recommend the receiver-kind rule above. Alternative: drop library methods
    (`xs |> map(f)` instead of `xs.map(f)`), so `.` only ever means "field". It is the simplest rule but loses

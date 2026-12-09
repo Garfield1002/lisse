@@ -5,7 +5,7 @@ embeddable language: see [`docs/LISSE-REPORT.md`](docs/LISSE-REPORT.md) and [`sp
 implementation is `lisse/` (`import lisse; lisse.evaluate(lisse.parse("let x = 20; x + 22"))`); what follows
 describes Twig 2 (`twig/`), kept as reference until Lisse covers it.
 
-# twig-next (Twig 2)
+# Twig 2 (reference)
 
 Twig v2: a small, interpreted, gradually typed, functional language. Pure evaluation is safe for untrusted code;
 effects are **descriptions** (Plans) that a host executes, authorizing every command.

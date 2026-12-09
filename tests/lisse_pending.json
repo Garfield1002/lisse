@@ -1,10 +1,8 @@
 {
  "let x: Int = \"s\"; x": "stage 2: types and contracts",
- "{b: 1, a: 2}.keys()": "decision 7: on a record, r.name(...) calls its field (no library methods on records)",
- "{a: 1}.get(\"a\")": "decision 7: on a record, r.name(...) calls its field (no library methods on records)",
- "{a: 1}.get(\"b\")": "decision 7: on a record, r.name(...) calls its field (no library methods on records)",
- "{map: 1}.map(x => x)": "decision 7: on a record, r.name(...) calls its field (no library methods on records)",
- "{f: x => x + 1}.f(1)": "decision 7: on a record, r.name(...) calls its field (no library methods on records)",
+ "{a: 1}.get(\"a\")": "user decision: no library methods; r.f(x) reads the field f",
+ "{a: 1}.get(\"b\")": "user decision: no library methods; r.f(x) reads the field f",
+ "{f: x => x + 1}.f(1)": "user decision: no library methods; r.f(x) reads the field f",
  "_ => _": "stage 5: value encoding",
  "strict 1 + 1": "later: static checking (strict) not offered yet",
  "let add = (a, b) => a + b; encode(add @ {a: 1} @ {b: 2}) == encode(add @ {b: 2} @ {a: 1})": "stage 5: value encoding",

@@ -251,19 +251,6 @@ def b_or_else(value, default):
     return value
 
 
-@native("method", "receiver name", rest=True)
-def b_method(receiver, name, args):
-    """receiver.name(args...): on a record (or anything with members), its field `name` called with args; on any
-    other kind of value, the standard library's `name` called with the receiver first."""
-    _str("method", name)
-    if type(receiver) is dict or hasattr(receiver, "member"):
-        return TailCall(index(receiver, name), args)
-    f = LIB.get(name)
-    if not isinstance(f, Native):
-        raise Fault("type", f"{describe(receiver)} has no method {quote(name)}")
-    return TailCall(f, [receiver] + args)
-
-
 # ---------------------------------------------------------------------------------------- functions and partials
 
 def params_of(f):

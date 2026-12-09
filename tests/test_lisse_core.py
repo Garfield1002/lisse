@@ -185,20 +185,24 @@ class Functions(unittest.TestCase):
         self.assertEqual(ev([["bind", ["bind", add, {"a": 1}], {"b": 2}]]), -1)
         self.assertEqual(ev([["bind", "sub", {"b": 1}], 5]), 4)                # natives too
 
-    def test_method(self):
-        self.assertEqual(ev(["method", ["list", 3, 1, 2], ["quote", "sort"]]), [1, 2, 3])
-        self.assertEqual(ev(["method", {"f": ["fn", ["x"], ["add", "x", 1]]}, ["quote", "f"], 1]), 2)
-        # on a record, always the field: a data record's `map` key never means the library's map
-        self.assertEqual(fault(["method", {"map": 1}, ["quote", "map"], ["fn", ["x"], "x"]]), "type")
-        self.assertEqual(fault(["method", {}, ["quote", "keys"]]), "no_field")
+    def test_dot_call_is_field_then_call(self):
+        self.assertEqual(ev(parse("let r = {f: x => x + 1}; r.f(1)")), 2)
+        self.assertEqual(fault(parse("{map: 1}.map(x => x)")), "type")       # a field, never the library's map
+        self.assertEqual(fault(parse("[3, 1].sort()")), "type")               # no library methods
+        self.assertEqual(ev(parse("[3, 1] |> sort")), [1, 3])
+
+    def test_pipe_inserts_the_first_argument(self):
+        self.assertEqual(ev(parse("let g = (a, b) => a - b; 10 |> g(3)")), 7)
+        self.assertEqual(ev(parse("[1, 2, 3] |> filter(_ > 1) |> map(_ * 10)")), [20, 30])
+        self.assertEqual(ev(parse("5 |> (x => x + 1)")), 6)
 
 
 SURFACE = [
     ("let x = 10; let x = x + 1; x", 11),
     ("let calculate = (let helper = x => x * 2; x => helper(x) + 1); calculate(20)", 41),
     ("let add = (a, b) => a + b; let increment = add @ {a: 1}; increment(10)", 11),
-    ("[1, 2, 3].map(_ * 2)", [2, 4, 6]),
-    ("let x = 10; [1].map(_ + x)", [11]),
+    ("[1, 2, 3] |> map(_ * 2)", [2, 4, 6]),
+    ("let x = 10; [1] |> map(_ + x)", [11]),
     ("let add = (a, b) => a - b; 1 + add(5, 3)", 3),         # a local `add` doesn't capture `+`
     ("let get = 0; {a: 1}.a + get", 1),                       # nor does a local `get` capture `.a`
     ("do { x <- some(5); y <- some(2); x + y }", "some(7)"),
@@ -232,7 +236,7 @@ class SurfaceAgreesWithCanonical(unittest.TestCase):
                 self.assertEqual(show(evaluate(json.loads(json.dumps(ast)))), want)   # round-trip unchanged
 
     def test_desugared_names_are_hygienic(self):
-        ast = parse("let x = 1; [2].map(_ + x)")
+        ast = parse("let x = 1; [2] |> map(_ + x)")
         text = json.dumps(ast)
         self.assertNotIn('"_"', text)
         self.assertIn('"%x', text)
