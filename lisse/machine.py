@@ -139,7 +139,8 @@ def fn_name(f):
         return f.name
     if isinstance(f, Partial):
         return fn_name(f.fn)
-    return "function"
+    name = getattr(f, "name", None)          # a host command
+    return name if type(name) is str else "function"
 
 
 def native_args(f, pos, named):

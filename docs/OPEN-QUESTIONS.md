@@ -22,6 +22,26 @@ Found while implementing stage 1 (taken, can be revisited):
   standard library) where `add` is shadowed. Hosts and modules may add names but not redefine library names.
 * ~~Record methods are gone with D7~~: superseded by the user's answer above (no library methods at all).
 
+Taken in stage 4 (plans and embedding; spec/effects.md, spec/embedding.md), can be revisited:
+
+* **Plan nodes** are Twig's (`pure invoke map bind all attempt check`); `all` runs left to right, sequentially.
+* **Commands are functions of one record** whose parameters are the input record's fields (so `@` binds fields,
+  checked at once); the input is checked when the plan is built and again when it runs. Namespaces are plain records
+  (D8): Twig's `$namespace` values are gone.
+* **Purity is structural**: command values carry no handler, the library has no `execute`; only the embedder's
+  `Runtime.execute` interprets plans.
+* **`authorize` is required** when making a `Host` (`allow_all` opts out explicitly). The spec's example shows
+  `Host()`; a forgotten authorizer meaning "allow everything" seemed the wrong default.
+* **Failure model**: a fault stops the plan, no rollback; `attempt` catches language and host faults alike (they are
+  told apart only by code); `cancelled` and `effects` (the embedder's limits) are fatal. The spec lists "separation
+  between language errors and host errors" as open (§56): **still open**.
+* **Execution context** is an opaque embedder object passed unchanged to `authorize` and every handler; Lisse code
+  can't see it.
+* **References are host-provided** (`ref`/`Ref` exist only when the host declares a domain), not standard library.
+* **Host boundary**: Twig's type-directed reading, ported; encoded values (`$tag`, ...) from a host are refused until
+  stage 5 brings decoding.
+* New fault codes: `no_command` (the executing host has no such command), `effects` (fatal), `failed`, `denied`.
+
 ## Twig 2
 
 ## Decided (2026-12-09)

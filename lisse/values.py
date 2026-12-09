@@ -11,8 +11,8 @@ SAFE = 2 ** 53 - 1
 MAX_FLOAT_INT = 2 ** 1024 - 2 ** 970
 QUOTE_MAX = 200
 
-# Faults that attempt() never catches: cancellation (from the embedder) and interpreter safety violations.
-FATAL = {"cancelled", "internal", "bad_core"}
+# Faults that attempt() never catches: the embedder's cancellation and effect limit, and interpreter safety violations.
+FATAL = {"cancelled", "effects", "internal", "bad_core"}
 
 
 class Fault(Exception):
@@ -105,6 +105,22 @@ class Partial:
 
 
 FUNCTIONS = (Closure, Native, Partial)
+
+
+class Plan:
+    """A description of a computation that may interact with the host (spec/effects.md). Immutable; building one
+    performs nothing. node is one of
+      ("pure", value)            ("invoke", command_name, args)   ("map", plan, f)    ("bind", plan, f)
+      ("all", [plan, ...])       ("attempt", plan)                ("check", type, plan, label)"""
+    KIND = "plan"
+    DESCRIBE = "Plan"
+    __slots__ = ("node",)
+
+    def __init__(self, node):
+        self.node = node
+
+    def __repr__(self):
+        return f"<plan {self.node[0]}>"
 
 
 def kind(v):

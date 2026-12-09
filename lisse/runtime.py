@@ -1,0 +1,152 @@
+"""The embedding API (spec/embedding.md).
+
+    from lisse import Runtime, Host
+
+    host = Host(authorize=lambda call: call.context == "alice")      # decides every actual invocation
+
+    @host.command("files.read", input="{path: Str}", output="Str")
+    def read(call):
+        return open(call.args["path"]).read()
+
+    rt = Runtime(host)
+    plan = rt.evaluate(rt.parse('do { t <- files.read({path: "notes.md"}); upper(t) }'))   # performs nothing
+    rt.inspect(plan)                         # {"known": [{"cmd": "files.read", ...}], "dynamic": True}
+    rt.execute(plan, context="alice")        # runs it: every invocation authorized for "alice"
+    await rt.execute_async(plan, context="alice")      # the same, for handlers that are coroutines
+
+Parsing, pure evaluation, inspection and execution are separate calls; only `execute` reaches a handler.
+Cancellation and limits are the embedder's: `poll` is called regularly during evaluation and execution and may raise
+`Fault("cancelled", ...)` (nothing in Lisse catches it); `max_effects` caps the invocations one execution performs
+(fault `effects`, also uncatchable). There is no fuel: without a poll, a non-terminating program runs forever.
+"""
+
+import inspect
+
+from .values import Fault
+from . import stdlib as S
+from . import types as T
+from .plans import steps, Invocation, from_host, to_host
+from .host import Host, HostCall
+
+
+class Runtime:
+    """host: a Host (or None: no commands). Its environment (namespaces, domain) is read once, here."""
+
+    def __init__(self, host=None, poll=None):
+        import lisse
+        if host is not None and not isinstance(host, Host):
+            raise TypeError("host must be a lisse.Host")
+        self.host = host
+        self.poll = poll
+        self._env = host.values() if host is not None else {}
+        self.machine = lisse.machine(self._env, poll)
+
+    # ----------------------------------------------------------------------------------------------- pure steps
+
+    def parse(self, src):
+        """Surface source -> canonical AST (raises lisse.ParseError)."""
+        import lisse
+        return lisse.parse(src)
+
+    def evaluate(self, program, values=None):
+        """Evaluate a canonical AST (or a {"lisse": 1, "expr": ...} envelope). Pure: a plan it produces is only a
+        description. values: extra free names (Lisse values)."""
+        import lisse
+        if isinstance(program, dict) and "lisse" in program:
+            try:
+                lisse.load_program(program)          # validates the envelope and the expression
+            except lisse.CoreError as ex:
+                raise Fault("bad_core", str(ex))
+            program = program["expr"]
+        return lisse.evaluate(program, values, self._env, self.poll)
+
+    def run(self, src, values=None):
+        """parse + evaluate."""
+        return self.evaluate(self.parse(src), values)
+
+    def call(self, fn, *args, **named):
+        """Apply a Lisse function value to arguments (Lisse values)."""
+        return self.machine.call(fn, list(args), named or None)
+
+    def inspect(self, plan):
+        """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything."""
+        return self.machine.call(S.LIB["effects"], [plan])
+
+    # ----------------------------------------------------------------------------------------------- execution
+
+    def execute(self, plan, context=None, max_effects=None):
+        """Run a plan for `context` (passed unchanged to authorize and every handler). Returns its result or raises
+        the Fault that stopped it. A handler that returns an awaitable needs execute_async."""
+        gen, budget = steps(self.machine, plan), [0, max_effects]
+        send, throw = None, None
+        while True:
+            req = _advance(gen, send, throw)
+            if not isinstance(req, Invocation):
+                return req.value
+            send = throw = None
+            try:
+                cmd, r = self._start(req, context, budget)
+                if inspect.isawaitable(r):
+                    if hasattr(r, "close"):
+                        r.close()
+                    raise Fault("internal", f"{req.name}'s handler is asynchronous: use execute_async")
+                send = self._finish(cmd, r)
+            except Fault as f:
+                throw = f
+
+    async def execute_async(self, plan, context=None, max_effects=None):
+        """execute, awaiting handlers that return awaitables (one invocation at a time, in plan order)."""
+        gen, budget = steps(self.machine, plan), [0, max_effects]
+        send, throw = None, None
+        while True:
+            req = _advance(gen, send, throw)
+            if not isinstance(req, Invocation):
+                return req.value
+            send = throw = None
+            try:
+                cmd, r = self._start(req, context, budget)
+                if inspect.isawaitable(r):
+                    try:
+                        r = await r
+                    except Fault:
+                        raise
+                    except Exception as ex:
+                        raise Fault("failed", f"{req.name} failed: {type(ex).__name__}: {ex}") from ex
+                send = self._finish(cmd, r)
+            except Fault as f:
+                throw = f
+
+    def _start(self, req, context, budget):
+        budget[0] += 1
+        if budget[1] is not None and budget[0] > budget[1]:
+            raise Fault("effects", f"the plan tried more than {budget[1]} invocations (the embedder's limit)")
+        if self.poll is not None:
+            self.poll()
+        cmd = self.host.command_named(req.name) if self.host is not None else None
+        if cmd is None:
+            raise Fault("no_command", f"this host has no command {req.name}")
+        # checked when the plan was built, and again here: a plan may come from elsewhere (a decoded encoding)
+        args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
+        return cmd, self.host.invoke(HostCall(req.name, to_host(args), context))
+
+    def _finish(self, cmd, r):
+        v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
+        return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
+
+
+class _Done:
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _advance(gen, send, throw):
+    try:
+        return gen.throw(throw) if throw is not None else gen.send(send)
+    except StopIteration as stop:
+        return _Done(stop.value)
+    except Fault:
+        raise
+    except Exception as ex:
+        raise Fault("internal", f"internal error ({type(ex).__name__}: {ex})") from ex

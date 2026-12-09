@@ -11,7 +11,7 @@ staged plan.
   publish nothing**). Independent of Grovy: don't modify `~/dev/grovy`.
 * `lisse/`: the new implementation. **Stage 1 done** (commits `6be22e5`..; two review rounds fixed): canonical core (`spec/core.md`),
   explicit-stack evaluator (`machine.py`: tail calls, deep recursion, no fuel, generator natives), library
-  (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` started as Twig's: no library methods, types in expressions, `if/then/else`, `letrec`). **Stage 2 done**: types.
+  (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` started as Twig's: no library methods, types in expressions, `if/then/else`, `letrec`). **Stages 2–4 done**: types, dictionaries, plans and embedding.
 * `twig/`, `js/twig.js`, `conformance/`, `docs/SPEC.md`, `docs/PORTABILITY.md`: Twig 2, frozen as reference. They are
   removed once `lisse/` covers them (stage 5).
 * Tests: `python3 -m unittest discover -s tests -t .` (Twig's 66 + Lisse's). `tests/test_lisse_fixtures.py` runs
@@ -29,7 +29,11 @@ staged plan.
    faults are `context`, which Lisse code can't raise); the prelude holds the derivations and the helpers. Two
    review rounds fixed (`3f91c99` and after). Surface limits now stated in spec/core.md §9 (do blocks ≤ 250
    statements; nesting 100). `as_dictionary` is a new public library name (do C checks C with it).
-4. Stage 4: Plans, host records of commands, mock executor, context propagation, output contracts, embedding API.
+4. (Done) Stage 4, plans and embedding (`spec/effects.md`, `spec/embedding.md`; `lisse/plans.py` commands, `effects`,
+   the executor and the host boundary codec; `lisse/host.py` Host/MockHost/refs; `lisse/runtime.py` Runtime): Twig's
+   34 plan fixtures run (31 pass; namespace-as-record, `sig` text and `encode` are pending with reasons). Decisions in
+   OPEN-QUESTIONS.md ("Taken in stage 4"). Not done here: encoding plans/continuations (stage 5), CLI (`lisse run`,
+   D15), Promise/Watch/Stream.
 5. Then stages 5–7 as in the report.
 
 ## Conventions the user asked for

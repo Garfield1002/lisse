@@ -33,7 +33,7 @@ class Type:
         subs = _subtypes(self)
         self.has_fn = ctor in ("Refine", "Lazy") or any(a.has_fn for a in subs)
         self.has_union = ctor == "Union" or any(a.has_union for a in subs)
-        self.plain = ctor not in ("Refine", "Lazy", "Fn") and all(a.plain for a in subs) and \
+        self.plain = ctor not in ("Refine", "Lazy", "Fn", "Plan") and all(a.plain for a in subs) and \
             (ctor != "Union" or not any(a.has_union for a in subs))
 
     def equal_parts(self, other):
@@ -265,6 +265,8 @@ def _pieces(t):
         return [c]
     if c in ("List", "Map", "Option", "Known", "Plan"):
         return [c + "<", a[0], ">"]
+    if c == "Ref":
+        return ["Ref"] if a[0] is None else ["Ref<" + a[0] + ">"]
     if c == "Result":
         return ["Result<", a[0], ", ", a[1], ">"]
     if c == "Nominal":
@@ -423,6 +425,8 @@ def plain_check(v, t, path=None):
             ok = any(plain_check(v, alt) is None for alt in a)
         elif c == "Nominal":
             ok = k == "branded" and same_nominal(v.type, t)
+        elif c == "Ref":
+            ok = ref_ok(v, t)
         else:
             raise Fault("internal", f"plain_check on {c}")
         if not ok:
@@ -603,7 +607,27 @@ def _check_body(value, t, ctx, path):
         if k != "branded" or not same_nominal(value.type, t):
             raise mismatch(ctx.label, t, value, path)
         return value
+    if c == "Plan":
+        if k != "plan":
+            raise mismatch(ctx.label, t, value, path)
+        if a[0].ctor == "Any":
+            return value
+        # a higher-order contract, like Fn: the result is checked when the plan runs
+        from .values import Plan
+        return Plan(("check", a[0], value, ctx.label + path_str(path)))
+    if c == "Ref":
+        if not ref_ok(value, t):
+            raise mismatch(ctx.label, t, value, path)
+        return value
     raise Fault("internal", f"check on {c}")
+
+
+def ref_ok(v, t):
+    """Ref<I>: a resource reference whose type is I or, by the host's declared metadata, implements I."""
+    if kind(v) != "ref":
+        return False
+    iface, implements = t.args
+    return iface is None or v.type == iface or iface in implements.get(v.type, ())
 
 
 def conforms_gen(value, type_):
@@ -728,5 +752,6 @@ def ctors(dicts):
         "Tag": TypeCtor("Tag", 1, 2, _tag, ["name", "T"]),
         "Fn": TypeCtor("Fn", 0, 2, _fn, ["params", "returns"]),
         "Lazy": TypeCtor("Lazy", 1, 1, _lazy, ["thunk"]),
+        "Plan": TypeCtor("Plan", 0, 1, _t("Plan", 1), ["T"], dicts.get("Plan")),
     }
     return out

@@ -1093,8 +1093,9 @@ def _type_ctor(p, t, args):
         return name
     if name == "Ref":
         a = args[0]
-        return ["Ref", a[1] if isinstance(a, list) and a[0] == "lit" else ("Any" if a == "Any" else p.err(
-            "Ref<...> takes an interface name (Ref<grovy:content>) or Any", t))]
+        if isinstance(a, list) and a[0] in ("lit", "expr") and isinstance(a[1], str):     # Ref<doc:file>, Ref<content>
+            return ["Ref", a[1]]
+        return ["Ref", "Any" if a == "Any" else p.err("Ref<...> takes an interface name (Ref<content>) or Any", t)]
     if name == "Fn":
         return ["Fn", [args[0]], args[1]]
     if name == "Callable":

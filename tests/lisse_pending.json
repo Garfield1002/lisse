@@ -11,5 +11,8 @@
  "sig(map)": "changed: sig gives type values (Twig gave text); comparable with stage 5's encoding",
  "let k = 3; let f = x => x + k; encode(f)": "stage 5: value encoding",
  "let k = 3; let unused = 9; encode(x => x + k)[\"$fn\"].env": "stage 5: value encoding",
- "context_of(some(1))": "stage 5: value encoding"
+ "context_of(some(1))": "stage 5: value encoding",
+ "content": "changed: a host namespace is a record of command functions (D8), not Twig's $namespace value",
+ "sig(session.send @ {session: \"t1\"})": "changed: sig gives type values (Twig gave text); comparable with stage 5's encoding",
+ "encode(session.send @ {session: \"t1\"})": "stage 5: value encoding"
 }

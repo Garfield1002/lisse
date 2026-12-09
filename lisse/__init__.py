@@ -9,9 +9,14 @@ from .values import Fault, dumps, loads
 from .core import prepare, load_program, free_vars, CoreError, VERSION
 from .machine import Machine, Env
 from . import stdlib as _stdlib
+from . import plans as _plans      # noqa: F401  (registers effects)
+from .syntax import ParseError
+from .host import Host, HostCall, MockHost, allow_all
+from .runtime import Runtime
 
 __all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",
-           "dumps", "loads", "free_vars", "standard_env"]
+           "dumps", "loads", "free_vars", "standard_env", "Runtime", "Host", "HostCall", "MockHost", "ParseError",
+           "allow_all"]
 
 
 def standard_env(host_values=None):

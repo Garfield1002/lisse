@@ -25,7 +25,7 @@ links) through the dictionary and flattens it with one final `map`. `operation(d
 operation, or the derived one (`map`, `product`, `apply`, `sequence`); a missing operation that can't be derived is
 the fault `context`.
 
-The standard dictionaries `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) are the type constructors of the
+The standard dictionaries `Option`, `Result`, `Known`, `List` and `Plan` (spec/effects.md) are the type constructors of the
 same name (spec/types.md §1): `Option.pure(1)`, `Option.flat_map(m, f)`. Their operations are native and complete.
 
 ## 2. Generic functions

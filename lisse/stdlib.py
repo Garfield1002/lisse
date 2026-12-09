@@ -7,8 +7,8 @@ generator yielding Call requests to the machine (see machine.py), so it never re
 import inspect
 import math
 
-from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, FUNCTIONS, describe, is_num, is_int,
-                     norm, equal, numstr, quote, SAFE)
+from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Plan, FUNCTIONS, describe, is_num,
+                     is_int, norm, equal, numstr, quote, SAFE)
 from .machine import Call, Eval, TailCall, Env, fn_name
 from .core import prepare
 
@@ -306,6 +306,10 @@ def b_bind(fn, values):
                 bound[p.name] = yield Call(CHECK, [bound[p.name], t, f"parameter {p.name}"])
                 checked.add(p.name)
             settled.add(p.name)
+    elif hasattr(base, "field_types"):          # a host command: its parameters are its input record's fields
+        types = base.field_types()
+        for k in sorted(values):
+            bound[k] = yield Call(CHECK, [bound[k], types[k], f"{base.name}: {k}"])
     elif isinstance(base, T.Contracted):
         names = [n for n, _ in base.params_of()]
         for k in sorted(values, key=names.index):
@@ -331,7 +335,8 @@ def b_compose(f, g):
 
 @native("attempt", "action")
 def b_attempt(action):
-    """attempt(() => e): ok(value), or err({code, message}) for a catchable fault. Plans: see plans.py."""
+    """attempt(() => e): ok(value), or err({code, message}) for a catchable fault. attempt(plan): a plan whose
+    failures, when it runs, become err(...) (Plan<Result>)."""
     hook = ATTEMPT_HOOKS.get(type(action))
     if hook is not None:
         return hook(action)
@@ -494,9 +499,44 @@ def register_dict(name, impls):
     return d
 
 
+def _plan_dict():
+    """Plan: each operation builds a node; nothing runs until a host executes the plan (spec/effects.md)."""
+    def pure(value):
+        return Plan(("pure", value))
+
+    def map_(m, f):
+        need(m, "Plan", "Plan.map")
+        return Plan(("map", m, _fn("Plan.map", f)))
+
+    def flat_map(m, f):
+        need(m, "Plan", "Plan.flat_map")
+        return Plan(("bind", m, _fn("Plan.flat_map", f)))
+
+    def product(a, b):
+        need(a, "Plan", "Plan.product")
+        need(b, "Plan", "Plan.product")
+        return Plan(("all", [a, b]))
+
+    def sequence(ms):
+        if type(ms) is not list:
+            raise Fault("type", f"Plan.sequence: expected a list of plans, got {describe(ms)}")
+        for m in ms:
+            need(m, "Plan", "Plan.sequence")
+        return Plan(("all", list(ms)))
+
+    def has(value):
+        return type(value) is Plan
+    return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "sequence": sequence, "has": has}
+
+
+_DICT_PARAMS["sequence"] = "ms"
+CONTEXT_OF.append(lambda v: "Plan" if type(v) is Plan else None)
+ATTEMPT_HOOKS[Plan] = lambda p: Plan(("attempt", p))      # attempt(plan): Plan<Result>, failures caught when run
+
 for _n in ("Option", "Result", "Known"):
     register_dict(_n, _tagged_dict(_n))
 register_dict("List", _list_dict())
+register_dict("Plan", _plan_dict())
 
 
 def dict_of(ctx, what):
@@ -1085,6 +1125,12 @@ def b_sig(fn):
             if name not in bound:
                 params.append({"name": name, "required": True, "type": t})
         returns = base.type.args[1]
+    elif hasattr(base, "field_types"):
+        types = base.field_types()
+        for name, req in params_of(base):
+            if name not in bound:
+                params.append({"name": name, "required": req, "type": types[name]})
+        returns = T.Type("Plan", [base.output])
     else:
         for name, req in params_of(base):
             if name not in bound:
