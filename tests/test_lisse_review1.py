@@ -77,9 +77,11 @@ class Review1(unittest.TestCase):
         lisse.prepare(["fn", ["b", {"name": "a", "default": "b"}], 1])
         lisse.prepare(["fn", [{"name": "a", "default": ["fn", ["b"], "b"]}, "b"], 1])   # inner b is its own
 
-    def test_8_version_must_be_the_integer_1(self):
-        for v in (True, 1.0):
+    def test_8_version_must_be_the_number_1(self):
+        # true is not 1. 1.0 is (stage 5: JSON and JavaScript can't tell them apart, and Lisse has one number 1)
+        for v in (True, "1", 2):
             self.assertRaises(CoreError, lisse.load_program, {"lisse": v, "expr": 1})
+        self.assertEqual(lisse.load_program({"lisse": 1.0, "expr": 1}), 1)
 
 
 class Review2(unittest.TestCase):

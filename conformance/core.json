@@ -32,7 +32,6 @@
   {"core": ["attempt", ["fn", [], ["div", 1, 0]]], "value": {"lisse": 1, "value": {"$tag": "err", "value": {"code": "div_zero", "message": "division by zero"}}}},
   {"core": ["attempt", ["fn", [], 5]], "value": {"lisse": 1, "value": {"$tag": "ok", "value": 5}}},
   {"core": ["letrec", {"f": ["fn", ["n"], ["if", ["eq", "n", 0], ["div", 1, 0], ["add", 1, ["f", ["sub", "n", 1]]]]]}, ["attempt", ["fn", [], ["f", 50000]]]], "value": {"lisse": 1, "value": {"$tag": "err", "value": {"code": "div_zero", "message": "division by zero"}}}},
-  {"core": ["letrec", {"go": ["fn", [], ["go"]]}, ["attempt", "go"]], "fault": "internal"},
   {"core": ["if", ["list"], 1, 0], "fault": "type"},
   {"core": ["if", null, 1, 0], "fault": "type"},
   {"core": ["match", ["fn", [], 1], [1, 0], [["quote", [1]], 0], ["_", 2]], "value": {"lisse": 1, "value": 2}},

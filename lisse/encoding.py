@@ -396,6 +396,15 @@ def _need(ok, msg):
         raise bad(msg)
 
 
+def _whole(v):
+    """An integer given as a JSON number: 1 and 1.0 are the same number (JSON and JS can't tell them apart)."""
+    if type(v) is int:
+        return v
+    if type(v) is float and v.is_integer():
+        return int(v)
+    return None
+
+
 def _str(s, what):
     _need(type(s) is str, f"{what} is a string")
     _need(not any(0xD800 <= ord(c) <= 0xDFFF for c in s), f"a lone surrogate in {what}")
@@ -494,7 +503,8 @@ class _Dec:
 
     def m_shared(self, x, v, vals, work):
         self.only(x, ["$shared"], "$shared")
-        _need(type(v) is int and 0 <= v < len(self.shared), "$shared names an entry of shared")
+        v = _whole(v)
+        _need(v is not None and 0 <= v < len(self.shared), "$shared names an entry of shared")
         if v in self.memo:
             vals.append(self.memo[v])
             return
@@ -741,7 +751,7 @@ class _Dec:
 def decode_gen(j, base, host_values=None, machine=None):
     _need(type(j) is dict and "value" in j and set(j) <= {"lisse", "value", "shared"},
           "an encoded value is {lisse: 1, value, shared?}")
-    _need(type(j.get("lisse")) is int and j["lisse"] == VERSION, f"unsupported value format version "
+    _need(_whole(j.get("lisse")) == VERSION, f"unsupported value format version "
                                                                   f"{str(j.get('lisse'))[:20]} (this is {VERSION})")
     shared = j.get("shared", [])
     _need(type(shared) is list, "shared is a list")

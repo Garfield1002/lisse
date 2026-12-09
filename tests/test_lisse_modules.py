@@ -137,10 +137,11 @@ class Resolution(unittest.TestCase):
         self.assertEqual(code(lambda: r.run("q")), "module")
 
     def test_envelopes(self):
-        r = rt({"m": {"lisse": 1, "module": {"x": 1}}, "bad": {"lisse": 2, "module": {}},
+        r = rt({"m": {"lisse": 1, "module": {"x": 1}}, "m2": {"lisse": 1.0, "module": {"x": 2}},
+                "bad3": {"lisse": True, "module": {}}, "bad": {"lisse": 2, "module": {}},
                 "bad2": {"lisse": 1, "module": ["fn"]}, "notrec": {"lisse": 1, "module": 5}})
-        self.assertEqual(r.run("m.x"), 1)
-        for n in ("bad", "bad2", "notrec"):
+        self.assertEqual(r.run("m.x + m2.x"), 3)          # 1.0 is 1 (JSON and JavaScript can't tell them apart)
+        for n in ("bad", "bad2", "bad3", "notrec"):
             with self.subTest(n=n):
                 self.assertEqual(code(lambda: r.load_module(n)), "module")
 
@@ -166,13 +167,13 @@ class Loaders(unittest.TestCase):
     def test_directory_loader(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "root", "a"))
-            with open(os.path.join(d, "root", "foo.lisse"), "w") as f:
+            with open(os.path.join(d, "root", "foo.lis"), "w") as f:
                 f.write(FOO)
-            with open(os.path.join(d, "root", "a", "b.lisse"), "w") as f:
+            with open(os.path.join(d, "root", "a", "b.lis"), "w") as f:
                 f.write("let x = 7;")
-            with open(os.path.join(d, "secret.lisse"), "w") as f:
+            with open(os.path.join(d, "secret.lis"), "w") as f:
                 f.write("let s = 1;")
-            os.symlink(os.path.join(d, "secret.lisse"), os.path.join(d, "root", "leak.lisse"))
+            os.symlink(os.path.join(d, "secret.lis"), os.path.join(d, "root", "leak.lis"))
             L = DirectoryLoader(os.path.join(d, "root"))
             self.assertEqual(L("foo"), FOO)
             self.assertEqual(L("a.b"), "let x = 7;")

@@ -59,6 +59,9 @@ Taken in stage 5 (modules and portability; spec/values.md, spec/modules.md), can
   (`DictLoader`, `DirectoryLoader`, any callable). Qualified names by literal paths with namespace records; a
   prefix conflict (`a` and `a.b` both modules) is an error rather than a shadowing rule; cycles refused; one load
   per runtime. New codes `module`, `bad_value` (embedder-level) and `unencodable` (catchable).
+* **Whole numbers in envelopes**: `"lisse": 1.0` and `{"$shared": 0.0}` are accepted (stage 1 refused `1.0`): JSON
+  and JavaScript can't tell them from `1` and `0`, and Lisse has one number 1. `true` is still refused.
+* **Source files are `.lis`** (the user's GROVY_PLAN.md), the prelude included.
 * **Open**: module versions and a package manifest; encoding modules by name instead of by their records.
 
 ## Twig 2
@@ -108,8 +111,7 @@ names resolve in the decoder's library.)
 
 ## Known gaps in the implementation
 
-* The JavaScript evaluator (`js/twig.js`) evaluates cores only; the spec gaps it exposed are in
-  [`PORTABILITY.md`](PORTABILITY.md), awaiting a spec revision.
+* (Twig) The old JavaScript evaluator is gone; Lisse's (`js/`) is complete, see [`PORTABILITY.md`](PORTABILITY.md).
 * Watch/Promise are specified, not implemented (`await` needs a host with promises).
 * `matches`, `glob`, `duration`, `bytes` from v1 not ported; no `to_text` printer.
 * No cancellation mechanism yet (the `cancelled` fault code is reserved and fatal).

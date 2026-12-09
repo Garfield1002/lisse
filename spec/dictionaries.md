@@ -18,7 +18,7 @@ A computational dictionary is an ordinary record of functions. Nothing registers
 
 An operation field that is `null` counts as absent; one that is not a function is the fault `context`.
 
-The derivations of `map`, `product` and `apply` (from `flat_map`) are written in Lisse (`lisse/prelude.lisse`);
+The derivations of `map`, `product` and `apply` (from `flat_map`) are written in Lisse (`lisse/prelude.lis`);
 `apply` from `product` + `map` and the derived `sequence` are native, so a dictionary whose `product` doesn't give
 pairs is the fault `context`. The derived `sequence` is linear: it accumulates a chain (`null`, then `[previous, x]`
 links) through the dictionary and flattens it with one final `map`. `operation(d, name)` gives a dictionary's

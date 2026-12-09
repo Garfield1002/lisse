@@ -1,0 +1,595 @@
+/* Plans (spec/effects.md): host commands as functions that build plans, inspection, and the executor.
+ * Port of lisse/plans.py (the reference): same names, same order of checks, same fault codes.
+ *
+ * Purity is structural. A `Command` value holds only a name and its declared types, never the host's handler, and the
+ * standard library has no way to run a plan, so evaluating Lisse code can't perform an effect. Only `execute` (called
+ * by the embedder, see runtime.js) interprets a plan, and every invocation goes through the host it is given.
+ *
+ * The executor is a loop over an explicit stack of plan frames, written as a generator that yields each invocation to
+ * a driver and receives its result (or has the fault thrown in). The sync and async drivers (runtime.js) share it.
+ * Continuations (`map`, `flat_map`) are pure Lisse functions, run by the machine one at a time.
+ *
+ * Host data (what a handler returns) is JSON-like JavaScript data: null, booleans, numbers, strings, arrays, and
+ * records as either a Map or a plain object; Tagged values and references are read too (see from_host).
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, Tagged, NOPAY, NONE, Plan, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
+  const { Call, TailCall, POLL_EVERY } = L.machine;
+  const S = L.stdlib;
+  const T = L.types;
+
+  // ------------------------------------------------------------------------------------------ JSON-like helpers
+  // Shared by plans, encoding, host, runtime and modules: a record from outside Lisse (host data, an encoding, a
+  // conformance file) is a Map or a plain object; a Lisse record is always a Map.
+
+  function is_plain(x) {
+    if (x === null || typeof x !== "object" || Array.isArray(x)) return false;
+    const p = Object.getPrototypeOf(x);
+    return p === Object.prototype || p === null;
+  }
+
+  function is_rec(x) { return x instanceof Map || is_plain(x); }
+
+  function rec_keys(x) { return x instanceof Map ? Array.from(x.keys()) : Object.keys(x); }
+
+  function rec_has(x, k) {
+    return x instanceof Map ? x.has(k) : Object.prototype.hasOwnProperty.call(x, k);
+  }
+
+  function rec_get(x, k) { return x instanceof Map ? x.get(k) : (rec_has(x, k) ? x[k] : undefined); }
+
+  function rec_size(x) { return x instanceof Map ? x.size : Object.keys(x).length; }
+
+  // Python's type(x).__name__, for messages about foreign JavaScript data
+  function js_type(x) {
+    if (x === null) return "null";
+    if (x === undefined) return "undefined";
+    if (typeof x === "object" || typeof x === "function") return (x.constructor && x.constructor.name) || typeof x;
+    return typeof x;
+  }
+
+  function is_thenable(x) {
+    return x !== null && (typeof x === "object" || typeof x === "function") && typeof x.then === "function";
+  }
+
+  // the standard library table, whatever stdlib.js keeps it in
+  function lib() { return L.stdlib.LIB; }
+  function lib_has(name) { const l = lib(); return l instanceof Map ? l.has(name) : Object.prototype.hasOwnProperty.call(l, name); }
+  function lib_get(name) { const l = lib(); return l instanceof Map ? l.get(name) : (lib_has(name) ? l[name] : undefined); }
+  function lib_set(name, v) { const l = lib(); if (l instanceof Map) l.set(name, v); else l[name] = v; }
+  function lib_names() { const l = lib(); return l instanceof Map ? Array.from(l.keys()) : Object.keys(l); }
+
+  // named arguments as a Map (the machine passes a Map, or nothing)
+  function named_map(named) {
+    if (named === null || named === undefined) return new Map();
+    if (named instanceof Map) return named;
+    return new Map(Object.entries(named));
+  }
+
+  const H = { is_plain, is_rec, rec_keys, rec_has, rec_get, rec_size, js_type, is_thenable, lib_has, lib_get, lib_set,
+    lib_names, named_map };
+
+  // ------------------------------------------------------------------------------------------------------ commands
+
+  /* A host command: a function of one record (its input) that returns the plan invoking it. Its parameters are the
+     input record's fields, so `@` binds them by name (checked against their declared types when bound). */
+  class Command {
+    constructor(name, input_, output) {
+      this.name = name;
+      this.input = input_;
+      this.output = output;
+    }
+
+    apply(machine, args, named) {
+      return new TailCall(INVOKE, [this, Array.from(args), named || new Map()]);
+    }
+
+    params_of() {
+      const [fields, opt] = this.input.args;
+      return rec_keys(fields).map(k => [k, !opt.has(k)]);
+    }
+
+    field_types() { return this.input.args[0]; }
+
+    toString() { return "<command " + this.name + ">"; }
+  }
+  Command.prototype.KIND = "function";
+
+  function* _invoke_gen(cmd, args, named) {
+    if (args.length > 1) throw new Fault("arity", `${cmd.name} takes one record (${args.length} arguments given)`);
+    const rec = args.length ? args[0] : new Map();
+    if (!(rec instanceof Map)) throw new Fault("type", `${cmd.name} takes a record, got ${describe(rec)}`);
+    named = named_map(named);
+    for (const k of rec.keys()) {
+      if (named.has(k)) throw new Fault("rebind", `${quote(k)} is already bound`);
+    }
+    const merged = new Map(named);
+    for (const [k, v] of rec) merged.set(k, v);
+    let full = new Map(Array.from(merged.keys()).sort(cp_compare).map(k => [k, merged.get(k)]));
+    full = yield new Call(T.CHECK, [full, cmd.input, `${cmd.name}: input`]);
+    return new Plan(["invoke", cmd.name, full]);
+  }
+
+  const INVOKE = new Native("invoke", [["command", true], ["args", true], ["named", true]], _invoke_gen, true);
+
+  // ---------------------------------------------------------------------------------------------------- inspection
+
+  /* {known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
+     dynamic is true when a continuation may add more (a flat_map: what it does depends on a result). */
+  function* b_effects(plan) {
+    if (!(plan instanceof Plan)) throw new Fault("type", `effects: expected a Plan, got ${describe(plan)}`);
+    const known = [];
+    let dynamic = false;
+    const work = [plan];
+    let n = 0;
+    while (work.length) {
+      const node = work.pop().node;
+      const h = node[0];
+      n += 1;
+      if (n % S.TICK_EVERY === 0) yield new Call(S._TICK, []);
+      if (h === "invoke") known.push(new Map([["cmd", node[1]], ["args", node[2]]]));
+      else if (h === "map" || h === "attempt") work.push(node[1]);
+      else if (h === "check") work.push(node[2]);
+      else if (h === "bind") {
+        dynamic = true;
+        work.push(node[1]);
+      } else if (h === "all") {
+        for (let i = node[1].length - 1; i >= 0; i--) work.push(node[1][i]);
+      }
+    }
+    return new Map([["known", known], ["dynamic", dynamic]]);
+  }
+
+  lib_set("effects", new Native("effects", [["plan", true]], b_effects, true));
+
+  // ------------------------------------------------------------------------------------------------------ executor
+
+  /* What the executor asks its driver to perform: one command invocation (input already checked). */
+  class Invocation {
+    constructor(name, args) {
+      this.name = name;
+      this.args = args;
+    }
+  }
+
+  /* Run a plan: yields Invocation requests; the driver sends back each result (already read and checked against the
+     command's output type) or throws its fault in. Returns the plan's result. A failure stops the plan at once (no
+     rollback, no later effect) unless an `attempt` node encloses it. */
+  function* steps(machine, plan) {
+    if (!(plan instanceof Plan)) throw new Fault("type", `execute: expected a Plan, got ${describe(plan)}`);
+    const stack = [];   // frames: ["map", f] ["bind", f] ["attempt"] ["check", T, label] ["all", plans, i, acc]
+    let p = plan, val = null, running = true;
+    const poll = machine.poll;
+    while (true) {
+      try {
+        while (true) {
+          machine.steps += 1;          // plan steps and continuation steps share the machine's poll counter
+          if (poll !== null && poll !== undefined && machine.steps % POLL_EVERY === 0) poll();
+          if (running) {
+            const node = p.node;
+            const h = node[0];
+            if (h === "pure") {
+              val = node[1];
+              running = false;
+            } else if (h === "invoke") {
+              val = yield new Invocation(node[1], node[2]);
+              running = false;
+            } else if (h === "map" || h === "bind") {
+              stack.push([h, node[2]]);
+              p = node[1];
+            } else if (h === "all") {
+              if (node[1].length) {
+                stack.push(["all", node[1], 1, []]);
+                p = node[1][0];
+              } else {
+                val = [];
+                running = false;
+              }
+            } else if (h === "attempt") {
+              stack.push(["attempt"]);
+              p = node[1];
+            } else if (h === "check") {
+              stack.push(["check", node[1], node[3]]);
+              p = node[2];
+            } else {
+              throw new Fault("internal", `unknown plan node ${h}`);
+            }
+            continue;
+          }
+          if (!stack.length) return val;
+          const fr = stack.pop();
+          const h = fr[0];
+          if (h === "map") {
+            val = machine.call(fr[1], [val]);
+          } else if (h === "bind") {
+            const q = machine.call(fr[1], [val]);
+            if (!(q instanceof Plan)) throw new Fault("context", `a Plan continuation gave ${describe(q)}, not a Plan`);
+            p = q;
+            running = true;
+          } else if (h === "all") {
+            fr[3].push(val);
+            if (fr[2] < fr[1].length) {
+              p = fr[1][fr[2]];
+              running = true;
+              fr[2] += 1;
+              stack.push(fr);
+            } else {
+              val = fr[3];
+            }
+          } else if (h === "attempt") {
+            val = new Tagged("ok", val);
+          } else {
+            val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"]);
+          }
+        }
+      } catch (fault) {
+        if (!(fault instanceof Fault)) throw fault;
+        if (fault.fatal) throw fault;
+        while (stack.length && stack[stack.length - 1][0] !== "attempt") stack.pop();
+        if (!stack.length) throw fault;
+        stack.pop();
+        val = new Tagged("err", fault.as_record());
+        running = false;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------- host boundary codec
+
+  const HOST_DEPTH = 256;   // a codec limit on host JSON nesting (fault `limit`), not a language limit
+  const ENCODED = ["$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract", "$plan", "$context",
+    "$namespace", "$ref", "$handle", "$type", "$brand"];
+  const _CLAIMS = { Known: ["Known"], Option: ["Option", "Null"], Result: ["Result"] };
+
+  /* A copy of a value for the host (a command's arguments, a result handed to the embedder): records, lists, tagged
+     values, references, branded values and plans are rebuilt, so host code mutating them can't change a Lisse value
+     or a plan. Functions and type values are passed as they are. Each shared part is copied once (sharing is kept),
+     iteratively, calling poll every POLL_EVERY parts. */
+  function to_host(v, poll) {
+    const RefValue = L.host.RefValue;
+    const memo = new Map(), vals = [];
+    let n = 0;
+    const work = [[true, v]];
+    while (work.length) {
+      const [enter, x] = work.pop();
+      if (enter) {
+        n += 1;
+        if (poll !== null && poll !== undefined && n % POLL_EVERY === 0) poll();
+        if (x instanceof RefValue) {
+          vals.push(new RefValue(x.type, x.ref));
+          continue;
+        }
+        const kids = _parts(x);
+        if (kids === null) vals.push(x);
+        else if (memo.has(x)) vals.push(memo.get(x));
+        else {
+          work.push([false, x]);
+          for (let i = kids.length - 1; i >= 0; i--) work.push([true, kids[i]]);
+        }
+        continue;
+      }
+      const k = _parts(x).length;
+      const parts = k ? vals.splice(vals.length - k, k) : [];
+      let c;
+      if (x instanceof Map) {
+        c = new Map();
+        let i = 0;
+        for (const key of x.keys()) c.set(key, parts[i++]);
+      } else if (Array.isArray(x)) c = parts;
+      else if (x instanceof Tagged) c = parts.length ? new Tagged(x.tag, parts[0]) : new Tagged(x.tag);
+      else if (x instanceof T.Branded) c = new T.Branded(x.type, parts[0]);
+      else if (x instanceof Plan) c = new Plan(parts);
+      memo.set(x, c);
+      vals.push(c);
+    }
+    return vals[0];
+  }
+
+  function _parts(x) {
+    if (x instanceof Map) return Array.from(x.values());
+    if (Array.isArray(x)) return x;
+    if (x instanceof Tagged) return x.value !== NOPAY ? [x.value] : [];
+    if (x instanceof T.Branded) return [x.value];
+    if (x instanceof Plan) return Array.from(x.node);   // its name, data, sub-plans, lists of plans
+    return null;
+  }
+
+  /* Host data -> a new Lisse value, read by the declared type t (Twig decision 2, spec §41): under Option<T> null is
+     none, under Known<T> {"$unknown": r} is unknown(r), under Result<T, E> {"$err": e} is err(e); the outer wrapper
+     is added (some, known, ok) otherwise. Plain JSON under Any stays plain (legacy forms are read). Nothing is
+     invented: JSON that could mean two things is the fault `arg` ("ambiguous"). Data that isn't Lisse data is the
+     fault `contract`. The result shares nothing with the host's data and is checked by the caller. */
+  function from_host(machine, j, t, where) {
+    const r = new _Reader(machine, where);
+    try {
+      return r.read(j, t, where, 0);
+    } catch (e) {
+      if (e instanceof RangeError && !(e instanceof Fault))
+        throw new Fault("limit", `${where}: host data nested too deeply for this host's stack`);
+      throw e;
+    }
+  }
+
+  const _BUSY = Object.freeze({ busy: true });
+
+  function _is_container(j) { return is_rec(j) || Array.isArray(j) || j instanceof Tagged; }
+
+  class _Reader {
+    constructor(machine, where) {
+      this.m = machine;
+      this.memo = new Map();      // container -> Map(type -> {v} | Fault | _BUSY): shared types read once per datum
+      this.forced = new Map();    // Lazy type -> its type
+      this.anymemo = new Map();   // container -> value read under Any
+    }
+
+    force(t) {
+      let ft = this.forced.get(t);
+      if (ft === undefined) {
+        ft = T.as_type(this.m.call(t.args[0], []));
+        this.forced.set(t, ft);
+      }
+      return ft;
+    }
+
+    read(j, t, where, d) {
+      if (d > HOST_DEPTH) throw new Fault("limit", `${where}: host data nested deeper than ${HOST_DEPTH}`);
+      if (!_is_container(j)) return this._read(j, t, where, d);
+      let byType = this.memo.get(j);
+      if (byType === undefined) {
+        byType = new Map();
+        this.memo.set(j, byType);
+      }
+      const hit = byType.get(t);
+      if (hit !== undefined) {
+        if (hit === _BUSY) throw new Fault("type", `${where}: a recursive type that makes no progress`);
+        if (hit instanceof Fault) throw hit;
+        return hit.v;
+      }
+      byType.set(t, _BUSY);
+      let v;
+      try {
+        v = this._read(j, t, where, d);
+      } catch (f) {
+        if (f instanceof Fault && !f.fatal) byType.set(t, f);
+        throw f;
+      }
+      byType.set(t, { v });
+      return v;
+    }
+
+    _read(j, t, where, d) {
+      const c = t.ctor;
+      if (c === "Lazy") return this.read(j, this.force(t), where, d + 1);
+      if (is_rec(j) && any_encoded(j)) {
+        throw new Fault("contract", `${where}: the host sent an encoded value ` +
+          `(${rec_keys(j).filter(k => ENCODED.includes(k)).join(", ")}); reading encodings from a host isn't supported yet`);
+      }
+      if (c === "Any") return this.any(j, where, d);
+      if (c === "Known") {
+        if (_legacy(j, "$unknown")) {
+          this.unambiguous(t.args[0], "Known", where);
+          return new Tagged("unknown", this.any(rec_get(j, "$unknown"), where, d + 1));
+        }
+        if (j instanceof Tagged) return this.tagged(j, where, d);
+        return new Tagged("known", this.read(j, t.args[0], where, d + 1));
+      }
+      if (c === "Option") {
+        if (j === null) {
+          this.unambiguous(t.args[0], "Option", where);
+          return NONE;
+        }
+        if (j instanceof Tagged) return this.tagged(j, where, d);
+        return new Tagged("some", this.read(j, t.args[0], where, d + 1));
+      }
+      if (c === "Result") {
+        if (_legacy(j, "$err")) {
+          this.unambiguous(t.args[0], "Result", where);
+          return new Tagged("err", this.read(rec_get(j, "$err"), t.args[1], where + ".error", d + 1));
+        }
+        if (j instanceof Tagged) return this.tagged(j, where, d);
+        return new Tagged("ok", this.read(j, t.args[0], where, d + 1));
+      }
+      if (c === "List" && Array.isArray(j)) return j.map((x, i) => this.read(x, t.args[0], `${where}[${i}]`, d + 1));
+      if (c === "Tuple" && Array.isArray(j) && j.length === t.args.length)
+        return j.map((x, i) => this.read(x, t.args[i], `${where}[${i}]`, d + 1));
+      if (c === "Map" && is_rec(j)) return this.record(j, () => t.args[0], where, d);
+      if (c === "Record" && is_rec(j)) {
+        const fields = t.args[0];
+        return this.record(j, k => (rec_has(fields, k) ? rec_get(fields, k) : T.ANY), where, d);
+      }
+      if (c === "Refine") return this.read(j, t.args[0], where, d + 1);
+      if (c === "Nominal") {
+        const v = this.read(j, t.args[1], where, d + 1);
+        try {                                   // the host declared it: branded once its representation checks
+          return this.m.call(T.BRAND, [t, v]);
+        } catch (f) {
+          if (f instanceof Fault && f.code === "contract")
+            throw new Fault("contract", `${where} (the host's fault): ${f.message}`);
+          throw f;
+        }
+      }
+      if (c === "Ref" && is_rec(j) && rec_size(j) === 2 && rec_has(j, "type") && rec_has(j, "ref"))
+        return _ref_from(rec_get(j, "type"), rec_get(j, "ref"), where);
+      if (c === "Union") {
+        const reads = [];
+        for (const alt of t.args) {
+          let v;
+          try {
+            v = this.read(j, alt, where, d + 1);
+          } catch (f) {
+            if (!(f instanceof Fault) || f.fatal || f.code === "limit" || f.ambiguous) throw f;
+            continue;
+          }
+          if (this.m.call(T.CONFORMS, [v, alt]) === true && !reads.some(w => _same(v, w))) reads.push(v);
+        }
+        if (reads.length > 1)
+          throw _ambiguous(`${where}: ambiguous: the host's data reads as more than one of ${T.type_str(t, 200)}`);
+        if (reads.length) return reads[0];
+      }
+      return this.any(j, where, d);                     // the contract says what's wrong with it
+    }
+
+    record(j, field_type, where, d) {
+      const out = new Map();
+      for (const k of _sorted_keys(j)) {
+        const key = _key(k, where);
+        if (out.has(key))
+          throw new Fault("contract", `${where}: two keys from the host are the same string once made ` +
+            "well-formed (lone surrogates)");
+        out.set(key, this.read(rec_get(j, k), field_type(k), `${where}.${key}`, d + 1));
+      }
+      return out;
+    }
+
+    /* A Tagged value from a host that speaks Lisse values: validated and copied, its payload read under Any. */
+    tagged(j, where, d) {
+      if (typeof j.tag !== "string" || !j.tag)
+        throw new Fault("contract", `${where}: a tagged value from the host needs a non-empty Str tag`);
+      if (j.value === NOPAY) return j.tag === "none" ? NONE : new Tagged(well_formed(j.tag));
+      return new Tagged(well_formed(j.tag), this.any(j.value, where + ".value", d + 1));
+    }
+
+    unambiguous(inner, outer, where) {
+      const hs = this.heads(inner);
+      if (_CLAIMS[outer].some(x => hs.has(x)))
+        throw _ambiguous(`${where}: ambiguous: untagged data can't tell ${outer}<${T.type_str(inner, 200)}>'s ` +
+          "outer variant from an inner one");
+    }
+
+    /* The constructors a type may stand for, looking through unions, refinements, nominal types and Lazy. */
+    heads(t) {
+      const out = new Set(), work = [t], seen = new Set();
+      while (work.length) {
+        const x = work.pop();
+        if (seen.has(x)) continue;
+        seen.add(x);
+        const c = x.ctor;
+        if (c === "Union") work.push(...x.args);
+        else if (c === "Refine") work.push(x.args[0]);
+        else if (c === "Nominal") work.push(x.args[1]);
+        else if (c === "Lazy") work.push(this.force(x));
+        else out.add(c);
+      }
+      return out;
+    }
+
+    /* Host data under Any: plain JSON stays plain, legacy forms are read, tagged values and refs are validated and
+       copied. Iterative; shared parts read once; cyclic data is the fault `contract`. */
+    any(j, where, d) {
+      const memo = this.anymemo, active = new Set(), vals = [];
+      const work = [[true, j, where, d]];
+      while (work.length) {
+        const [enter, x, w, dd] = work.pop();
+        if (!enter) {
+          const [kind_, n, extra] = w;
+          const parts = n ? vals.splice(vals.length - n, n) : [];
+          let v;
+          if (kind_ === "record") {
+            v = new Map();
+            extra.forEach((k, i) => v.set(k, parts[i]));
+          } else if (kind_ === "list") v = parts;
+          else v = n ? new Tagged(extra, parts[0]) : (extra === "none" ? NONE : new Tagged(extra));
+          memo.set(x, v);
+          active.delete(x);
+          vals.push(v);
+          continue;
+        }
+        if (dd > HOST_DEPTH) throw new Fault("limit", `${w}: host data nested deeper than ${HOST_DEPTH}`);
+        if (_is_container(x)) {
+          if (memo.has(x)) {
+            vals.push(memo.get(x));
+            continue;
+          }
+          if (active.has(x)) throw new Fault("contract", `${w}: the host returned cyclic data`);
+          active.add(x);
+          let kids, node;
+          if (x instanceof Tagged) {
+            if (typeof x.tag !== "string" || !x.tag)
+              throw new Fault("contract", `${w}: a tagged value from the host needs a non-empty Str tag`);
+            kids = x.value !== NOPAY ? [[x.value, w + ".value"]] : [];
+            node = ["tag", kids.length, well_formed(x.tag)];
+          } else if (Array.isArray(x)) {
+            kids = x.map((y, i) => [y, `${w}[${i}]`]);
+            node = ["list", kids.length, null];
+          } else if (any_encoded(x)) {
+            throw new Fault("contract", `${w}: the host sent an encoded value; reading encodings from a host ` +
+              "isn't supported yet");
+          } else if (_legacy(x, "$unknown") || _legacy(x, "$err")) {
+            const k = rec_keys(x)[0];
+            kids = [[rec_get(x, k), w]];
+            node = ["tag", 1, k === "$unknown" ? "unknown" : "err"];
+          } else {
+            const ks = _sorted_keys(x);
+            const keys = ks.map(k => _key(k, w));
+            if (new Set(keys).size !== keys.length)
+              throw new Fault("contract", `${w}: two keys from the host are the same string once made ` +
+                "well-formed (lone surrogates)");
+            kids = ks.map((k, i) => [rec_get(x, k), `${w}.${keys[i]}`]);
+            node = ["record", kids.length, keys];
+          }
+          work.push([false, x, node, dd]);
+          for (let i = kids.length - 1; i >= 0; i--) work.push([true, kids[i][0], kids[i][1], dd + 1]);
+          continue;
+        }
+        vals.push(this.scalar(x, w));
+      }
+      return vals[0];
+    }
+
+    scalar(j, where) {
+      if (j === null || j === true || j === false) return j;
+      if (typeof j === "string") return well_formed(j);
+      if (typeof j === "number") {
+        try {
+          return norm(j);
+        } catch (e) {
+          if (!(e instanceof Fault)) throw e;
+          throw new Fault("contract", `${where}: the host returned a number Lisse can't represent (${String(j)})`);
+        }
+      }
+      if (j instanceof L.host.RefValue) return _ref_from(j.type, j.ref, where);
+      throw new Fault("contract", `${where}: the host returned a JavaScript ${js_type(j)}, not Lisse data`);
+    }
+  }
+
+  function any_encoded(j) { return ENCODED.some(k => rec_has(j, k)); }
+
+  function _ambiguous(msg) {
+    const f = new Fault("arg", msg);
+    f.ambiguous = true;      // told apart by this mark, never by the message (which holds host-chosen names)
+    return f;
+  }
+
+  function _ref_from(type_, ref, where) {
+    if (typeof type_ !== "string" || !type_ || typeof ref !== "string")
+      throw new Fault("contract", `${where}: a reference from the host is {type: non-empty Str, ref: Str}`);
+    return new L.host.RefValue(well_formed(type_), well_formed(ref));
+  }
+
+  function _same(a, b) {
+    try {
+      return equal(a, b);
+    } catch (e) {
+      if (e instanceof Fault) return false;
+      throw e;
+    }
+  }
+
+  // Python: sorted(j.items(), key=_k): string keys in code-point order, a non-string key sorts as "" (stable)
+  function _sorted_keys(j) {
+    return rec_keys(j).sort((a, b) => cp_compare(typeof a === "string" ? a : "", typeof b === "string" ? b : ""));
+  }
+
+  function _key(k, where) {
+    if (typeof k !== "string")
+      throw new Fault("contract", `${where}: a record key from the host is a string, got ${js_type(k)}`);
+    return well_formed(k);
+  }
+
+  function _legacy(j, key) { return is_rec(j) && rec_size(j) === 1 && rec_has(j, key); }
+
+  L.plans = { Command, INVOKE, _invoke_gen, b_effects, Invocation, steps, HOST_DEPTH, ENCODED, to_host, _parts,
+    from_host, _Reader, any_encoded, _ambiguous, _ref_from, _same, _key, _legacy, H };
+})();

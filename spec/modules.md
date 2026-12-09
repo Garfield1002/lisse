@@ -5,7 +5,7 @@ Status: stage 5 (2026-12-09). Implemented by `lisse/modules.py` (resolution, loa
 
 ## 1. A module is a record
 
-A module's source (`NAME.lisse`) is a sequence of top-level `let` and `letrec` declarations, each ending with `;`,
+A module's source (`NAME.lis`) is a sequence of top-level `let` and `letrec` declarations, each ending with `;`,
 and nothing else. Its value is the **record of every name it binds at top level** (the last binding of a name
 wins). There are no export declarations and no visibility modifiers: all top-level bindings are public, and private
 helpers are expressed by lexical scope:
@@ -82,7 +82,7 @@ program runs, so `attempt` doesn't see them.
 ## 4. Loaders
 
 * `lisse.DictLoader({name: source_or_envelope})`.
-* `lisse.DirectoryLoader(root)`: `a.b` is `root/a/b.lisse`. Only names made of identifiers are looked up (so a name
+* `lisse.DirectoryLoader(root)`: `a.b` is `root/a/b.lis`. Only names made of identifiers are looked up (so a name
   can't be a path), and a file that resolves outside `root` (a link) is refused.
 * Any callable: a host may serve registered plugin modules, a package store, ...
 

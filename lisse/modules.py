@@ -10,7 +10,7 @@ import os
 import re
 
 from .values import Fault
-from .core import Global, prepare, CoreError, VERSION
+from .core import Global, prepare, CoreError, VERSION, is_version
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -40,7 +40,7 @@ class DictLoader:
 
 
 class DirectoryLoader:
-    """Modules from a directory: `a.b` is ROOT/a/b.lisse. Only names made of identifiers are looked up, and a file
+    """Modules from a directory: `a.b` is ROOT/a/b.lis. Only names made of identifiers are looked up, and a file
     that resolves (through links) outside ROOT is refused: a program can't name a path."""
 
     def __init__(self, root):
@@ -49,7 +49,7 @@ class DirectoryLoader:
     def __call__(self, name):
         if not valid_name(name):
             return None
-        path = os.path.join(self.root, *name.split(".")) + ".lisse"
+        path = os.path.join(self.root, *name.split(".")) + ".lis"
         real = os.path.realpath(path)
         if os.path.commonpath([real, self.root]) != self.root or not os.path.isfile(real):
             return None
@@ -137,7 +137,7 @@ class Modules:
             except ParseError as ex:
                 raise module_fault(f"module {name}: {ex.line}:{ex.col}: {ex.message}")
         else:
-            if set(src) != {"lisse", "module"} or type(src["lisse"]) is not int or src["lisse"] != VERSION:
+            if set(src) != {"lisse", "module"} or not is_version(src["lisse"]):
                 raise module_fault(f"module {name}: a module envelope is {{\"lisse\": {VERSION}, \"module\": E}}")
             ast = src["module"]
         try:

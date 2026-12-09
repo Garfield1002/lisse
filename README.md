@@ -1,49 +1,48 @@
-# Lisse (formerly Twig 2)
+# Lisse
 
-**Lisse — a functional language for seamless composition.** Twig 2 is being rebuilt as Lisse, an independent,
-embeddable language: see [`docs/LISSE-REPORT.md`](docs/LISSE-REPORT.md) and [`spec/core.md`](spec/core.md). The new
-implementation is `lisse/` (`import lisse; lisse.evaluate(lisse.parse("let x = 20; x + 22"))`); what follows
-describes Twig 2 (`twig/`), kept as reference until Lisse covers it.
+**A functional language for seamless composition.** Small, embeddable, pure by default: programs compute values,
+and effects are **plans** (descriptions) that the embedding host executes, authorizing every command. Types are
+values, contracts are checked at runtime, computational dictionaries (Option, Result, List, Plan, your own) drive
+`do` blocks, and every value — closures included — has a portable JSON encoding.
 
-# Twig 2 (reference)
+Two implementations agree on one canonical JSON AST: Python (`lisse/`, with the surface parser) and JavaScript
+(`js/`, canonical ASTs). Python standard library only; no build step; no dependencies. Independent of any
+application.
 
-Twig v2: a small, interpreted, gradually typed, functional language. Pure evaluation is safe for untrusted code;
-effects are **descriptions** (Plans) that a host executes, authorizing every command.
+```python
+import lisse
+from lisse import Host, Runtime
 
-*Rich semantics. Pragmatic typing. Composable effects. Explicit authority.*
+host = Host(authorize=lambda call: call.context == "alice")
 
-Status: Phase 0 (specification) plus a Python vertical slice through phases 1–4. Independent of Grovy; nothing
-here is integrated. Python standard library only, no build step.
+@host.command("files.read", input="{path: Str}", output="Str")
+def read(call):
+    return open(call.args["path"]).read()
+
+rt = Runtime(host)
+plan = rt.run('do { t <- files.read({path: "notes.md"}); <- Plan.pure(upper(t)) }')   # performs nothing
+rt.inspect(plan)                         # the invocations it shows
+rt.execute(plan, context="alice")        # runs it, every invocation authorized
+rt.encode(plan)                          # portable JSON (spec/values.md)
+```
 
 ```sh
-python3 -m twig                       # REPL (:help); -e 'EXPR' for one expression
-python3 -m unittest discover -s tests -t .
-```
-
-```
-twig> let add = (a, b: Int) => a + b
-twig> sig(add @ {a: 1})
-{params: [{name: "b", type: "Int", required: true}], returns: "Any"}
-twig> do { x <- some(5); some(x) }               // a plain final expression is lifted: nested
-some(some(5))
-twig> do { x <- some(5); <- some(x) }            // `<-` continues in the same context
-some(5)
-twig> let copy = (s, d) => do { r <- content.get({of: s}); <- content.new({of: d, from: r.content}) }
-twig> effects(copy("a", "c"))                    // inspecting performs nothing
-{known: [{cmd: "content.get", args: {of: "a"}}], dynamic: true}
-twig> :run copy("a", "c")                        // the host executes and authorizes
-{version: "1"}
-twig> :as agent (session.send @ {session: "t1"})({text: "hi"})
-fault denied: agent may not run session.send
+python3 -m unittest discover -s tests -t .     # Python, the conformance suite, JS (when node is installed)
+node js/check.js                               # the conformance suite through JavaScript
+python3 tools/conformance.py --update          # refreeze conformance results from Python (review the diff)
 ```
 
 | | |
 |---|---|
-| [`docs/SPEC.md`](docs/SPEC.md) | the language: values, types, syntax, core, semantics, interfaces, `do`, plans, host, security, limits, serialization, laws, worked examples |
-| [`docs/OPEN-QUESTIONS.md`](docs/OPEN-QUESTIONS.md) | provisional decisions and contradictions awaiting review |
-| [`docs/NOTES.md`](docs/NOTES.md) | implementation notes: layout, what came from v1, how fuel is charged |
-| [`docs/HANDOFF.md`](docs/HANDOFF.md) | where the work stands and what comes next (start here) |
-| [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) | the brief's acceptance examples and where each is demonstrated |
-| [`docs/PORTABILITY.md`](docs/PORTABILITY.md) | what the JS evaluator needed beyond the spec (input for the next spec revision), incl. the fuel schedule |
-| `js/twig.js`, `js/check.js` | the JavaScript evaluator (cores only; `node js/check.js` runs the fixtures) |
-| `conformance/*.json` | language fixtures, shared with the future JavaScript evaluator |
+| [`spec/core.md`](spec/core.md) | the canonical core: forms, scope, evaluation, faults |
+| [`spec/types.md`](spec/types.md) | types as values, contracts, refinement, nominal and recursive types |
+| [`spec/dictionaries.md`](spec/dictionaries.md) | computational dictionaries, `do` |
+| [`spec/effects.md`](spec/effects.md), [`spec/embedding.md`](spec/embedding.md) | plans, commands, execution, the host API |
+| [`spec/values.md`](spec/values.md) | the runtime value encoding (closures, graphs, types, plans) |
+| [`spec/modules.md`](spec/modules.md) | modules: records of bindings, host-controlled loading |
+| [`docs/PORTABILITY.md`](docs/PORTABILITY.md) | Python and JavaScript: what is the same, what differs |
+| [`docs/OPEN-QUESTIONS.md`](docs/OPEN-QUESTIONS.md) | decisions taken, and those still open |
+| [`docs/HANDOFF.md`](docs/HANDOFF.md) | where the work stands (start here) |
+| [`docs/LISSE-REPORT.md`](docs/LISSE-REPORT.md) | the phase 0 report (history: Lisse grew out of Twig 2, tag `twig2-reference`) |
+| `conformance/*.json` | the cross-runtime suite: sources, canonical ASTs, frozen results |
+| [`js/README.md`](js/README.md) | the JavaScript implementation |

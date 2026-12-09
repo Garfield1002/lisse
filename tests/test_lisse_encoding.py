@@ -178,6 +178,17 @@ class Malformed(unittest.TestCase):
         self.bad({"lisse": 1, "value": {"$shared": 0}, "shared": [[{"$shared": 0}]]})
         self.bad({"lisse": 1, "value": {"$shared": 0}, "shared": [{"$shared": 1}, {"$shared": 0}]})
 
+    def test_whole_numbers_may_be_written_as_floats(self):
+        # JSON (and JavaScript) can't tell 0 from 0.0: both runtimes read either
+        v = self.rt.decode({"lisse": 1.0, "value": {"$shared": 0.0}, "shared": [[1]]})
+        self.assertEqual(v, [1])
+        self.bad({"lisse": 1, "value": {"$shared": 0.5}, "shared": [[1]]})
+        self.bad({"lisse": 1.5, "value": 1})
+        self.bad({"lisse": True, "value": 1})
+        self.assertEqual(lisse.evaluate(lisse.load_program({"lisse": 1.0, "expr": 7})), 7)
+        with self.assertRaises(lisse.CoreError):
+            lisse.load_program({"lisse": True, "expr": 7})
+
     def test_a_cycle_through_a_closure_is_fine(self):
         f = self.rt.decode({"lisse": 1, "value": {"$shared": 0}, "shared": [
             {"$fn": {"params": ["n"], "body": ["if", ["eq", "n", 0], ["quote", "done"], ["f", ["sub", "n", 1]]],

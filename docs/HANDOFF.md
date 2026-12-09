@@ -1,4 +1,4 @@
-# Handoff (2026-12-09, Lisse)
+# Handoff (2026-12-10, Lisse)
 
 Twig 2 has been renamed **Lisse** and is being rebuilt against the user's "Lisse — Language Design and
 Implementation Specification" (not stored in the repo; its section numbers are §n in the docs). Start with
@@ -12,10 +12,12 @@ staged plan.
 * `lisse/`: the new implementation. **Stage 1 done** (commits `6be22e5`..; two review rounds fixed): canonical core (`spec/core.md`),
   explicit-stack evaluator (`machine.py`: tail calls, deep recursion, no fuel, generator natives), library
   (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` started as Twig's: no library methods, types in expressions, `if/then/else`, `letrec`). **Stages 2–4 done**: types, dictionaries, plans and embedding.
-* `twig/`, `js/twig.js`, `conformance/`, `docs/SPEC.md`, `docs/PORTABILITY.md`: Twig 2, frozen as reference. They are
-  removed once `lisse/` covers them (stage 5).
-* Tests: `python3 -m unittest discover -s tests -t .` (Twig's 66 + Lisse's). `tests/test_lisse_fixtures.py` runs
-  Twig's fixtures through Lisse; `tests/lisse_pending.json` lists the ones awaiting a stage (each must still fail).
+* **Stage 5 done**: value encoding (`spec/values.md`), modules (`spec/modules.md`, source files `.lis`), the
+  conformance suite (`conformance/*.json`, frozen by `tools/conformance.py`), the JavaScript implementation (`js/`,
+  see `js/README.md`, `docs/PORTABILITY.md`). Twig 2 is gone from the tree (local tag `twig2-reference`).
+* Tests: `python3 -m unittest discover -s tests -t .`: Lisse's unit tests, `test_conformance.py` (every case
+  through Python), `test_js.py` (every case through JS, and a seeded Python/JS differential test; skipped without
+  node).
 
 ## Next
 
@@ -23,7 +25,7 @@ staged plan.
 2. (Done) Stage 2, types as values (`spec/types.md`; `lisse/types.py`): commits `70bd0f6`, review fixes `9a76290`
    and the second-pass fixes after it. Known and accepted: `@` on an `Fn`-wrapped function checks the bound value,
    and each call checks it again (an `Fn`-typed one is wrapped twice); CPython GC slows ~100k-deep checks ~3×.
-3. (Done) Stage 3, dictionaries (`spec/dictionaries.md`, `lisse/prelude.lisse`): derived map/product/apply in a
+3. (Done) Stage 3, dictionaries (`spec/dictionaries.md`, `lisse/prelude.lis`): derived map/product/apply in a
    Lisse prelude, `operation`, `flatten_m`/`lift2`/`map_m`/`fold_m`, State monad in `do`/`sequence`/`traverse`, law
    tests. Departure from the report: `sequence`/`traverse` stay native (fast paths, and their malformed-dictionary
    faults are `context`, which Lisse code can't raise); the prelude holds the derivations and the helpers. Two
@@ -36,7 +38,12 @@ staged plan.
    data validated and copied both ways, linear boundary reading, shared poll counter, immutable type values).
    Not done here: encoding plans/continuations (stage 5), CLI (`lisse run`,
    D15), Promise/Watch/Stream.
-5. Then stages 5–7 as in the report.
+5. (Done) Stage 5, modules and portability: `47fe528` encoding, `bd1210c` modules, `0663b18` conformance suite and
+   Twig removed, then the JS implementation (written by three parallel agents porting module for module, then
+   integrated: 0 disagreements). Decisions in OPEN-QUESTIONS.md ("Taken in stage 5").
+6. Next: the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
+   the report's stages 6–7: Extension (the successor of Plan), resources and interfaces, permissions (restrict,
+   sudo), async and Watch, streams, provider SDK (Python, Rust), an independent demo, then a Grovy proposal.
 
 ## Conventions the user asked for
 

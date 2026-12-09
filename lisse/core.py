@@ -418,9 +418,15 @@ def _pattern_slots(p):
     return out
 
 
+def is_version(v):
+    """The canonical version, as a JSON number (1 and 1.0 are one number: JSON and JavaScript can't tell them apart;
+    true is not a number)."""
+    return type(v) in (int, float) and v == VERSION
+
+
 def load_program(j):
     """A program envelope {"lisse": 1, "expr": E} -> the prepared expression. Raises CoreError."""
     _need(isinstance(j, dict) and "lisse" in j, "a program is {\"lisse\": version, \"expr\": expression}")
-    _need(type(j["lisse"]) is int and j["lisse"] == VERSION, f"unsupported canonical version {j['lisse']!r} (this evaluator reads {VERSION})")
+    _need(is_version(j["lisse"]), f"unsupported canonical version {j['lisse']!r} (this evaluator reads {VERSION})")
     _need(set(j) == {"lisse", "expr"}, "a program is {\"lisse\": version, \"expr\": expression}")
     return prepare(j["expr"])

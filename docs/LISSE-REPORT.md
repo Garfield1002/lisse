@@ -1,5 +1,8 @@
 # Lisse: Phase 0 report (2026-12-09)
 
+> Historical. Twig 2's files referenced here (`twig/`, `js/twig.js`, `docs/SPEC.md`, the old `PORTABILITY.md`) were
+> removed in stage 5; they are at the local git tag `twig2-reference`.
+
 Twig 2 is renamed **Lisse** and repositioned as an independent, embeddable functional language for composing
 capabilities across independently developed applications and plugins. This report reviews what Twig 2 already
 has against the Lisse specification (the user's "Lisse — Language Design and Implementation Specification", not

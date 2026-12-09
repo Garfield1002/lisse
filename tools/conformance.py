@@ -49,6 +49,9 @@ def _too_deep(j):
     return False
 
 
+CAP_MESSAGE = "the conformance step cap"
+
+
 class TooSlow(Exception):
     pass
 
@@ -100,7 +103,7 @@ def run(case, hosts):
     def poll():
         polls[0] += 1
         if polls[0] > STEP_CAP:
-            raise TooSlow()
+            raise lisse.Fault("cancelled", CAP_MESSAGE)    # fatal: nothing in Lisse catches it
     host = fixture_host(hosts[case["host"]]) if "host" in case else None
     mods = {}
     for name, m in sorted((case.get("modules") or {}).items()):
@@ -113,6 +116,8 @@ def run(case, hosts):
             v = rt.execute(v, case.get("caller"), max_effects=case.get("effects"))
         out["value"] = rt.encode(v)
     except lisse.Fault as f:
+        if f.code == "cancelled" and f.message == CAP_MESSAGE:
+            raise TooSlow()
         out["fault"] = f.code
     if host is not None:
         out["trace"] = [[t["cmd"], "ok" if t["ok"] else t["result"]] for t in host.trace]

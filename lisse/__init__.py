@@ -61,9 +61,9 @@ def evaluate(ast, values=None, host_values=None, poll=None):
 
 
 def _load_prelude():
-    """Evaluate lisse/prelude.lisse once: its public names join the library, its private ones serve the natives."""
+    """Evaluate lisse/prelude.lis once: its public names join the library, its private ones serve the natives."""
     import os
-    with open(os.path.join(os.path.dirname(__file__), "prelude.lisse"), encoding="utf-8") as f:
+    with open(os.path.join(os.path.dirname(__file__), "prelude.lis"), encoding="utf-8") as f:
         out = machine().run(prepare(parse(f.read())))
     _stdlib.PRELUDE.update(out["private"])
     clash = sorted(k for k in out["public"] if k in _stdlib.LIB and k not in _stdlib.PRELUDE_PUBLIC)

@@ -551,7 +551,7 @@ def dict_of(ctx, what):
 
 
 PRELUDE_PUBLIC = set()  # names the prelude added to LIB
-PRELUDE = {}            # private prelude functions (lisse/prelude.lisse), filled in by lisse/__init__.py
+PRELUDE = {}            # private prelude functions (lisse/prelude.lis), filled in by lisse/__init__.py
 DERIVABLE = {"map": ("flat_map", "pure"), "product": ("flat_map",), "apply": ("flat_map",)}
 
 
