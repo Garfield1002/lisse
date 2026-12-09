@@ -206,11 +206,13 @@ comments     // to end of line
 
 Unchanged from v1 (Grovy `DESIGN.md` → "twig"): `_` turns the innermost enclosing **boundary** into `_ => …`.
 Boundaries: a built-in's function parameter (`map filter flat_map sort_by any all count group_by find` their 2nd
-argument, `reduce` its 3rd, `traverse` its 2nd), every argument of a call to anything else, and the applied right side of
-`|>`; otherwise the whole expression. A built-in's value arguments, a method receiver and the operand of `@` are
+argument, `reduce` its 3rd, `traverse` its 2nd, both of `compose`'s), every argument of a call to anything else
+(including a method call whose name isn't a built-in, e.g. a command), and the applied right side of `|>`; otherwise
+the whole expression. A built-in's value arguments, a method receiver and the operand of `@` are
 transparent: `xs.map(add @ {a: _})` is `xs.map(x => add @ {a: x})`. Errors, as in v1: `_` inside an explicit lambda's
-body, in a `let` value, a bare `_` where a function is expected. New: **`_` as a placeholder inside a `do` block is
-a parse error** (**P15**: `_ <- m` there means "ignore", and mixing the two reads badly).
+body, in a `let` value, a bare `_` where a function is expected. New: **a `_` that would expand at or beyond a `do`
+block is a parse error** (**P15**: `_ <- m` there means "ignore", and mixing the two reads badly); a boundary inside
+the block keeps its own (`do { x <- m; xs.map(_ + x) }` is fine).
 
 ## 5. Core
 
@@ -249,7 +251,10 @@ Types in the core are JSON: `"Int"`, `["List", T]`, `["Map", T]`, `["Tuple", T..
 `["Plan", T]`, `["Ref", I]`, `["Tag", name, T|null]`, `["Union", T...]`, `["Watch", T]`, `["Promise", T]`, `"Stream"`.
 
 `validate(core)` checks shape, arities of fixed forms, depth (≤ 100), size, and duplicate names bound by one pattern.
-A core that fails it evaluates to the fault `bad_core`. `to_text(core)` prints source that parses back to the same core.
+A core that fails it evaluates to the fault `bad_core`. A printer `to_text(core)` (source that parses back to the same
+core, as v1 has) is planned, not yet written.
+
+`["context", name]` evaluates to a context; the evaluator uses it in the continuations it builds for `do`.
 
 ## 6. Evaluation
 
@@ -622,6 +627,7 @@ expressible and stops on depth or fuel: absence of recursion is not the bound, t
 | contracted | `{"$contract": {"type": T, "fn": F}}` |
 | plan | `{"$plan": node}` with nodes `["pure", v]`, `["invoke", cmd, args]`, `["map", p, f]`, `["bind", p, k]`, `["all", [p...]]`, `["attempt", p]`, `["check", T, p]` |
 | context | `{"$context": "Option"}` |
+| namespace | `{"$namespace": "content"}` |
 | ref | `{"$ref": {"type": t, "ref": r}}` |
 | handle | `{"$handle": {"kind": k, "id": id}}` |
 
@@ -696,4 +702,4 @@ Each is a conformance fixture (`conformance/examples.json`); results in Twig not
 | 18 | `let copy = (s, d) => do { r <- content.get({of: s}); <- content.new({of: d, from: r.content}) }; effects(copy("a", "b"))` | `{known: [{cmd: "content.get", args: {of: "a"}}], dynamic: true}` |
 | 19 | `traverse(["a", "b"], p => content.get({of: p}))` executed | trace `content.get a`, `content.get b`; result the list of both |
 | 20 | `(session.send @ {session: "t1"})({text: "hi"})` executed by a caller lacking the grant | plan fails `denied`; nothing sent |
-| 21 | `encode(let k = 3; x => x + k)` | `{"$fn": {"params": [["x", null, null]], "ret": null, "body": ["+", "x", "k"], "env": {"k": 3}}}` |
+| 21 | `encode(let k = 3; x => x + k)` | the record `{"$fn": {params: [["x", null, null]], ret: null, body: ["+", "x", "k"], env: {k: 3}}}` (as data; its own encoding escapes the `$` key: `{"$record": {"$fn": …}}`) |
