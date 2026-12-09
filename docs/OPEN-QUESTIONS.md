@@ -7,12 +7,20 @@ decisions on the spec's open questions (§56) are numbered D1–D15 in [`LISSE-R
 the questions put to the user are in §6 there. Superseded below: decision 8 (phase order) and everything about fuel;
 the **Recursion** item (Lisse has `letrec`). The Twig decisions 1–7 carry over to Lisse unchanged.
 
+**User's answers (2026-12-09)** to LISSE-REPORT.md §6:
+
+| question | decision |
+|---|---|
+| method syntax | **no library methods** (KISS): `x.name` is always field access, so `x.name(args)` is always "read the field, call it" (dictionaries, modules, host namespaces, records). Library functions are called as functions or through the pipeline: `xs |> map(f)`, `text |> upper()` |
+| fault messages | **not part of the language**: codes are normative, messages informational (fixtures compare codes only) |
+| directory | renamed `~/dev/twig-next` → `~/dev/lisse` |
+
 Found while implementing stage 1 (taken, can be revisited):
 
 * **Desugaring hygiene for library names.** Operators desugar to library calls (`x + 1` is `["add", "x", 1]`), so a
   user's local `add` would capture `+`. The desugarer tracks scope and writes `lisse:add` (an unbindable alias of the
   standard library) where `add` is shadowed. Hosts and modules may add names but not redefine library names.
-* **Record methods are gone** with D7: `{a: 1}.keys()` reads the field `keys`. Write `keys(r)` or `r |> keys`.
+* ~~Record methods are gone with D7~~: superseded by the user's answer above (no library methods at all).
 
 ## Twig 2
 

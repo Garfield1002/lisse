@@ -82,5 +82,19 @@ class Review1(unittest.TestCase):
             self.assertRaises(CoreError, lisse.load_program, {"lisse": v, "expr": 1})
 
 
+class Review2(unittest.TestCase):
+    def test_1_prepare_is_linear_in_parameters(self):
+        t = time.time()
+        lisse.prepare(["fn", [{"name": f"p{i}", "default": 1} for i in range(8000)], 1])
+        self.assertLess(time.time() - t, 1.5)
+        self.assertRaises(CoreError, lisse.prepare, ["fn", [{"name": "a", "default": "b"}, "b"], 1])
+        self.assertRaises(CoreError, lisse.prepare, ["fn", ["x", {"name": "a", "type": "a"}], 1])
+        lisse.prepare(["fn", ["b", {"name": "a", "default": "b"}, {"name": "c", "type": ["fn", ["c"], "c"]}], 1])
+
+    def test_2_values_keys(self):
+        self.assertEqual(lisse.run(1, {1: 2})["fault"]["code"], "arg")
+        self.assertEqual(evaluate("h", values={"h": 2}, host_values={"h": 1}), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

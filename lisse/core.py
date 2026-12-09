@@ -319,6 +319,9 @@ def _walk(root, bound, on_ident):
         if kind == "leave":
             leave(task[1])
             continue
+        if kind == "bind":
+            live[task[1]][-1] = True
+            continue
         _, holder, slot = task
         e = holder[slot]
         if isinstance(e, str):
@@ -342,19 +345,18 @@ def _walk(root, bound, on_ident):
                 work.extend(("node", e[1], k) for k in reversed(names))
                 work.append(("enter", names, True))
             elif h == "fn":
+                # every parameter starts FORBIDDEN (a type/default may not read itself or a later one); binding
+                # parameter i turns its entry into an ordinary binder. Linear in the number of parameters.
                 names = [param_name(p) for p in e[1]]
                 real = [n for n in names if n != "_"]
-                seq = []      # in execution order, reversed onto the stack at the end
+                seq = [("enter", real, FORBIDDEN)]
                 for i, p in enumerate(e[1]):
-                    if isinstance(p, dict) and ("type" in p or "default" in p):
-                        later = [n for n in names[i:] if n != "_"]
-                        seq.append(("enter", later, FORBIDDEN))
+                    if isinstance(p, dict):
                         for k in ("default", "type"):
                             if k in p:
                                 seq.append(("node", p, k))
-                        seq.append(("leave", later))
                     if names[i] != "_":
-                        seq.append(("enter", [names[i]], True))
+                        seq.append(("bind", names[i]))
                 seq.append(("node", e, 2))
                 if len(e) == 4 and "returns" in e[3]:
                     seq.append(("node", e[3], "returns"))

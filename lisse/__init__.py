@@ -43,8 +43,10 @@ def evaluate(ast, values=None, host_values=None, poll=None):
         raise Fault("bad_core", str(ex))
     m = machine(host_values, poll)
     if values:
-        clash = sorted(k for k in values if k in m.globals.vars or k.startswith("lisse:")
-                       or (m.globals.parent and k in m.globals.parent.vars))
+        if not all(type(k) is str and k for k in values):
+            raise Fault("arg", "value names are non-empty strings")
+        lib = _stdlib.LIB          # values may shadow host names, never the standard library
+        clash = sorted(k for k in values if k in lib or k.startswith("lisse:"))
         if clash:
             raise Fault("arg", f"values can't redefine standard names: {', '.join(clash[:5])}")
     env = Env(dict(values), m.globals, top=True) if values else m.globals
