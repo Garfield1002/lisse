@@ -48,17 +48,20 @@ class Runtime:
         import lisse
         return lisse.parse(src)
 
-    def evaluate(self, program, values=None):
-        """Evaluate a canonical AST (or a {"lisse": 1, "expr": ...} envelope). Pure: a plan it produces is only a
-        description. values: extra free names (Lisse values)."""
+    def evaluate(self, expr, values=None):
+        """Evaluate a canonical expression (a record expression is a record, even one with a `lisse` key). Pure: a
+        plan it produces is only a description. values: extra free names (Lisse values)."""
         import lisse
-        if isinstance(program, dict) and "lisse" in program:
-            try:
-                lisse.load_program(program)          # validates the envelope and the expression
-            except lisse.CoreError as ex:
-                raise Fault("bad_core", str(ex))
-            program = program["expr"]
-        return lisse.evaluate(program, values, self._env, self.poll)
+        return lisse.evaluate(expr, values, self._env, self.poll)
+
+    def evaluate_program(self, program, values=None):
+        """Evaluate a program envelope {"lisse": 1, "expr": ...} (fault bad_core if it isn't one)."""
+        import lisse
+        try:
+            lisse.load_program(program)              # validates the envelope and the expression
+        except lisse.CoreError as ex:
+            raise Fault("bad_core", str(ex))
+        return self.evaluate(program["expr"], values)
 
     def run(self, src, values=None):
         """parse + evaluate."""
@@ -69,15 +72,17 @@ class Runtime:
         return self.machine.call(fn, list(args), named or None)
 
     def inspect(self, plan):
-        """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything."""
-        return self.machine.call(S.LIB["effects"], [plan])
+        """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything (a copy: changing
+        it changes nothing that runs)."""
+        from .plans import to_host
+        return to_host(self.machine.call(S.LIB["effects"], [plan]))
 
     # ----------------------------------------------------------------------------------------------- execution
 
     def execute(self, plan, context=None, max_effects=None):
         """Run a plan for `context` (passed unchanged to authorize and every handler). Returns its result or raises
         the Fault that stopped it. A handler that returns an awaitable needs execute_async."""
-        gen, budget = steps(self.machine, plan), [0, max_effects]
+        gen, budget = steps(self.machine, plan), [0, _limit(max_effects)]
         send, throw = None, None
         while True:
             req = _advance(gen, send, throw)
@@ -85,18 +90,23 @@ class Runtime:
                 return req.value
             send = throw = None
             try:
-                cmd, r = self._start(req, context, budget)
-                if inspect.isawaitable(r):
-                    if hasattr(r, "close"):
-                        r.close()
-                    raise Fault("internal", f"{req.name}'s handler is asynchronous: use execute_async")
-                send = self._finish(cmd, r)
+                try:
+                    cmd, r = self._start(req, context, budget)
+                    if inspect.isawaitable(r):
+                        if hasattr(r, "close"):
+                            r.close()
+                        raise Fault("internal", f"{req.name}'s handler is asynchronous: use execute_async")
+                    send = self._finish(cmd, r)
+                except Fault:
+                    raise
+                except Exception as ex:
+                    raise _internal(ex) from ex
             except Fault as f:
                 throw = f
 
     async def execute_async(self, plan, context=None, max_effects=None):
         """execute, awaiting handlers that return awaitables (one invocation at a time, in plan order)."""
-        gen, budget = steps(self.machine, plan), [0, max_effects]
+        gen, budget = steps(self.machine, plan), [0, _limit(max_effects)]
         send, throw = None, None
         while True:
             req = _advance(gen, send, throw)
@@ -104,15 +114,20 @@ class Runtime:
                 return req.value
             send = throw = None
             try:
-                cmd, r = self._start(req, context, budget)
-                if inspect.isawaitable(r):
-                    try:
-                        r = await r
-                    except Fault:
-                        raise
-                    except Exception as ex:
-                        raise Fault("failed", f"{req.name} failed: {type(ex).__name__}: {ex}") from ex
-                send = self._finish(cmd, r)
+                try:
+                    cmd, r = self._start(req, context, budget)
+                    if inspect.isawaitable(r):
+                        try:
+                            r = await r
+                        except Fault as f:
+                            raise host_fault(f) from None
+                        except Exception as ex:
+                            raise Fault("failed", f"{req.name} failed: {type(ex).__name__}: {ex}") from ex
+                    send = self._finish(cmd, r)
+                except Fault:
+                    raise
+                except Exception as ex:
+                    raise _internal(ex) from ex
             except Fault as f:
                 throw = f
 
@@ -127,11 +142,40 @@ class Runtime:
             raise Fault("no_command", f"this host has no command {req.name}")
         # checked when the plan was built, and again here: a plan may come from elsewhere (a decoded encoding)
         args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
-        return cmd, self.host.invoke(HostCall(req.name, to_host(args), context))
+        try:
+            return cmd, self.host.invoke(HostCall(req.name, to_host(args), context))
+        except Fault as f:
+            raise host_fault(f) from None
 
     def _finish(self, cmd, r):
         v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
         return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
+
+
+def host_fault(f):
+    """A fault from host code, made Lisse data: its code a non-empty Str (else `failed`), its message a Str."""
+    from .values import well_formed
+    code, msg = f.code, f.message
+    if type(code) is not str or not code:
+        return Fault("failed", f"the host failed with a malformed fault ({type(code).__name__} code)")
+    if type(msg) is not str:
+        try:
+            msg = str(msg)
+        except Exception:
+            msg = "(no message)"
+    if code is f.code and msg is f.message and well_formed(msg) is msg and well_formed(code) is code:
+        return f
+    return Fault(well_formed(code), well_formed(msg))
+
+
+def _limit(n):
+    if n is not None and (type(n) is not int or n < 0):
+        raise TypeError("max_effects is a non-negative int or None")
+    return n
+
+
+def _internal(ex):
+    return Fault("internal", f"internal error ({type(ex).__name__}: {ex})")
 
 
 class _Done:

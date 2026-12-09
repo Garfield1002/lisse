@@ -99,5 +99,5 @@ representation without equality matches only the very same type value.
 
 ## 6. Not yet
 
-`Plan(T)`, `Ref`, `Watch`, `Promise`, `Stream` types (stage 4); serialization of type values (stage 5); a static
+`Watch`, `Promise`, `Stream` types (`Plan<T>` and the host-provided `Ref`: spec/effects.md); serialization of type values (stage 5); a static
 checker and `strict` (later); surface sugar for recursive references (today `Lazy(() => Tree(T))`).

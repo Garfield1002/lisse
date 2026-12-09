@@ -332,9 +332,9 @@ class EmbeddingTest(unittest.TestCase):
 
     def test_envelope_and_call(self):
         rt = Runtime()
-        self.assertEqual(rt.evaluate({"lisse": 1, "expr": ["add", 1, 2]}), 3)
+        self.assertEqual(rt.evaluate_program({"lisse": 1, "expr": ["add", 1, 2]}), 3)
         with self.assertRaises(Fault) as cm:
-            rt.evaluate({"lisse": 2, "expr": 1})
+            rt.evaluate_program({"lisse": 2, "expr": 1})
         self.assertEqual(cm.exception.code, "bad_core")
         f = rt.run('(a, b = 10) => a + b')
         self.assertEqual(rt.call(f, 1), 11)
@@ -351,11 +351,8 @@ class EmbeddingTest(unittest.TestCase):
         for args in [("a", "{}"), ("a.b.c", "{}"), ("a.b", "{}"), ("x", "Int"), ("bad name", "{}"), ("y", "nope(")]:
             with self.subTest(args), self.assertRaises(ValueError):
                 h.command(args[0], args[1], "Any", lambda c: 1)
-        with self.assertRaises(Fault) as cm:
-            hh = Host(authorize=allow_all)
-            hh.command("map", "{}", "Any", lambda c: 1)
-            Runtime(hh)
-        self.assertEqual(cm.exception.code, "arg")
+        with self.assertRaises(ValueError):
+            Host(authorize=allow_all).command("map", "{}", "Any", lambda c: 1)
 
     def test_commands_and_at(self):
         h = MockHost({"u": ["*"]})

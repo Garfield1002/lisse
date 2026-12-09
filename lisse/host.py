@@ -43,9 +43,9 @@ class Host:
             raise TypeError("authorize must be a function of the call giving True or False (allow_all to opt out)")
         self.commands = {}           # name -> (Command, handler)
         self.authorize = authorize
-        self.domain = None
-        if domain is not None:
-            self.set_domain(domain)
+        self.domain = self.ref_type = None
+        if domain is not None:       # fixed when the host is made: command types may name Ref<I>
+            self._set_domain(domain)
 
     # ---------------------------------------------------------------------------------------------- registration
 
@@ -55,26 +55,34 @@ class Host:
         if not callable(handler):
             raise TypeError("a command's handler must be callable")
         _check_name(name)
+        from .stdlib import LIB
+        top = name.split(".")[0]
+        if top in LIB or top.startswith("lisse:"):
+            raise ValueError(f"command {name!r}: {top!r} is a standard library name")
+        if self.domain is not None and top in ("ref", "Ref"):
+            raise ValueError(f"command {name!r}: {top!r} is this host's reference constructor (it has a domain)")
         for other in self.commands:
             if other.startswith(name + ".") or name.startswith(other + "."):
                 raise ValueError(f"command {name!r} and {other!r}: a name can't be both a command and a namespace")
         if name in self.commands:
             raise ValueError(f"command {name!r} is already registered")
-        it = read_type(input if input is not None else "{}", f"{name}: input")
+        env = {"ref": REF, "Ref": self.ref_type} if self.domain is not None else None
+        it = read_type(input if input is not None else "{}", f"{name}: input", env)
         if it.ctor != "Record":
             raise ValueError(f"{name}: the input type must be a record type (a command takes one record), "
                              f"got {T.type_str(it, 100)}")
-        ot = read_type(output if output is not None else "Any", f"{name}: output")
+        ot = read_type(output if output is not None else "Any", f"{name}: output", env)
         self.commands[name] = (Command(name, it, ot), handler)
         return handler
 
-    def set_domain(self, domain):
+    def _set_domain(self, domain):
         """domain: {resource_type: [interface, ...]} (what each resource type implements)."""
         if not isinstance(domain, dict) or not all(
                 isinstance(k, str) and isinstance(v, (list, tuple)) and all(isinstance(i, str) for i in v)
                 for k, v in domain.items()):
             raise ValueError("a domain is {resource_type: [interface, ...]} with string names")
         self.domain = {k: sorted(set(v)) for k, v in sorted(domain.items())}
+        self.ref_type = ref_ctor(self.domain)
 
     # ------------------------------------------------------------------------------------------- what Lisse sees
 
@@ -90,7 +98,7 @@ class Host:
             node[last] = cmd
         if self.domain is not None:
             env["ref"] = REF
-            env["Ref"] = ref_ctor(self.domain)
+            env["Ref"] = self.ref_type
         return env
 
     # ------------------------------------------------------------------------------------------------ invocation
@@ -107,12 +115,12 @@ class Host:
             raise Fault("no_command", f"no command {quote(call.name)}")
         try:
             ok = self.authorize(call)
-        except Fault:
-            raise
-        except Exception as ex:          # a broken authorizer stops the plan (fatal): never read as an allow
+        except Exception as ex:          # a failing authorizer (a Fault too) stops the plan: fatal, never an allow
             raise Fault("internal", f"authorize failed: {type(ex).__name__}: {ex}") from ex
         if ok is not True:
             if ok is not False:
+                if inspect.isawaitable(ok) and hasattr(ok, "close"):
+                    ok.close()
                 raise Fault("internal", f"authorize must give True or False, got {type(ok).__name__}")
             raise Fault("denied", f"{call.name} is not allowed here")
         try:
@@ -129,18 +137,20 @@ def allow_all(call):
 
 
 def _check_name(name):
-    if not isinstance(name, str) or not name or any(not seg or not (seg[0].isalpha() or seg[0] == "_") or
-                                                    not all(c.isalnum() or c == "_" for c in seg)
-                                                    for seg in name.split(".")):
-        raise ValueError(f"a command name is dotted identifiers (content.get), got {name!r}")
+    import re
+    from .syntax import KEYWORDS
+    if not isinstance(name, str) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", seg) and seg not in KEYWORDS
+                                            and seg != "_" for seg in name.split(".")):
+        raise ValueError(f"a command name is dotted identifiers, none a keyword (content.get), got {name!r}")
 
 
-def read_type(t, what):
-    """A type given by the embedder: a Lisse type value, or Lisse source text evaluated in the standard library."""
+def read_type(t, what, env=None):
+    """A type given by the embedder: a Lisse type value, or Lisse source text evaluated in the standard library
+    (plus env: the host's Ref when it has a domain)."""
     if isinstance(t, str):
         import lisse
         try:
-            t = lisse.evaluate(lisse.parse(t))
+            t = lisse.evaluate(lisse.parse(t), host_values=env)
         except (Fault, lisse.ParseError) as ex:
             raise ValueError(f"{what}: {t!r} is not a type ({ex})") from None
     try:
@@ -259,6 +269,8 @@ class _Traced:
     def close(self):
         if hasattr(self.aw, "close"):
             self.aw.close()
+        self.host.trace.append({"caller": self.call.context, "cmd": self.call.name, "args": self.call.args,
+                                "ok": False, "result": "not_awaited"})
 
 
 def fixture_host(spec):

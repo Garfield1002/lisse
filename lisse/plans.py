@@ -10,8 +10,7 @@ Continuations (`map`, `flat_map`) are pure Lisse functions, run by the machine o
 depth, or any number of dependent steps, never grows Python's stack.
 """
 
-from .values import (Fault, Tagged, NONE, NOPAY, Plan, Native, FUNCTIONS, describe, kind, norm, quote, well_formed,
-                     equal)
+from .values import Fault, Tagged, NONE, Plan, Native, describe, norm, quote, well_formed, equal
 from .machine import Call, TailCall, POLL_EVERY
 from . import stdlib as S
 from . import types as T
@@ -107,12 +106,12 @@ def steps(machine, plan):
         raise Fault("type", f"execute: expected a Plan, got {describe(plan)}")
     stack = []          # frames: ("map", f) ("bind", f) ("attempt",) ("check", T, label) ["all", plans, i, acc]
     p, val, running = plan, None, True
-    poll, n = machine.poll, 0
+    poll = machine.poll
     while True:
         try:
             while True:
-                n += 1
-                if poll is not None and n % POLL_EVERY == 0:
+                machine.steps += 1          # plan steps and continuation steps share the machine's poll counter
+                if poll is not None and machine.steps % POLL_EVERY == 0:
                     poll()
                 if running:
                     node = p.node
@@ -183,105 +182,258 @@ _CLAIMS = {"Known": ("Known",), "Option": ("Option", "Null"), "Result": ("Result
 
 
 def to_host(v):
-    """A command's arguments for the host: plain data copied (a handler can't change a Lisse value by mutating its
-    arguments); other values passed as they are. Iterative."""
-    if type(v) is not dict and type(v) is not list:
-        return v
+    """A command's arguments for the host: a copy of every container a handler could mutate (records, lists, tagged
+    values, references, branded values), so a handler can't change a Lisse value or a plan. Iterative."""
+    from .host import RefValue
     root = [None]
     work = [(v, root, 0)]
     while work:
         x, parent, key = work.pop()
-        if type(x) is dict:
+        t = type(x)
+        if t is dict:
             c = {}
             parent[key] = c
             work.extend((y, c, k) for k, y in x.items())
-        elif type(x) is list:
+        elif t is list:
             c = [None] * len(x)
             parent[key] = c
             work.extend((y, c, i) for i, y in enumerate(x))
+        elif t is Tagged:
+            if x.has_value:
+                c = Tagged(x.tag, None)
+                parent[key] = c
+                work.append((x.value, _Slot(c), "value"))
+            else:
+                parent[key] = Tagged(x.tag)
+        elif t is RefValue:
+            parent[key] = RefValue(x.type, x.ref)
+        elif t is T.Branded:
+            c = T.Branded(x.type, None)
+            parent[key] = c
+            work.append((x.value, _Slot(c), "value"))
         else:
             parent[key] = x
     return root[0]
 
 
+class _Slot:
+    """parent[key] = value for an attribute of an object being copied."""
+    __slots__ = ("obj",)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __setitem__(self, key, value):
+        setattr(self.obj, key, value)
+
+
 def from_host(machine, j, t, where):
-    """Host data -> a Lisse value, read by the declared type t (Twig decision 2, spec §41): under Option<T> null is
-    none, under Known<T> {"$unknown": r} is unknown(r), under Result<T, E> {"$err": e} is err(e); the outer wrapper
-    is added (some, known, ok) otherwise. Plain JSON under Any stays plain (legacy forms are read). Nothing is
-    invented: JSON that could mean two things is the fault `arg` ("ambiguous"). A value that is not Lisse data (a
-    Python object the host returned by mistake) is the fault `contract`. The result is checked by the caller."""
-    return _read(machine, j, t, where, 0)
+    """Host data -> a new Lisse value, read by the declared type t (Twig decision 2, spec §41): under Option<T> null
+    is none, under Known<T> {"$unknown": r} is unknown(r), under Result<T, E> {"$err": e} is err(e); the outer
+    wrapper is added (some, known, ok) otherwise. Plain JSON under Any stays plain (legacy forms are read). Nothing is
+    invented: JSON that could mean two things is the fault `arg` ("ambiguous"). Data that isn't Lisse data is the
+    fault `contract`. Tagged values and references a host returns are read (validated and copied) like JSON; no other
+    object is accepted. The result shares nothing with the host's data and is checked by the caller."""
+    r = _Reader(machine, where)
+    try:
+        return r.read(j, t, where, 0)
+    except RecursionError:
+        raise Fault("limit", f"{where}: host data nested too deeply for this host's stack") from None
 
 
-def _lisse_object(j):
-    return type(j) is Tagged or isinstance(j, FUNCTIONS) or hasattr(type(j), "KIND")
+class _Reader:
+    def __init__(self, machine, where):
+        self.m = machine
+        self.memo = {}          # (id(container), id(type)) -> value | Fault | BUSY: shared types read once per datum
+        self.forced = {}        # id(Lazy type) -> its type
+        self.keep = []          # keeps forced types alive (their ids stay theirs)
 
+    def force(self, t):
+        ft = self.forced.get(id(t))
+        if ft is None:
+            ft = T.as_type(self.m.call(t.args[0], []))
+            self.forced[id(t)] = ft
+            self.keep.append(t)
+        return ft
 
-def _read(m, j, t, where, d):
-    if d > HOST_DEPTH:
-        raise Fault("limit", f"{where}: host data nested deeper than {HOST_DEPTH}")
-    if _lisse_object(j):
-        return j                                         # a host that already speaks Lisse values
-    if isinstance(j, dict) and any(k in j for k in ENCODED):
-        raise Fault("contract", f"{where}: the host sent an encoded value ({', '.join(k for k in j if k in ENCODED)})"
-                    "; reading encodings from a host is not supported yet")
-    c = t.ctor
-    if c == "Any":
-        return _any(m, j, where, d)
-    if c == "Known":
-        if _legacy(j, "$unknown"):
-            _unambiguous(t.args[0], "Known", where)
-            return Tagged("unknown", _any(m, j["$unknown"], where, d + 1))
-        return Tagged("known", _read(m, j, t.args[0], where, d + 1))
-    if c == "Option":
-        if j is None:
-            _unambiguous(t.args[0], "Option", where)
-            return NONE
-        return Tagged("some", _read(m, j, t.args[0], where, d + 1))
-    if c == "Result":
-        if _legacy(j, "$err"):
-            _unambiguous(t.args[0], "Result", where)
-            return Tagged("err", _read(m, j["$err"], t.args[1], where + ".error", d + 1))
-        return Tagged("ok", _read(m, j, t.args[0], where, d + 1))
-    if c == "List" and type(j) is list:
-        return [_read(m, x, t.args[0], f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
-    if c == "Tuple" and type(j) is list and len(j) == len(t.args):
-        return [_read(m, x, t.args[i], f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
-    if c == "Map" and type(j) is dict:
-        return {_key(k, where): _read(m, x, t.args[0], f"{where}.{k}", d + 1) for k, x in sorted(j.items(), key=_k)}
-    if c == "Record" and type(j) is dict:
-        fields = t.args[0]
-        return {_key(k, where): _read(m, x, fields.get(k, T.ANY), f"{where}.{k}", d + 1)
-                for k, x in sorted(j.items(), key=_k)}
-    if c == "Refine":
-        return _read(m, j, t.args[0], where, d + 1)
-    if c == "Nominal":
-        v = _read(m, j, t.args[1], where, d + 1)
-        return machine_call(m, T.BRAND, [t, v])          # the host declared it: branded after its representation checks
-    if c == "Ref" and type(j) is dict and set(j) == {"type", "ref"} and all(type(x) is str for x in j.values()):
-        from .host import RefValue
-        return RefValue(j["type"], j["ref"])
-    if c == "Union":
-        reads = []
-        for alt in t.args:
-            try:
-                v = _read(m, j, alt, where, d + 1)
+    def read(self, j, t, where, d):
+        if d > HOST_DEPTH:
+            raise Fault("limit", f"{where}: host data nested deeper than {HOST_DEPTH}")
+        tj = type(j)
+        if tj is not dict and tj is not list and tj is not Tagged:
+            return self._read(j, t, where, d)
+        key = (id(j), id(t))
+        hit = self.memo.get(key)
+        if hit is not None:
+            if hit is _BUSY:
+                raise Fault("type", f"{where}: a recursive type that makes no progress")
+            if isinstance(hit, Fault):
+                raise hit
+            return hit[0]
+        self.memo[key] = _BUSY
+        try:
+            v = self._read(j, t, where, d)
+        except Fault as f:
+            if f.fatal:
+                raise
+            self.memo[key] = f
+            raise
+        self.memo[key] = (v,)
+        return v
+
+    def _read(self, j, t, where, d):
+        c = t.ctor
+        if c == "Lazy":
+            return self.read(j, self.force(t), where, d + 1)
+        if type(j) is dict and any(k in j for k in ENCODED):
+            raise Fault("contract", f"{where}: the host sent an encoded value "
+                        f"({', '.join(k for k in j if k in ENCODED)}); reading encodings from a host isn't supported yet")
+        if c == "Any":
+            return self.any(j, where, d)
+        if c == "Known":
+            if _legacy(j, "$unknown"):
+                self.unambiguous(t.args[0], "Known", where)
+                return Tagged("unknown", self.any(j["$unknown"], where, d + 1))
+            if type(j) is Tagged:
+                return self.tagged(j, where, d)
+            return Tagged("known", self.read(j, t.args[0], where, d + 1))
+        if c == "Option":
+            if j is None:
+                self.unambiguous(t.args[0], "Option", where)
+                return NONE
+            if type(j) is Tagged:
+                return self.tagged(j, where, d)
+            return Tagged("some", self.read(j, t.args[0], where, d + 1))
+        if c == "Result":
+            if _legacy(j, "$err"):
+                self.unambiguous(t.args[0], "Result", where)
+                return Tagged("err", self.read(j["$err"], t.args[1], where + ".error", d + 1))
+            if type(j) is Tagged:
+                return self.tagged(j, where, d)
+            return Tagged("ok", self.read(j, t.args[0], where, d + 1))
+        if c == "List" and type(j) is list:
+            return [self.read(x, t.args[0], f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
+        if c == "Tuple" and type(j) is list and len(j) == len(t.args):
+            return [self.read(x, t.args[i], f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
+        if c == "Map" and type(j) is dict:
+            return self.record(j, lambda k: t.args[0], where, d)
+        if c == "Record" and type(j) is dict:
+            fields = t.args[0]
+            return self.record(j, lambda k: fields.get(k, T.ANY), where, d)
+        if c == "Refine":
+            return self.read(j, t.args[0], where, d + 1)
+        if c == "Nominal":
+            v = self.read(j, t.args[1], where, d + 1)
+            try:                                 # the host declared it: branded once its representation checks
+                return self.m.call(T.BRAND, [t, v])
             except Fault as f:
-                if f.fatal or f.code == "limit" or "ambiguous" in f.message:
-                    raise
+                if f.code == "contract":
+                    raise Fault("contract", f"{where} (the host's fault): {f.message}") from None
+                raise
+        if c == "Ref" and type(j) is dict and set(j) == {"type", "ref"}:
+            return _ref_from(j["type"], j["ref"], where)
+        if c == "Union":
+            reads = []
+            for alt in t.args:
+                try:
+                    v = self.read(j, alt, where, d + 1)
+                except Fault as f:
+                    if f.fatal or f.code == "limit" or "ambiguous" in f.message:
+                        raise
+                    continue
+                if self.m.call(T.CONFORMS, [v, alt]) is True and not any(_same(v, w) for w in reads):
+                    reads.append(v)
+            if len(reads) > 1:
+                raise Fault("arg", f"{where}: ambiguous: the host's data reads as more than one of "
+                            f"{T.type_str(t, 200)}")
+            if reads:
+                return reads[0]
+        return self.any(j, where, d)                    # the contract says what's wrong with it
+
+    def record(self, j, field_type, where, d):
+        out = {}
+        for k, x in sorted(j.items(), key=_k):
+            key = _key(k, where)
+            if key in out:
+                raise Fault("contract", f"{where}: two keys from the host are the same string once made "
+                            "well-formed (lone surrogates)")
+            out[key] = self.read(x, field_type(k), f"{where}.{key}", d + 1)
+        return out
+
+    def tagged(self, j, where, d):
+        """A Tagged value from a host that speaks Lisse values: validated and copied, its payload read under Any."""
+        if type(j.tag) is not str or not j.tag:
+            raise Fault("contract", f"{where}: a tagged value from the host needs a non-empty Str tag")
+        if not j.has_value:
+            return NONE if j.tag == "none" else Tagged(well_formed(j.tag))
+        return Tagged(well_formed(j.tag), self.any(j.value, where + ".value", d + 1))
+
+    def unambiguous(self, inner, outer, where):
+        if self.heads(inner) & set(_CLAIMS[outer]):
+            raise Fault("arg", f"{where}: ambiguous: untagged data can't tell {outer}<{T.type_str(inner, 200)}>'s "
+                        "outer variant from an inner one")
+
+    def heads(self, t):
+        """The constructors a type may stand for, looking through unions, refinements, nominal types and Lazy."""
+        out, work, seen = set(), [t], set()
+        while work:
+            x = work.pop()
+            if id(x) in seen:
                 continue
-            if machine_call(m, T.CONFORMS, [v, alt]) is True and not any(_same(v, w) for w in reads):
-                reads.append(v)
-        if len(reads) > 1:
-            raise Fault("arg", f"{where}: ambiguous: the host's JSON reads as more than one of "
-                        f"{T.type_str(t, 200)}")
-        if reads:
-            return reads[0]
-    return _any(m, j, where, d)                          # the contract says what's wrong with it
+            seen.add(id(x))
+            c = x.ctor
+            if c == "Union":
+                work.extend(x.args)
+            elif c == "Refine":
+                work.append(x.args[0])
+            elif c == "Nominal":
+                work.append(x.args[1])
+            elif c == "Lazy":
+                work.append(self.force(x))
+            else:
+                out.add(c)
+        return out
+
+    def any(self, j, where, d):
+        if d > HOST_DEPTH:
+            raise Fault("limit", f"{where}: host data nested deeper than {HOST_DEPTH}")
+        tj = type(j)
+        if tj is Tagged:
+            return self.tagged(j, where, d)
+        if tj is dict:
+            if any(k in j for k in ENCODED):
+                raise Fault("contract", f"{where}: the host sent an encoded value; reading encodings from a host "
+                            "isn't supported yet")
+            if _legacy(j, "$unknown"):
+                return Tagged("unknown", self.any(j["$unknown"], where, d + 1))
+            if _legacy(j, "$err"):
+                return Tagged("err", self.any(j["$err"], where, d + 1))
+            return self.record(j, lambda k: T.ANY, where, d)
+        if tj is list:
+            return [self.any(x, f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
+        if j is None or j is True or j is False:
+            return j
+        if tj is str:
+            return well_formed(j)
+        if tj is int or tj is float:
+            try:
+                return norm(j)
+            except Fault:
+                raise Fault("contract", f"{where}: the host returned a number Lisse can't represent ({j!r})") from None
+        from .host import RefValue
+        if tj is RefValue:
+            return _ref_from(j.type, j.ref, where)
+        raise Fault("contract", f"{where}: the host returned a Python {tj.__name__}, not Lisse data")
 
 
-def machine_call(m, f, args):
-    return m.call(f, args)
+_BUSY = object()
+
+
+def _ref_from(type_, ref, where):
+    from .host import RefValue
+    if type(type_) is not str or not type_ or type(ref) is not str:
+        raise Fault("contract", f"{where}: a reference from the host is {{type: non-empty Str, ref: Str}}")
+    return RefValue(well_formed(type_), well_formed(ref))
 
 
 def _same(a, b):
@@ -305,48 +457,4 @@ def _legacy(j, key):
     return type(j) is dict and len(j) == 1 and key in j
 
 
-def _heads(t):
-    if t.ctor == "Union":
-        out = set()
-        for a in t.args:
-            out |= _heads(a)
-        return out
-    return {t.ctor}
-
-
-def _unambiguous(inner, outer, where):
-    if _heads(inner) & set(_CLAIMS[outer]):
-        raise Fault("arg", f"{where}: ambiguous: untagged JSON can't tell {outer}<{T.type_str(inner, 200)}>'s outer "
-                    "variant from an inner one")
-
-
-def _any(m, j, where, d):
-    if d > HOST_DEPTH:
-        raise Fault("limit", f"{where}: host data nested deeper than {HOST_DEPTH}")
-    if _lisse_object(j):
-        return j
-    if isinstance(j, dict) and any(k in j for k in ENCODED):
-        raise Fault("contract", f"{where}: the host sent an encoded value; reading encodings from a host is not "
-                    "supported yet")
-    if _legacy(j, "$unknown"):
-        return Tagged("unknown", _any(m, j["$unknown"], where, d + 1))
-    if _legacy(j, "$err"):
-        return Tagged("err", _any(m, j["$err"], where, d + 1))
-    tj = type(j)
-    if tj is list:
-        return [_any(m, x, f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
-    if tj is dict:
-        return {_key(k, where): _any(m, x, f"{where}.{k}", d + 1) for k, x in sorted(j.items(), key=_k)}
-    if j is None or j is True or j is False:
-        return j
-    if tj is str:
-        return well_formed(j)
-    if tj is int or tj is float:
-        try:
-            return norm(j)
-        except Fault:
-            raise Fault("contract", f"{where}: the host returned a number Lisse can't represent ({j!r})") from None
-    raise Fault("contract", f"{where}: the host returned a Python {tj.__name__}, not Lisse data")
-
-
-__all__ = ["Command", "INVOKE", "steps", "Invocation", "from_host", "to_host", "kind", "NOPAY"]
+__all__ = ["Command", "INVOKE", "steps", "Invocation", "from_host", "to_host"]

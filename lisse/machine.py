@@ -182,6 +182,7 @@ class Machine:
         self.poll = poll
         self.check = None
         self.conforms = None
+        self.steps = 0              # evaluation steps so far (all runs): poll is called every POLL_EVERY
 
     # ------------------------------------------------------------------------------------------- the main loop
 
@@ -211,7 +212,7 @@ class Machine:
         stack = []
         val = None
         args, named = argpack if argpack else (None, None)
-        steps = 0
+        steps = self.steps          # shared by every run of this machine: short runs (continuations) still poll
         poll = self.poll
         while True:
             try:
@@ -289,6 +290,7 @@ class Machine:
                             mode = RET
                     elif mode == RET:
                         if not stack:
+                            self.steps = steps
                             return val
                         fr = stack[-1]
                         t = type(fr)
@@ -392,6 +394,7 @@ class Machine:
                                 raise Fault("type", f"can't call {describe(fn)}")
                             mode, e, env, fn, args, named, val = self._result(ap(self, args, named))
             except Fault as fault:
+                self.steps = steps
                 if fault.fatal:
                     raise
                 # unwind to the nearest suspended generator that handles the fault

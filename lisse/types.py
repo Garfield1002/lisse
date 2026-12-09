@@ -125,7 +125,9 @@ class Contracted:
 
     def params_of(self):
         from .stdlib import params_of
-        names = [n for n, _ in params_of(self.fn)]
+        base = self.fn.fn if hasattr(self.fn, "bound") else self.fn
+        # a host command's own parameters are its record's fields, not its one positional argument
+        names = [] if hasattr(base, "field_types") else [n for n, _ in params_of(self.fn)]
         n = len(self.type.args[0])
         return [(names[i] if i < len(names) else f"arg{i}", True) for i in range(n)]
 
@@ -614,12 +616,25 @@ def _check_body(value, t, ctx, path):
             return value
         # a higher-order contract, like Fn: the result is checked when the plan runs
         from .values import Plan
+        if value.node[0] == "check" and _same_type(value.node[1], a[0]):
+            return value            # already checked against this type when it runs: once is enough
         return Plan(("check", a[0], value, ctx.label + path_str(path)))
     if c == "Ref":
         if not ref_ok(value, t):
             raise mismatch(ctx.label, t, value, path)
         return value
     raise Fault("internal", f"check on {c}")
+
+
+def _same_type(a, b):
+    if a is b:
+        return True
+    try:
+        return equal(a, b)
+    except Fault as f:
+        if f.code == "no_equality":
+            return False
+        raise
 
 
 def ref_ok(v, t):

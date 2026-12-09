@@ -24,10 +24,11 @@ await rt.execute_async(plan, context={"user": "alice"})  # the same, awaiting co
 | call | does |
 |---|---|
 | `rt.parse(src)` | surface syntax → canonical AST (`lisse.ParseError`) |
-| `rt.evaluate(ast_or_envelope, values=None)` | pure evaluation; `values` adds free names |
+| `rt.evaluate(expr, values=None)` | pure evaluation of a canonical expression; `values` adds free names |
+| `rt.evaluate_program(envelope, values=None)` | the same for a `{"lisse": 1, "expr": ...}` program (a record expression is never read as one) |
 | `rt.run(src, values=None)` | `parse` + `evaluate` |
 | `rt.call(fn, *args, **named)` | apply a Lisse function value |
-| `rt.inspect(plan)` | `effects(plan)` |
+| `rt.inspect(plan)` | `effects(plan)`, as a copy |
 | `rt.execute(plan, context=None, max_effects=None)` | interpret a plan (§3) |
 | `rt.execute_async(...)` | the same, `await`ing handlers that return awaitables |
 
@@ -37,22 +38,27 @@ Not offered yet: `check` (static checking: decision D14), `encode`/`decode` (sta
 
 `Host(authorize=f, domain=None)`. **`authorize` is required**: `f(call) -> bool` decides every actual invocation
 (spec §29); a host whose handlers authorize for themselves passes `lisse.allow_all`, so forgetting it never means
-"allow everything". Anything but `True`/`False`, or an exception, is the fault `internal` (fatal).
+"allow everything". Anything but `True`/`False` (an awaitable too), or any exception (a `Fault` too), is the
+fault `internal` (fatal).
 
-`host.command(name, input="{}", output="Any", handler)` (or as a decorator). Names are dotted identifiers; a name
-can't be both a command and a namespace (`a` and `a.b`), and a top-level name can't be a standard library name.
+`host.command(name, input="{}", output="Any", handler)` (or as a decorator). Names are dotted ASCII identifiers, none a
+keyword; a name can't be both a command and a namespace (`a` and `a.b`); its first part can't be a standard library
+name, nor `ref`/`Ref` in a host with a domain (all refused by `command`, `ValueError`).
 Types are Lisse type values or Lisse source text evaluated in the standard library (`"{of: Str, n?: Int}"`,
-`"List<Str>"`); the input must be a record type. `domain={"doc:file": ["content"], ...}` provides `ref`/`Ref`
+`"List<Str>"`, and `"Ref<content>"` in a host with a domain); the input must be a record type. `domain={"doc:file": ["content"], ...}` provides `ref`/`Ref`
 (effects.md §5).
 
 A handler gets a `HostCall` (`name`, `args`, `context`) and returns host data (§4), or raises `lisse.Fault(code,
-message)` for a failure with its own code; any other exception is the fault `failed`. A handler may be `async`.
+message)` for a failure with its own code (a code that isn't a non-empty Str becomes `failed`; the message is made a
+Str); any other exception is the fault `failed`. A handler may be `async`.
 
 The runtime reads the host's environment (its namespaces and domain) once, when it is made.
 
 `MockHost(grants, domain=None)` is a host for tests and demos: `grants = {caller: ["content.*", "session.send(session=t2)"]}`
 (fnmatch on the name, optionally one required argument value); the context is the caller's name; every invocation that
-reaches it is appended to `host.trace` as `{caller, cmd, args, ok, result}`.
+reaches it is appended to `host.trace` as `{caller, cmd, args, ok, result}`: the outcome of authorization and the
+handler (an output that then fails its contract is still `ok` there; an async result a sync `execute` refused is
+`not_awaited`).
 
 ## 3. Execution
 
@@ -68,8 +74,8 @@ number of dependent steps don't use Python's stack. Invocations run one at a tim
 
 ## 4. The host boundary
 
-Arguments go to the handler as checked Lisse values, plain data copied (a handler mutating them can't change a Lisse
-value). Results come back as **host data read by the declared output type** (Twig decision 2, spec §41), then
+Arguments go to the handler as checked Lisse values, copied (records, lists, tagged values, references, branded
+values): a handler mutating them can't change a Lisse value or the plan. Results come back as **host data read by the declared output type** (Twig decision 2, spec §41), then
 checked against it:
 
 | declared | host data | Lisse value |
@@ -83,9 +89,12 @@ checked against it:
 | `Any` | plain JSON stays plain; the legacy `{"$unknown"}` / `{"$err"}` forms are read | |
 
 Nothing is invented: data two readings could explain (`null` for `Option<Option<Int>>`, a union with two matching
-alternatives) is the fault `arg` ("ambiguous"). Lisse values a host returns (tagged values, references, ...) pass as
-they are. Anything else is the fault `contract`: a Python object that isn't Lisse data, a number Lisse can't represent
-(NaN, infinities, beyond ±2^1024), a non-string key, or an encoded value (`{"$tag": ...}`; reading encodings is stage
+alternatives, looking through refinements, nominal and `Lazy` types) is the fault `arg` ("ambiguous"). Tagged values
+and references a host returns are read like data (validated and copied; a tagged payload is read under `Any`).
+Recursive (`Lazy`) types are read through, and each piece of host data is read once per type (shared types stay
+linear). The result shares nothing with the host's data. Anything else is the fault `contract`: a Python object that isn't Lisse data, a number Lisse can't represent
+(NaN, infinities, beyond ±2^1024), a non-string key, two keys equal once lone surrogates are replaced, or an encoded
+value (`{"$tag": ...}`; reading encodings is stage
 5). Host data deeper than 256 levels is the fault `limit` (a codec limit, not a language one).
 
 ## 5. Limits and cancellation
