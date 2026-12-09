@@ -32,7 +32,9 @@ staged plan.
 4. (Done) Stage 4, plans and embedding (`spec/effects.md`, `spec/embedding.md`; `lisse/plans.py` commands, `effects`,
    the executor and the host boundary codec; `lisse/host.py` Host/MockHost/refs; `lisse/runtime.py` Runtime): Twig's
    34 plan fixtures run (31 pass; namespace-as-record, `sig` text and `encode` are pending with reasons). Decisions in
-   OPEN-QUESTIONS.md ("Taken in stage 4"). Not done here: encoding plans/continuations (stage 5), CLI (`lisse run`,
+   OPEN-QUESTIONS.md ("Taken in stage 4"). Two review rounds fixed (`4d38a23`, and the second pass after it: host
+   data validated and copied both ways, linear boundary reading, shared poll counter, immutable type values).
+   Not done here: encoding plans/continuations (stage 5), CLI (`lisse run`,
    D15), Promise/Watch/Stream.
 5. Then stages 5–7 as in the report.
 
