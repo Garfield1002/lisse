@@ -56,6 +56,8 @@ def pure(cx, ctx, v):
         return [v]
     if ctx == "Plan":
         return cx.built(Plan(("pure", v)))
+    if ctx not in SUCCESS:   # pure(null, v): ctx_arg let null through as "absent", but pure's ctx is required
+        raise Fault("type", "expected a context (Option, Result, Known, List, Plan), got Null")
     return cx.built(Tagged(SUCCESS[ctx], v))
 
 

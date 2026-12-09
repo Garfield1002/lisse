@@ -83,6 +83,9 @@ The four most important gaps:
 
 ## P-pure-null: `pure(null, v)` crashes Python (Python bug)
 
+**Fixed** (2026-12-09): Python now gives the same `type` fault, after the same 1 fuel; the test is no longer an
+expected failure.
+
 * **Spec:** §8.2 says `pure` always needs a context.
 * **Python:** `pure(null, 1)` treats `null` as "no ctx" (P-lib) and then indexes `SUCCESS[None]`. That raises a
   KeyError, which the evaluator turns into a **fatal** `internal` fault. `pure(5, 1)` gives `type`.

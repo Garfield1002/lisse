@@ -252,9 +252,8 @@ class JavaScript(unittest.TestCase):
         p = subprocess.run([NODE, CHECK], capture_output=True, text=True, timeout=600)
         self.assertEqual(p.returncode, 0, p.stdout[-4000:] + p.stderr[-2000:])
 
-    @unittest.expectedFailure
     def test_pure_null_is_a_type_fault_in_python_too(self):
-        # docs/PORTABILITY.md P-pure-null: Python is wrong (an interpreter crash, fatal); JS gives `type`
+        # docs/PORTABILITY.md P-pure-null: was an interpreter crash in Python (fixed); JS gives `type`
         self.assertEqual(python_result({"core": ["twig", 2, ["call", "pure", None, 1]], "fuel": 1000})["fault"], "type")
 
     def test_pure_null_in_js(self):

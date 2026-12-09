@@ -1447,7 +1447,7 @@
     cx.charge(1);
     if (ctx === "List") return [v];
     if (ctx === "Plan") return cx.built(new Plan(["pure", v]));
-    // pure(null, v): Python crashes here (SUCCESS[None], a fatal internal fault); see PORTABILITY.md, P-pure-null
+    // pure(null, v): a type fault (PORTABILITY.md, P-pure-null: Python used to crash here; fixed)
     if (!hasOwn(SUCCESS, ctx)) throw new Fault("type", "expected a context (Option, Result, Known, List, Plan), got Null");
     return cx.built(new Tagged(SUCCESS[ctx], v));
   }
