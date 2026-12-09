@@ -1,41 +1,11 @@
-{
- "about": "Resource accounting (SPEC §14). `fuel` sets the budget. Fatal faults (fuel, limit, depth, effects) pass through attempt and ??.",
+{"about": "Resource accounting (SPEC §14). `fuel` sets the budget. Fatal faults (fuel, limit, depth, effects) pass through attempt and ??.",
  "cases": [
-  {
-   "src": "range(10000) |> (xs => xs.flat_map(x => xs.map(y => [x, y])))",
-   "fault": "fuel"
-  },
-  {
-   "src": "range(100).map(x => x)",
-   "fuel": 50,
-   "fault": "fuel"
-  },
-  {
-   "src": "(x => x(x))(x => x(x))",
-   "fault": "depth"
-  },
-  {
-   "src": "attempt(() => range(100000).map(x => x))",
-   "fuel": 1000,
-   "fault": "fuel",
-   "note": "fatal faults aren't catchable"
-  },
-  {
-   "src": "let a = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]; let b = [a, a, a, a, a, a, a, a, a, a]; let c = [b, b, b, b, b, b, b, b, b, b]; let d = [c, c, c, c, c, c, c, c, c, c]; let e = [d, d, d, d, d, d, d, d, d, d]; let f = [e, e, e, e, e, e, e, e, e, e]; [f, f]",
-   "fault": "limit",
-   "note": "size counts shared parts each time"
-  },
-  {
-   "src": "\"ab\".replace(\"a\", range(0).join(\"\"))",
-   "expect": "b"
-  },
-  {
-   "src": "do { x <- range(1000); y <- range(1000); x + y }",
-   "fault": "fuel"
-  },
-  {
-   "src": "sequence(range(30).map(i => [1, 2]))",
-   "fault": "limit"
-  }
- ]
-}
+  {"src": "range(10000) |> (xs => xs.flat_map(x => xs.map(y => [x, y])))", "fault": "fuel", "core": ["twig", 2, ["call", ["fn", [["xs", null, null]], null, ["method", "xs", "flat_map", ["fn", [["x", null, null]], null, ["method", "xs", "map", ["fn", [["y", null, null]], null, ["list", "x", "y"]]]]]], ["call", "range", 10000]]]},
+  {"src": "range(100).map(x => x)", "fuel": 50, "fault": "fuel", "core": ["twig", 2, ["method", ["call", "range", 100], "map", ["fn", [["x", null, null]], null, "x"]]]},
+  {"src": "(x => x(x))(x => x(x))", "fault": "depth", "core": ["twig", 2, ["call", ["fn", [["x", null, null]], null, ["call", "x", "x"]], ["fn", [["x", null, null]], null, ["call", "x", "x"]]]]},
+  {"src": "attempt(() => range(100000).map(x => x))", "fuel": 1000, "fault": "fuel", "note": "fatal faults aren't catchable", "core": ["twig", 2, ["call", "attempt", ["fn", [], null, ["method", ["call", "range", 100000], "map", ["fn", [["x", null, null]], null, "x"]]]]]},
+  {"src": "let a = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]; let b = [a, a, a, a, a, a, a, a, a, a]; let c = [b, b, b, b, b, b, b, b, b, b]; let d = [c, c, c, c, c, c, c, c, c, c]; let e = [d, d, d, d, d, d, d, d, d, d]; let f = [e, e, e, e, e, e, e, e, e, e]; [f, f]", "fault": "limit", "note": "size counts shared parts each time", "core": ["twig", 2, ["let", "a", null, ["list", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], ["let", "b", null, ["list", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a"], ["let", "c", null, ["list", "b", "b", "b", "b", "b", "b", "b", "b", "b", "b"], ["let", "d", null, ["list", "c", "c", "c", "c", "c", "c", "c", "c", "c", "c"], ["let", "e", null, ["list", "d", "d", "d", "d", "d", "d", "d", "d", "d", "d"], ["let", "f", null, ["list", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e"], ["list", "f", "f"]]]]]]]]},
+  {"src": "\"ab\".replace(\"a\", range(0).join(\"\"))", "expect": "b", "core": ["twig", 2, ["method", ["lit", "ab"], "replace", ["lit", "a"], ["method", ["call", "range", 0], "join", ["lit", ""]]]]},
+  {"src": "do { x <- range(1000); y <- range(1000); x + y }", "fault": "fuel", "core": ["twig", 2, ["do", null, ["bind", "x", null, ["call", "range", 1000], ["bind", "y", null, ["call", "range", 1000], ["pure", ["+", "x", "y"]]]]]]},
+  {"src": "sequence(range(30).map(i => [1, 2]))", "fault": "limit", "core": ["twig", 2, ["call", "sequence", ["method", ["call", "range", 30], "map", ["fn", [["i", null, null]], null, ["list", 1, 2]]]]]}
+ ]}

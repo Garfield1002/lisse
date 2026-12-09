@@ -49,6 +49,9 @@ class Conformance(unittest.TestCase):
                 total += 1
                 label = f"{os.path.basename(path)}#{i}: {case.get('src', case.get('core'))!s:.120}"
                 with self.subTest(label):
+                    if "src" in case and "core" in case:
+                        self.assertEqual(twig.parse(case["src"]), case["core"],
+                                         f"{label}: stale core: run python3 tools/freeze.py")
                     out, trace = run_case(case, hosts)
                     if "expect" in case:
                         self.assertEqual(out[0], "ok", f"{label}: got {out}")
