@@ -71,6 +71,19 @@ class Runtime:
         """Apply a Lisse function value to arguments (Lisse values)."""
         return to_host(self.machine.call(fn, list(args), named or None), self.poll)
 
+    def encode(self, value):
+        """A Lisse value -> its encoding {"lisse": 1, "value": ..., "shared"?: [...]} (spec/values.md): plain JSON
+        data. Faults unencodable for a value that can't be written (an interpreter-internal function)."""
+        from .encoding import encode
+        return encode(value, self.poll)
+
+    def decode(self, envelope):
+        """An encoding -> the Lisse value. Untrusted input is fine: anything malformed is the fault bad_value.
+        Decoded closures resolve free names in this runtime's environment; $command needs this runtime's host
+        to offer the command."""
+        from .encoding import decode
+        return decode(envelope, self.machine.globals, self._env, self.machine, self.poll)
+
     def inspect(self, plan):
         """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything (a copy: changing
         it changes nothing that runs)."""

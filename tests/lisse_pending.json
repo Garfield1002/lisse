@@ -4,8 +4,6 @@
  "{f: x => x + 1}.f(1)": "user decision: no library methods; r.f(x) reads the field f",
  "_ => _": "stage 5: value encoding",
  "strict 1 + 1": "later: static checking (strict) not offered yet",
- "let add = (a, b) => a + b; encode(add @ {a: 1} @ {b: 2}) == encode(add @ {b: 2} @ {a: 1})": "stage 5: value encoding",
- "let f = x => x; encode(f @ {}) == encode(f)": "stage 5: value encoding",
  "let add = (a, b: Int) => a + b; sig(add @ {a: 1})": "changed: sig gives type values (Twig gave text); comparable with stage 5's encoding",
  "sig((x: Int, n: Int = 1): Int => x * n)": "changed: sig gives type values (Twig gave text); comparable with stage 5's encoding",
  "sig(map)": "changed: sig gives type values (Twig gave text); comparable with stage 5's encoding",
