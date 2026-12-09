@@ -1,0 +1,894 @@
+"""The standard library's native functions and the standard computational dictionaries (spec/stdlib.md).
+
+Each native has named parameters (so `@` binds them and `sig` shows them). A native that calls Lisse functions is a
+generator yielding Call requests to the machine (see machine.py), so it never re-enters the host stack.
+"""
+
+import inspect
+import math
+
+from .values import (Fault, Tagged, NONE, NOPAY, Closure, Native, Partial, FUNCTIONS, describe, is_num, is_int,
+                     norm, equal, numstr, quote, SAFE)
+from .machine import Call, TailCall, Env, fn_name
+from .core import prepare
+
+LIB = {}          # name -> Native (or a plain value, e.g. none)
+
+
+def native(name, params="", rest=False):
+    """Register a native. params: space-separated names; a leading ? marks an optional one."""
+    spec = []
+    for p in params.split():
+        spec.append((p.lstrip("?"), not p.startswith("?")))
+
+    def deco(fn):
+        LIB[name] = Native(name, spec, fn, inspect.isgeneratorfunction(fn), rest)
+        return fn
+    return deco
+
+
+# ------------------------------------------------------------------------------------------------------- helpers
+
+def _list(name, v):
+    if type(v) is not list:
+        raise Fault("type", f"{name}: expected a List, got {describe(v)}")
+    return v
+
+
+def _str(name, v):
+    if type(v) is not str:
+        raise Fault("type", f"{name}: expected a Str, got {describe(v)}")
+    return v
+
+
+def _rec(name, v):
+    if type(v) is not dict:
+        raise Fault("type", f"{name}: expected a Record, got {describe(v)}")
+    return v
+
+
+def _num(name, v):
+    if not is_num(v):
+        raise Fault("type", f"{name}: expected a Num, got {describe(v)}")
+    return v
+
+
+def _nat(name, v):
+    if not is_int(v) or v < 0:
+        raise Fault("type", f"{name}: expected a non-negative Int, got {describe(v)}")
+    return v
+
+
+def is_fn(v):
+    return isinstance(v, FUNCTIONS) or hasattr(v, "apply")
+
+
+def _fn(name, v):
+    if not is_fn(v):
+        raise Fault("type", f"{name}: expected a function, got {describe(v)}")
+    return v
+
+
+def _pred(name, r):
+    if r is not True and r is not False:
+        raise Fault("type", f"{name}: the function must give a Bool, got {describe(r)}")
+    return r
+
+
+def _sort_keys(name, keys):
+    if keys and not (all(is_num(k) for k in keys) or all(type(k) is str for k in keys)):
+        raise Fault("type", f"{name}: keys must be all numbers or all strings")
+
+
+def _opt(v):
+    return NONE if v is NOPAY else Tagged("some", v)
+
+
+# ------------------------------------------------------------------------------------------------ arithmetic
+
+def arith(op, a, b):
+    if op == "add":
+        ta, tb = type(a), type(b)
+        if ta is str and tb is str:
+            return a + b
+        if ta is list and tb is list:
+            return a + b
+    if not (is_num(a) and is_num(b)):
+        if op == "add":
+            raise Fault("type", f"add: expected two numbers, strings or lists, got {describe(a)} and {describe(b)}")
+        raise Fault("type", f"{op}: expected two numbers, got {describe(a)} and {describe(b)}")
+    if op in ("div", "mod") and b == 0:
+        raise Fault("div_zero", "division by zero")
+    try:
+        if op == "add":
+            r = a + b
+        elif op == "sub":
+            r = a - b
+        elif op == "mul":
+            r = a * b
+        elif op == "div":
+            r = a / b
+        elif is_int(a) and is_int(b):
+            r = abs(a) % abs(b)
+            r = -r if a < 0 else r
+        else:
+            r = math.fmod(a, b)
+    except OverflowError:
+        raise Fault("overflow", "number overflow")
+    if not -SAFE <= r <= SAFE:
+        raise Fault("overflow", "number overflow")
+    return norm(r)
+
+
+for _op in ("add", "sub", "mul", "div", "mod"):
+    native(_op, "a b")(lambda a, b, _op=_op: arith(_op, a, b))
+
+
+@native("neg", "x")
+def b_neg(x):
+    if not is_num(x):
+        raise Fault("type", f"neg: expected a number, got {describe(x)}")
+    return norm(-x) if x != 0 else 0
+
+
+@native("not", "x")
+def b_not(x):
+    if x is not True and x is not False:
+        raise Fault("type", f"not: expected a Bool, got {describe(x)}")
+    return not x
+
+
+def compare(op, a, b):
+    if not ((is_num(a) and is_num(b)) or (type(a) is str and type(b) is str)):
+        raise Fault("type", f"{op}: expected two numbers or two strings, got {describe(a)} and {describe(b)}")
+    return {"lt": a < b, "lte": a <= b, "gt": a > b, "gte": a >= b}[op]
+
+
+for _op in ("lt", "lte", "gt", "gte"):
+    native(_op, "a b")(lambda a, b, _op=_op: compare(_op, a, b))
+
+native("eq", "a b")(lambda a, b: equal(a, b))
+native("neq", "a b")(lambda a, b: not equal(a, b))
+
+
+# ------------------------------------------------------------------------------------------- data construction
+
+@native("list", "", rest=True)
+def b_list(items):
+    return items
+
+
+@native("tag", "name ?value")
+def b_tag(name, value):
+    if type(name) is not str or name == "":
+        raise Fault("type", f"tag: the name is a non-empty Str, got {describe(name)}")
+    return Tagged(name, value)
+
+
+@native("is_tag", "value name")
+def b_is_tag(value, name):
+    _str("is_tag", name)
+    return type(value) is Tagged and value.tag == name
+
+
+for _t, _p in (("some", "value"), ("ok", "value"), ("err", "error"), ("known", "value"), ("unknown", "reason")):
+    native(_t, _p)(lambda v, _t=_t: Tagged(_t, v))
+LIB["none"] = NONE
+
+
+# ------------------------------------------------------------------------------------------------------ access
+
+MISSING = object()
+
+
+def index(v, i, soft=False):
+    """v[i] / v.i: a record field, a list element or a string's code point."""
+    tv = type(v)
+    if tv is dict:
+        if type(i) is not str:
+            raise Fault("type", f"a record key is a string, got {describe(i)}")
+        if i in v:
+            return v[i]
+        if soft:
+            return MISSING
+        raise Fault("no_field", f"no field {quote(i)}" + (f" (has {', '.join(sorted(v)[:10])})" if v else ""))
+    if tv is list or tv is str:
+        if not is_int(i):
+            raise Fault("type", f"an index is an integer, got {describe(i)}")
+        if 0 <= i < len(v):
+            return v[i]
+        if soft:
+            return MISSING
+        raise Fault("index", f"index {i} out of range (length {len(v)})")
+    getter = getattr(v, "member", None)
+    if getter is not None and type(i) is str:
+        r = getter(i)
+        if r is not MISSING:
+            return r
+        if soft:
+            return MISSING
+        raise Fault("no_field", f"{describe(v)} has no member {quote(i)}")
+    if tv is Tagged:
+        raise Fault("type", f"field {quote(i)} of {describe(v)}: use match, ?. or ??")
+    raise Fault("type", f"field {quote(i)} of {describe(v)}")
+
+
+@native("get", "value key")
+def b_get(value, key):
+    return index(value, key)
+
+
+def _get_opt(v, k):
+    if v is None:
+        return NONE
+    r = index(v, k, soft=True)
+    return NONE if r is MISSING else Tagged("some", r)
+
+
+@native("get_opt", "value key")
+def b_get_opt(value, key):
+    """value?.key: on a plain value or an Option, an Option (some(field) / none); on Known and Result it maps inside
+    the context; none, null, unknown and err pass through."""
+    c = context_name(value) if type(value) is Tagged else None
+    if c is None:
+        return _get_opt(value, key)
+    if value.tag in ("none", "unknown", "err"):
+        return value
+    if value.tag == "some":
+        return _get_opt(value.value, key)
+    return Tagged(value.tag, _get_opt(value.value, key))
+
+
+@native("or_else", "value default")
+def b_or_else(value, default):
+    """value ?? default (default is a zero-argument function, called only when needed)."""
+    if value is None:
+        return TailCall(default, [])
+    if type(value) is Tagged and context_name(value) is not None:
+        if value.tag in ("none", "unknown", "err"):
+            return TailCall(default, [])
+        return value.value
+    return value
+
+
+@native("method", "receiver name", rest=True)
+def b_method(receiver, name, args):
+    """receiver.name(args...): on a record (or anything with members), its field `name` called with args; on any
+    other kind of value, the standard library's `name` called with the receiver first."""
+    _str("method", name)
+    if type(receiver) is dict or hasattr(receiver, "member"):
+        return TailCall(index(receiver, name), args)
+    f = LIB.get(name)
+    if not isinstance(f, Native):
+        raise Fault("type", f"{describe(receiver)} has no method {quote(name)}")
+    return TailCall(f, [receiver] + args)
+
+
+# ---------------------------------------------------------------------------------------- functions and partials
+
+def params_of(f):
+    """[(name, required)] of a function's still-unbound named parameters."""
+    if isinstance(f, Closure):
+        return [(p.name, p.default is None) for p in f.params if p.name != "_"]
+    if isinstance(f, Native):
+        return list(f.params)
+    if isinstance(f, Partial):
+        return [(n, r) for n, r in params_of(f.fn) if n not in f.bound]
+    ps = getattr(f, "params_of", None)
+    if ps is not None:
+        return ps()
+    raise Fault("type", f"expected a function, got {describe(f)}")
+
+
+@native("bind", "fn values")
+def b_bind(fn, values):
+    """fn @ values: bind named parameters; never calls fn."""
+    _fn("bind", fn)
+    _rec("bind", values)
+    if not values:
+        return fn
+    base, bound = (fn.fn, dict(fn.bound)) if isinstance(fn, Partial) else (fn, {})
+    open_names = {n for n, _ in params_of(fn)}
+    for k in values:
+        if k in bound:
+            raise Fault("rebind", f"{quote(k)} is already bound")
+        if k not in open_names:
+            have = ", ".join(n for n, _ in params_of(fn)) or "none"
+            raise Fault("arg", f"{fn_name(fn)} has no parameter {quote(k)} (parameters: {have})")
+    bound.update(values)
+    return Partial(base, dict(sorted(bound.items())))
+
+
+@native("id", "x")
+def b_id(x):
+    return x
+
+
+_COMPOSE = prepare(["fn", ["x"], ["f", ["g", "x"]]], bound=("f", "g"))
+
+
+@native("compose", "f g")
+def b_compose(f, g):
+    from .machine import make_closure
+    _fn("compose", f), _fn("compose", g)
+    return make_closure(_COMPOSE, Env({"f": f, "g": g}, None))
+
+
+@native("attempt", "action")
+def b_attempt(action):
+    """attempt(() => e): ok(value), or err({code, message}) for a catchable fault. Plans: see plans.py."""
+    hook = ATTEMPT_HOOKS.get(type(action))
+    if hook is not None:
+        return hook(action)
+    _fn("attempt", action)
+    try:
+        v = yield Call(action, [])
+    except Fault as f:
+        if f.fatal:
+            raise
+        return Tagged("err", f.as_record())
+    return Tagged("ok", v)
+
+
+ATTEMPT_HOOKS = {}
+
+
+# ----------------------------------------------------------------------------------- computational dictionaries
+
+TAG_CONTEXT = {"some": "Option", "none": "Option", "ok": "Result", "err": "Result", "known": "Known",
+               "unknown": "Known"}
+SUCCESS = {"Option": "some", "Result": "ok", "Known": "known"}
+CONTEXT_OF = []         # extra (value -> context name or None) rules, e.g. plans
+DICTS = {}              # context name -> the dictionary record
+DICT_NAMES = {}         # id(dictionary) -> name, for messages
+
+
+def context_name(v):
+    t = type(v)
+    if t is list:
+        return "List"
+    if t is Tagged:
+        c = TAG_CONTEXT.get(v.tag)          # only well-formed variants are computations
+        if c is not None and v.has_value == (v.tag != "none"):
+            return c
+        return None
+    for rule in CONTEXT_OF:
+        c = rule(v)
+        if c is not None:
+            return c
+    return None
+
+
+def need(v, ctx, what):
+    c = context_name(v)
+    if c is None:
+        if what == "do: a statement":
+            raise Fault("context", f"a statement in a do block must be a computation, got {describe(v)}: use let")
+        raise Fault("context", f"{what}: expected a computation" + (f" in {ctx}" if ctx else "")
+                    + f", got {describe(v)}")
+    if ctx is not None and c != ctx:
+        raise Fault("context", f"{what}: a {c} where a {ctx} was expected (convert it explicitly)")
+    return c
+
+
+def dict_name(d):
+    return DICT_NAMES.get(id(d), "this dictionary")
+
+
+def _tagged_dict(name):
+    s = SUCCESS[name]
+
+    def pure(value):
+        return Tagged(s, value)
+
+    def map_(m, f):
+        need(m, name, f"{name}.map")
+        if m.tag != s:
+            return m
+        r = yield Call(f, [m.value])
+        return Tagged(s, r)
+
+    def flat_map(m, f):
+        need(m, name, f"{name}.flat_map")
+        if m.tag != s:
+            return m
+        r = yield Call(f, [m.value])
+        need(r, name, f"{name}.flat_map's function result")
+        return r
+
+    def product(a, b):
+        need(a, name, f"{name}.product")
+        need(b, name, f"{name}.product")
+        if a.tag != s:
+            return a
+        if b.tag != s:
+            return b
+        return Tagged(s, [a.value, b.value])
+
+    def apply(mf, mx):
+        r = product(mf, mx)
+        if r.tag != s:
+            return r
+        y = yield Call(r.value[0], [r.value[1]])
+        return Tagged(s, y)
+
+    def has(value):
+        return context_name(value) == name
+    return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "apply": apply, "has": has}
+
+
+def _list_dict():
+    def pure(value):
+        return [value]
+
+    def map_(m, f):
+        need(m, "List", "List.map")
+        out = []
+        for x in m:
+            out.append((yield Call(f, [x])))
+        return out
+
+    def flat_map(m, f):
+        need(m, "List", "List.flat_map")
+        out = []
+        for x in m:
+            r = yield Call(f, [x])
+            need(r, "List", "List.flat_map's function result")
+            out.extend(r)
+        return out
+
+    def product(a, b):
+        need(a, "List", "List.product")
+        need(b, "List", "List.product")
+        return [[x, y] for x in a for y in b]
+
+    def apply(mf, mx):
+        out = []
+        for f, x in product(mf, mx):
+            out.append((yield Call(f, [x])))
+        return out
+
+    def has(value):
+        return type(value) is list
+    return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "apply": apply, "has": has}
+
+
+_DICT_PARAMS = {"pure": "value", "map": "m f", "flat_map": "m f", "product": "a b", "apply": "mf mx",
+                "has": "value"}
+
+
+def register_dict(name, impls):
+    d = {}
+    for op in sorted(impls):
+        fn = impls[op]
+        spec = [(p, True) for p in _DICT_PARAMS.get(op, "").split()] if op in _DICT_PARAMS else \
+            [(p, True) for p in inspect.signature(fn).parameters]
+        d[op] = Native(f"{name}.{op}", spec, fn, inspect.isgeneratorfunction(fn))
+    DICTS[name] = d
+    DICT_NAMES[id(d)] = name
+    LIB[name] = d
+    return d
+
+
+for _n in ("Option", "Result", "Known"):
+    register_dict(_n, _tagged_dict(_n))
+register_dict("List", _list_dict())
+
+
+def dict_of(ctx, what):
+    """A dictionary argument: a record with the operations (a standard one or a user's)."""
+    if type(ctx) is dict:
+        return ctx
+    getter = getattr(ctx, "dictionary", None)
+    if getter is not None:
+        return getter()
+    raise Fault("type", f"{what}: expected a computational dictionary (Option, Result, Known, List, Plan or a "
+                f"record of operations), got {describe(ctx)}")
+
+
+def _op(d, op, what):
+    f = d.get(op)
+    if f is None:
+        raise Fault("context", f"{what}: {dict_name(d)} has no {op}")
+    return f
+
+
+def context_dict(v, what):
+    return DICTS[need(v, None, what)]
+
+
+@native("context_of", "value")
+def b_context_of(value):
+    c = context_name(value)
+    return None if c is None else DICTS[c]
+
+
+@native("context_for", "value")
+def b_context_for(value):
+    """The dictionary of a computation (the first one bound in a do block fixes the block's context)."""
+    return context_dict(value, "do: a statement")
+
+
+@native("in_context", "ctx value")
+def b_in_context(ctx, value):
+    """value, checked to be a computation of ctx when ctx can tell (a final `<- e` in a do block)."""
+    d = dict_of(ctx, "do")
+    has = d.get("has")
+    if has is None:
+        return value
+    ok = yield Call(has, [value])
+    if ok is not True:
+        raise Fault("context", f"do: a {context_name(value) or describe(value)} where a {dict_name(d)} was expected")
+    return value
+
+
+@native("pure", "ctx value")
+def b_pure(ctx, value):
+    d = dict_of(ctx, "pure")
+    return TailCall(_op(d, "pure", "pure"), [value])
+
+
+def _generic(op, nfn):
+    def impl(m, f, ctx):
+        if nfn is not None:
+            _fn(op, f)
+        d = context_dict(m, op) if ctx is NOPAY or ctx is None else dict_of(ctx, op)
+        return TailCall(_op(d, op, op), [m, f])
+    return impl
+
+
+native("map", "m f ?ctx")(_generic("map", 1))
+native("flat_map", "m f ?ctx")(_generic("flat_map", 1))
+native("product", "a b ?ctx")(_generic("product", None))
+
+
+@native("apply", "mf mx ?ctx")
+def b_apply(mf, mx, ctx):
+    d = context_dict(mf, "apply") if ctx is NOPAY or ctx is None else dict_of(ctx, "apply")
+    if "apply" in d:
+        return TailCall(d["apply"], [mf, mx])
+    pair = yield Call(_op(d, "product", "apply"), [mf, mx])
+    return TailCall(_op(d, "map", "apply"), [pair, LIB["%apply_pair"]])
+
+
+native("%apply_pair", "pair")(lambda pair: TailCall(pair[0], [pair[1]]))
+
+
+@native("sequence", "ms ?ctx")
+def b_sequence(ms, ctx):
+    if type(ms) is not list:
+        raise Fault("type", f"sequence: expected a list of computations, got {describe(ms)}")
+    given = not (ctx is NOPAY or ctx is None)
+    if not ms:
+        if not given:
+            raise Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)")
+        return TailCall(_op(dict_of(ctx, "sequence"), "pure", "sequence"), [[]])
+    d = dict_of(ctx, "sequence") if given else context_dict(ms[0], "sequence")
+    name = DICT_NAMES.get(id(d))
+    if name in SUCCESS or name == "List":
+        for m in ms:
+            need(m, name, "sequence")
+        if name == "List":
+            rows = [[]]
+            for m in ms:
+                rows = [r + [x] for r in rows for x in m]
+            return rows
+        s = SUCCESS[name]
+        for m in ms:
+            if m.tag != s:
+                return m      # the first failure, left to right (as product does)
+        return Tagged(s, [m.value for m in ms])
+    if "sequence" in d:
+        return TailCall(d["sequence"], [ms])
+    # derived: fold with product and map (no dependence between elements)
+    acc = yield Call(_op(d, "pure", "sequence"), [[]])
+    for m in ms:
+        pair = yield Call(_op(d, "product", "sequence"), [acc, m])
+        acc = yield Call(_op(d, "map", "sequence"), [pair, LIB["%snoc"]])
+    return acc
+
+
+native("%snoc", "pair")(lambda pair: pair[0] + [pair[1]])
+
+
+@native("traverse", "xs f ?ctx")
+def b_traverse(xs, f, ctx):
+    _fn("traverse", f)
+    if type(xs) is not list:
+        raise Fault("type", f"traverse: expected a list, got {describe(xs)}")
+    if not xs and (ctx is NOPAY or ctx is None):
+        raise Fault("context", "can't tell the context of an empty list: pass one, e.g. traverse(xs, f, Option)")
+    ms = []
+    for x in xs:
+        ms.append((yield Call(f, [x])))
+    return TailCall(LIB["sequence"], [ms, ctx] if ctx is not NOPAY else [ms])
+
+
+@native("to_result", "value error")
+def b_to_result(value, error):
+    if type(value) is Tagged and context_name(value) in ("Option", "Known"):
+        if value.tag in ("some", "known"):
+            return Tagged("ok", value.value)
+        return Tagged("err", error)
+    raise Fault("type", f"to_result: expected an Option or a Known, got {describe(value)}")
+
+
+@native("to_option", "value")
+def b_to_option(value):
+    if type(value) is Tagged and context_name(value) in ("Result", "Known"):
+        if value.tag in ("ok", "known"):
+            return Tagged("some", value.value)
+        return NONE
+    raise Fault("type", f"to_option: expected a Result or a Known, got {describe(value)}")
+
+
+# ------------------------------------------------------------------------------------------------- collections
+
+@native("len", "value")
+def b_len(value):
+    if type(value) in (str, list, dict):
+        return len(value)
+    raise Fault("type", f"len: expected a Str, List or Record, got {describe(value)}")
+
+
+@native("filter", "xs f")
+def b_filter(xs, f):
+    out = []
+    for x in _list("filter", xs):
+        if _pred("filter", (yield Call(f, [x]))):
+            out.append(x)
+    return out
+
+
+@native("reduce", "xs init f")
+def b_reduce(xs, init, f):
+    acc = init
+    for x in _list("reduce", xs):
+        acc = yield Call(f, [acc, x])
+    return acc
+
+
+@native("sort_by", "xs f")
+def b_sort_by(xs, f):
+    keys = []
+    for x in _list("sort_by", xs):
+        keys.append((yield Call(f, [x])))
+    _sort_keys("sort_by", keys)
+    order = sorted(range(len(xs)), key=lambda i: keys[i])
+    return [xs[i] for i in order]
+
+
+@native("sort", "xs")
+def b_sort(xs):
+    _sort_keys("sort", _list("sort", xs))
+    return sorted(xs)
+
+
+native("reverse", "xs")(lambda xs: _list("reverse", xs)[::-1])
+
+
+@native("take", "xs n")
+def b_take(xs, n):
+    _nat("take", n)
+    return _list("take", xs)[:n]
+
+
+@native("drop", "xs n")
+def b_drop(xs, n):
+    _list("drop", xs)
+    return xs[_nat("drop", n):]
+
+
+@native("zip", "a b")
+def b_zip(a, b):
+    n = min(len(_list("zip", a)), len(_list("zip", b)))
+    return [[a[i], b[i]] for i in range(n)]
+
+
+@native("any", "xs f")
+def b_any(xs, f):
+    for x in _list("any", xs):
+        if _pred("any", (yield Call(f, [x]))):
+            return True
+    return False
+
+
+@native("all", "xs f")
+def b_all(xs, f):
+    for x in _list("all", xs):
+        if not _pred("all", (yield Call(f, [x]))):
+            return False
+    return True
+
+
+@native("count", "xs ?f")
+def b_count(xs, f):
+    _list("count", xs)
+    if f is NOPAY:
+        return len(xs)
+    n = 0
+    for x in xs:
+        if _pred("count", (yield Call(f, [x]))):
+            n += 1
+    return n
+
+
+@native("sum", "xs")
+def b_sum(xs):
+    total = 0
+    for x in _list("sum", xs):
+        total = arith("add", total, _num("sum", x))
+    return total
+
+
+def _minmax(name, xs, pick):
+    _sort_keys(name, _list(name, xs))
+    return _opt(pick(xs) if xs else NOPAY)
+
+
+native("min", "xs")(lambda xs: _minmax("min", xs, min))
+native("max", "xs")(lambda xs: _minmax("max", xs, max))
+
+
+@native("group_by", "xs f")
+def b_group_by(xs, f):
+    out = {}
+    for x in _list("group_by", xs):
+        k = yield Call(f, [x])
+        if type(k) is not str:
+            raise Fault("type", f"group_by: keys are strings, got {describe(k)}")
+        out.setdefault(k, []).append(x)
+    return dict(sorted(out.items()))
+
+
+@native("unique", "xs")
+def b_unique(xs):
+    out = []
+    for x in _list("unique", xs):
+        if not any(equal(x, y) for y in out):
+            out.append(x)
+    return out
+
+
+@native("range", "a ?b")
+def b_range(a, b):
+    lo, hi = (0, a) if b is NOPAY else (a, b)
+    if not (is_int(lo) and is_int(hi)):
+        raise Fault("type", "range: expected integers")
+    return list(range(lo, hi))
+
+
+@native("find", "xs f")
+def b_find(xs, f):
+    for x in _list("find", xs):
+        if _pred("find", (yield Call(f, [x]))):
+            return Tagged("some", x)
+    return NONE
+
+
+native("first", "xs")(lambda xs: Tagged("some", xs[0]) if _list("first", xs) else NONE)
+native("last", "xs")(lambda xs: Tagged("some", xs[-1]) if _list("last", xs) else NONE)
+
+
+@native("concat", "xss")
+def b_concat(xss):
+    out = []
+    for xs in _list("concat", xss):
+        out.extend(_list("concat", xs))
+    return out
+
+
+native("keys", "r")(lambda r: sorted(_rec("keys", r)))
+native("values", "r")(lambda r: [r[k] for k in sorted(_rec("values", r))])
+native("entries", "r")(lambda r: [[k, r[k]] for k in sorted(_rec("entries", r))])
+
+
+@native("merge", "a b")
+def b_merge(a, b):
+    out = dict(_rec("merge", a))
+    out.update(_rec("merge", b))
+    return dict(sorted(out.items()))
+
+
+def _names(name, ks):
+    if type(ks) is not list or not all(type(k) is str for k in ks):
+        raise Fault("type", f"{name}: expected a list of strings")
+    return ks
+
+
+@native("pick", "r keys")
+def b_pick(r, keys):
+    _rec("pick", r)
+    return dict(sorted((k, r[k]) for k in _names("pick", keys) if k in r))
+
+
+@native("omit", "r keys")
+def b_omit(r, keys):
+    drop = set(_names("omit", keys))
+    return {k: v for k, v in _rec("omit", r).items() if k not in drop}
+
+
+@native("has", "r key")
+def b_has(r, key):
+    return _str("has", key) in _rec("has", r)
+
+
+# ------------------------------------------------------------------------------------------------------ strings
+
+native("lower", "s")(lambda s: _str("lower", s).lower())
+native("upper", "s")(lambda s: _str("upper", s).upper())
+native("trim", "s")(lambda s: _str("trim", s).strip(" \t\n\r\x0b\x0c"))
+
+
+@native("split", "s sep")
+def b_split(s, sep):
+    _str("split", s)
+    return list(s) if _str("split", sep) == "" else s.split(sep)
+
+
+@native("join", "xs sep")
+def b_join(xs, sep):
+    parts = [_str("join", x) for x in _list("join", xs)]
+    return _str("join", sep).join(parts)
+
+
+@native("contains", "v x")
+def b_contains(v, x):
+    if type(v) is str:
+        return _str("contains", x) in v
+    if type(v) is list:
+        return any(equal(x, y) for y in v)
+    raise Fault("type", f"contains: expected a Str or a List, got {describe(v)}")
+
+
+@native("starts_with", "s prefix")
+def b_starts_with(s, prefix):
+    _str("starts_with", prefix)
+    return _str("starts_with", s).startswith(prefix)
+
+
+@native("ends_with", "s suffix")
+def b_ends_with(s, suffix):
+    _str("ends_with", suffix)
+    return _str("ends_with", s).endswith(suffix)
+
+
+@native("replace", "s old new")
+def b_replace(s, old, new):
+    _str("replace", s), _str("replace", old), _str("replace", new)
+    if old == "":
+        raise Fault("arg", "replace: the text to replace is empty")
+    return s.replace(old, new)
+
+
+@native("str", "v")
+def b_str(v):
+    if type(v) is str:
+        return v
+    if v is None:
+        return "null"
+    if v is True or v is False:
+        return "true" if v else "false"
+    if is_num(v):
+        return numstr(v)
+    raise Fault("type", f"str: expected a number, string, bool or null, got {describe(v)}")
+
+
+# ------------------------------------------------------------------------------------------------------ numbers
+
+def _round_half_away(x):
+    return math.floor(x + 0.5) if x >= 0 else -math.floor(-x + 0.5)
+
+
+native("round", "x")(lambda x: x if is_int(x) else norm(_round_half_away(_num("round", x))))
+native("floor", "x")(lambda x: norm(math.floor(_num("floor", x))))
+native("ceil", "x")(lambda x: norm(math.ceil(_num("ceil", x))))
+native("abs", "x")(lambda x: norm(abs(_num("abs", x))))
+
+
+@native("clamp", "x lo hi")
+def b_clamp(x, lo, hi):
+    _num("clamp", x), _num("clamp", lo), _num("clamp", hi)
+    if lo > hi:
+        raise Fault("arg", "clamp: lo > hi")
+    return min(max(x, lo), hi)

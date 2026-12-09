@@ -1,0 +1,283 @@
+"""Runtime values, faults, numbers, equality and canonical JSON text (spec/core.md §values).
+
+Plain data is Python's own: None, bool, int/float (normalised: see norm), str, list (treated as immutable), dict
+(a record, string keys, kept in code-point key order where Lisse builds it). Everything else is a small class below.
+"""
+
+import json
+import math
+
+SAFE = 2 ** 53 - 1
+MAX_FLOAT_INT = 2 ** 1024 - 2 ** 970
+QUOTE_MAX = 200
+
+# Faults that attempt() never catches: cancellation (from the embedder) and interpreter safety violations.
+FATAL = {"cancelled", "internal", "bad_core"}
+
+
+class Fault(Exception):
+    """A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message})."""
+
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code, self.message = code, message
+
+    @property
+    def fatal(self):
+        return self.code in FATAL
+
+    def as_record(self):
+        return {"code": self.code, "message": self.message}
+
+
+def quote(s):
+    s = str(s)
+    return s if len(s) <= QUOTE_MAX else s[:QUOTE_MAX] + "…"
+
+
+# --------------------------------------------------------------------------------------------------- value classes
+
+NOPAY = object()   # a tag without a payload; also "argument not given" for optional native parameters
+
+
+class Tagged:
+    __slots__ = ("tag", "value")
+
+    def __init__(self, tag, value=NOPAY):
+        self.tag, self.value = tag, value
+
+    @property
+    def has_value(self):
+        return self.value is not NOPAY
+
+    def __repr__(self):
+        return f"#{self.tag}" if self.value is NOPAY else f"#{self.tag}({self.value!r})"
+
+
+NONE = Tagged("none")
+
+
+class Param:
+    """A function parameter: a name ("_" binds nothing), and optional type and default *expressions* (canonical
+    ASTs), evaluated lazily in the closure's scope extended with the earlier parameters."""
+    __slots__ = ("name", "type", "default")
+
+    def __init__(self, name, type_=None, default=None):
+        self.name, self.type, self.default = name, type_, default
+
+    @property
+    def simple(self):
+        return self.type is None and self.default is None
+
+
+class Closure:
+    """A lexical closure over a canonical body. ret: a return-type expression or None. node: the ["fn", ...] AST it
+    was made from (for encoding)."""
+    __slots__ = ("params", "body", "ret", "env", "node", "simple")
+
+    def __init__(self, params, body, ret, env, node):
+        self.params, self.body, self.ret, self.env, self.node = params, body, ret, env, node
+        self.simple = ret is None and all(p.simple for p in params)
+
+
+class Native:
+    """A function implemented by the interpreter. params: [(name, required)]. impl(*args) gets one argument per
+    parameter (NOPAY for an optional one not given); it returns a value, a TailCall/TailEval, or is a generator
+    that yields Call/Eval requests (see machine.py)."""
+    __slots__ = ("name", "params", "impl", "gen", "rest")
+
+    def __init__(self, name, params, impl, gen, rest=False):
+        self.name, self.params, self.impl, self.gen, self.rest = name, params, impl, gen, rest
+
+    def __repr__(self):
+        return f"<native {self.name}>"
+
+
+class Partial:
+    """f @ bound: never nested (binding a partial merges into one)."""
+    __slots__ = ("fn", "bound")
+
+    def __init__(self, fn, bound):
+        self.fn, self.bound = fn, bound
+
+
+FUNCTIONS = (Closure, Native, Partial)
+
+
+def kind(v):
+    if v is None:
+        return "null"
+    if v is True or v is False:
+        return "bool"
+    t = type(v)
+    if t is int or t is float:
+        return "num"
+    if t is str:
+        return "str"
+    if t is list:
+        return "list"
+    if t is dict:
+        return "record"
+    if t is Tagged:
+        return "tagged"
+    if isinstance(v, FUNCTIONS):
+        return "function"
+    k = getattr(v, "KIND", None)
+    if k:
+        return k
+    raise Fault("internal", f"not a Lisse value: {type(v).__name__}")
+
+
+def describe(v):
+    """A short name of a value's type for messages: Int, Num, Str, List, #some, function, ..."""
+    k = kind(v)
+    if k == "num":
+        return "Int" if is_int(v) else "Num"
+    if k == "tagged":
+        return "#" + v.tag
+    return {"null": "Null", "bool": "Bool", "str": "Str", "list": "List", "record": "Record"}.get(k, k)
+
+
+# --------------------------------------------------------------------------------------------------------- numbers
+
+def is_num(v):
+    t = type(v)
+    return t is int or t is float
+
+
+def is_int(v):
+    return type(v) is int
+
+
+def norm(x):
+    """One representation per number, the one JS has: integral and safe -> int, else float; no -0, inf or NaN."""
+    if type(x) is int:
+        if -SAFE <= x <= SAFE:
+            return x
+        if -MAX_FLOAT_INT < x < MAX_FLOAT_INT:
+            return float(x)
+        raise Fault("overflow", "number overflow")
+    if not math.isfinite(x):
+        raise Fault("overflow", "number overflow")
+    if x.is_integer() and -SAFE <= x <= SAFE:
+        return int(x)
+    return x
+
+
+def numstr(x):
+    """A number as JS's String(x) writes it."""
+    if isinstance(x, int):
+        return str(x)
+    if x == 0:
+        return "0"
+    sign = "-" if x < 0 else ""
+    r = repr(abs(x))
+    mant, _, exp = r.partition("e")
+    ip, _, fp = mant.partition(".")
+    raw = ip + fp
+    stripped = raw.lstrip("0")
+    n = len(ip) + (int(exp) if exp else 0) - (len(raw) - len(stripped))
+    digits = stripped.rstrip("0") or "0"
+    k = len(digits)
+    if k <= n <= 21:
+        out = digits + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * (-n) + digits
+    else:
+        e = n - 1
+        out = digits[0] + ("." + digits[1:] if k > 1 else "") + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return sign + out
+
+
+def well_formed(s):
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+        return "".join("�" if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
+    return s
+
+
+# -------------------------------------------------------------------------------------------------------- equality
+
+NO_EQUALITY = ("function", "plan")
+
+
+def equal(a, b):
+    """Deep structural equality. Values of different kinds are unequal; reaching a function or a plan on either
+    side is the fault no_equality. Comparison goes left to right, depth first, and stops at the first difference.
+    Iterative: any nesting depth."""
+    work = [(a, b)]
+    while work:
+        a, b = work.pop()
+        ka, kb = kind(a), kind(b)
+        for k in (ka, kb):
+            if k in NO_EQUALITY:
+                raise Fault("no_equality", f"{k}s have no equality")
+        if ka != kb:
+            return False
+        if ka in ("null",):
+            continue
+        if ka in ("bool", "num", "str"):
+            if a != b:
+                return False
+            continue
+        if ka == "list":
+            if len(a) != len(b):
+                return False
+            work.extend(reversed(list(zip(a, b))))
+            continue
+        if ka == "record":
+            ks = sorted(a)
+            if ks != sorted(b):
+                return False
+            work.extend(reversed([(a[k], b[k]) for k in ks]))
+            continue
+        if ka == "tagged":
+            if a.tag != b.tag or a.has_value != b.has_value:
+                return False
+            if a.has_value:
+                work.append((a.value, b.value))
+            continue
+        eq = getattr(a, "equal_parts", None)
+        if eq is None:
+            raise Fault("no_equality", f"{ka}s have no equality")
+        r = eq(b)                       # False, or a list of pairs still to compare
+        if r is False:
+            return False
+        work.extend(reversed(r))
+    return True
+
+
+# ----------------------------------------------------------------------------------------------- canonical text
+
+def dumps(j):
+    """Canonical JSON text: keys sorted by code point, no spaces, numbers as JS writes them."""
+    if j is None or isinstance(j, bool):
+        return json.dumps(j)
+    if isinstance(j, (int, float)):
+        return numstr(norm(j))
+    if isinstance(j, str):
+        return json.dumps(j, ensure_ascii=False)
+    if isinstance(j, list):
+        return "[" + ",".join(dumps(x) for x in j) + "]"
+    return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + dumps(j[k]) for k in sorted(j)) + "}"
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
+def _pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise DuplicateKey(f"duplicate key {k!r}")
+        d[k] = v
+    return d
+
+
+def loads(text):
+    """JSON text -> Python JSON, refusing duplicate keys (JSON parsers disagree on them) and non-finite numbers."""
+    def bad_const(c):
+        raise ValueError(f"not JSON: {c}")
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=bad_const)

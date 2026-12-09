@@ -1,0 +1,60 @@
+"""Lisse: a functional language for seamless composition. See spec/.
+
+    import lisse
+    lisse.evaluate(["let", {"x": 20}, ["add", "x", 22]])            # 42: a canonical AST
+    lisse.evaluate(lisse.parse("let x = 20; x + 22"))                 # the same, from surface syntax
+"""
+
+from .values import Fault, dumps, loads
+from .core import prepare, load_program, free_vars, CoreError, VERSION
+from .machine import Machine, Env
+from . import stdlib as _stdlib
+
+__all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",
+           "dumps", "loads", "free_vars", "standard_env"]
+
+
+def standard_env(host_values=None):
+    """The global environment: the standard library, under the host's names (which shadow it)."""
+    lib = dict(_stdlib.LIB)
+    lib.update({"lisse:" + k: v for k, v in _stdlib.LIB.items()})
+    env = Env(lib, None)
+    if host_values:
+        clash = sorted(k for k in host_values if k in lib)
+        if clash:
+            raise Fault("arg", f"a host can't redefine standard names: {', '.join(clash[:5])}")
+        env = Env(dict(host_values), env)
+    return env
+
+
+def machine(host_values=None, poll=None):
+    m = Machine(standard_env(host_values), poll=poll)
+    m.check = _stdlib.LIB.get("check")
+    m.conforms = _stdlib.LIB.get("conforms")
+    return m
+
+
+def evaluate(ast, values=None, host_values=None, poll=None):
+    """Evaluate a canonical expression (validated first). values: free variables as Lisse values. Raises Fault
+    (bad_core for an invalid AST)."""
+    try:
+        e = prepare(ast)
+    except CoreError as ex:
+        raise Fault("bad_core", str(ex))
+    m = machine(host_values, poll)
+    env = Env(dict(values), m.globals) if values else m.globals
+    return m.run(e, env)
+
+
+def parse(src):
+    """Surface source -> canonical AST."""
+    from .desugar import parse as _parse
+    return _parse(src)
+
+
+def run(ast, values=None):
+    """Never raises: {"ok": value} or {"fault": {code, message}}."""
+    try:
+        return {"ok": evaluate(ast, values)}
+    except Fault as f:
+        return {"fault": f.as_record()}
