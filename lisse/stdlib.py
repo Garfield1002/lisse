@@ -9,7 +9,7 @@ import math
 
 from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, FUNCTIONS, describe, is_num, is_int,
                      norm, equal, numstr, quote, SAFE)
-from .machine import Call, TailCall, Env, fn_name
+from .machine import Call, Eval, TailCall, Env, fn_name
 from .core import prepare
 
 LIB = {}          # name -> Native (or a plain value, e.g. none)
@@ -264,12 +264,15 @@ def params_of(f):
     ps = getattr(f, "params_of", None)
     if ps is not None:
         return ps()
+    if hasattr(f, "apply"):
+        return []
     raise Fault("type", f"expected a function, got {describe(f)}")
 
 
 @native("bind", "fn values")
 def b_bind(fn, values):
-    """fn @ values: bind named parameters; never calls fn."""
+    """fn @ values: bind named parameters; never calls fn. A bound value is checked now against its parameter's
+    type when that type's dependencies (earlier parameters) are all bound; otherwise when the function is called."""
     _fn("bind", fn)
     _rec("bind", values)
     if not values:
@@ -283,7 +286,27 @@ def b_bind(fn, values):
             have = ", ".join(n for n, _ in params_of(fn)) or "none"
             raise Fault("arg", f"{fn_name(fn)} has no parameter {quote(k)} (parameters: {have})")
     bound.update(values)
+    if isinstance(base, Closure):
+        for p, t, env, deps in resolvable_types(base, bound):
+            # newly bound, or bound earlier with a type that depended on something bound only now
+            if p.name in bound and (p.name in values or deps & set(values)):
+                bound[p.name] = yield Call(CHECK, [bound[p.name], (yield Eval(t, env)), f"parameter {p.name}"])
     return Partial(base, dict(sorted(bound.items())))
+
+
+def resolvable_types(f, known):
+    """(param, type expression, env) for each parameter of closure f whose type can be evaluated given the values
+    `known` (name -> value): its dependencies on f's parameters are all known."""
+    from .core import free_vars
+    names = {p.name for p in f.params if p.name != "_"}
+    out = []
+    for p in f.params:
+        if p.type is ABSENT:
+            continue
+        deps = free_vars(p.type) & names
+        if deps <= set(known):
+            out.append((p, p.type, Env({d: known[d] for d in deps}, f.env), deps))
+    return out
 
 
 @native("id", "x")
@@ -895,3 +918,87 @@ def b_clamp(x, lo, hi):
     if lo > hi:
         raise Fault("arg", "clamp: lo > hi")
     return min(max(x, lo), hi)
+
+
+# ------------------------------------------------------------------------------------------------------- types
+
+from . import types as T                    # noqa: E402
+from .types import CHECK, CONFORMS          # noqa: E402
+
+LIB["check"] = CHECK
+LIB["conforms"] = CONFORMS
+LIB.update(T.PRIM)
+for _name, _ctor in T.ctors(DICTS).items():
+    LIB[_name] = _ctor
+    if _ctor.dict is not None:
+        DICT_NAMES[id(_ctor.dict)] = _name
+
+
+@native("refine", "type predicate")
+def b_refine(type, predicate):
+    """The values of `type` for which `predicate` (pure, giving a Bool) holds."""
+    _fn("refine", predicate)
+    return T.Type("Refine", (T.as_type(type), predicate))
+
+
+@native("nominal", "id type")
+def b_nominal(id, type):
+    """A nominal type: values made by calling it, identified by `id` over the representation `type`."""
+    if not isinstance(id, str) or not id:
+        raise Fault("type", "nominal: the identity is a non-empty Str")
+    return T.NominalType("Nominal", (id, T.as_type(type)))
+
+
+@native("unbrand", "value")
+def b_unbrand(value):
+    if not isinstance(value, T.Branded):
+        raise Fault("type", f"unbrand: expected a nominal value, got {describe(value)}")
+    return value.value
+
+
+@native("type_of_brand", "value")
+def b_brand_id(value):
+    return value.id if isinstance(value, T.Branded) else None
+
+
+@native("type_name", "type")
+def b_type_name(type):
+    return T.type_str(T.as_type(type))
+
+
+@native("sig", "fn")
+def b_sig(fn):
+    """{params: [{name, type, required}], returns}: a function's still-unbound parameters, in order. A type that
+    depends on parameters not bound yet is #unresolved({needs: [names]})."""
+    _fn("sig", fn)
+    base, bound = (fn.fn, fn.bound) if isinstance(fn, Partial) else (fn, {})
+    params, returns = [], T.ANY
+    if isinstance(base, Closure):
+        from .core import free_vars
+        names = {p.name for p in base.params if p.name != "_"}
+        for p in base.params:
+            if p.name in bound:
+                continue
+            if p.type is ABSENT:
+                t = T.ANY
+            else:
+                deps = free_vars(p.type) & names
+                missing = sorted(deps - set(bound))
+                t = Tagged("unresolved", {"needs": missing}) if missing else \
+                    T.as_type((yield Eval(p.type, Env({d: bound[d] for d in deps}, base.env))))
+            params.append({"name": p.name, "required": p.default is ABSENT, "type": t})
+        if base.ret is not ABSENT:
+            deps = free_vars(base.ret) & names
+            missing = sorted(deps - set(bound))
+            returns = Tagged("unresolved", {"needs": missing}) if missing else \
+                T.as_type((yield Eval(base.ret, Env({d: bound[d] for d in deps}, base.env))))
+    elif isinstance(base, T.Contracted):
+        for (name, _), t in zip(base.params_of(), base.type.args[0]):
+            if name not in bound:
+                params.append({"name": name, "required": True, "type": t})
+        returns = base.type.args[1]
+    else:
+        for name, req in params_of(base):
+            if name not in bound:
+                params.append({"name": name, "required": req, "type": T.ANY})
+    return {"params": params, "returns": returns}

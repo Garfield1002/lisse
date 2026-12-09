@@ -97,6 +97,17 @@ class Desugar:
             return [L("is_tag", scope), x(e[1]), ["quote", e[2]]]
         if h == "let":
             return self.let(e[1], e[2], x(e[3]), lambda sc: self.expr(e[4], sc, under), scope, under)
+        if h == "letrec":
+            inner = scope | {self.bindable(n) for n, _, _ in e[1]}
+            binds = {}
+            for n, ty, v in e[1]:
+                val = self.expr(v, inner, under)
+                if ty is not None:
+                    val = [self.lib("check", inner), val, self.type(ty, inner, under)]
+                binds[n] = val
+            return ["letrec", binds, self.expr(e[2], inner, under)]
+        if h == "type":
+            return self.type(e[1], scope, under)
         if h == "match":
             subject = x(e[1])
             arms = []
@@ -120,6 +131,10 @@ class Desugar:
         h = t[0]
         if h == "lit":
             return ["quote", t[1]]
+        if h == "expr":
+            return self.expr(t[1], scope, under)
+        if h == "App":
+            return [self.expr(t[1], scope, under)] + [self.type(a, scope, under) for a in t[2]]
         if h == "Record":
             props = {k: self.type(v, scope, under) for k, v in t[1].items()}
             if not t[2] and not t[3]:

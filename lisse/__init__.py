@@ -29,8 +29,8 @@ def standard_env(host_values=None):
 
 def machine(host_values=None, poll=None):
     m = Machine(standard_env(host_values), poll=poll)
-    m.check = _stdlib.LIB.get("check")
-    m.conforms = _stdlib.LIB.get("conforms")
+    m.check = _stdlib.LIB["check"]
+    m.conforms = _stdlib.LIB["conforms"]
     return m
 
 

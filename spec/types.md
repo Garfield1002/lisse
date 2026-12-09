@@ -1,0 +1,89 @@
+# Lisse types
+
+Status: stage 2 (2026-12-09). Types are ordinary immutable values; contracts are checked at runtime, always.
+There is no static checker yet (D14): nothing here claims a guarantee established before execution.
+
+## 1. Type values
+
+| value | meaning |
+|---|---|
+| `Any`, `Null`, `Bool`, `Num`, `Int`, `Str`, `Type` | primitive types (`Type`: values that stand for a type) |
+| `List(T)`, `Map(T)`, `Option(T)`, `Known(T)`, `Result(T, E)` | constructed types (surface `List<T>`) |
+| `Tuple(A, B, ...)` | a list of exactly those types |
+| `Record(fields, {optional?: [names], open?: Bool})` | a record type; closed unless `open` |
+| `Union(A, B, ...)` | the first alternative that checks |
+| `Tag(name, T?)` | a tagged value with that tag (and a payload of `T`, or none) |
+| `Fn(params, returns)` | a function type; `params` a list of types (surface `(A, B) -> R`, `Fn<A, R>`) |
+| `refine(T, p)` | the values of `T` for which the pure predicate `p` gives `true` |
+| `nominal(id, T)` | a nominal type with identity `id` over the representation `T` |
+| `Lazy(() => T)` | a deferred type, evaluated when a value is checked against it (recursive types) |
+
+Type constructors are values too. Used where a type is expected, a constructor means its **default instantiation**
+(`List` = `List(Any)`, `Fn` = `Fn([Any], Any)`). `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) also
+carry their computational dictionary as members (`Option.pure`, `List.flat_map`): one name, one value, two uses
+(D9).
+
+**What stands for a type** (where a type is expected: annotations, `check`, constructor arguments): a type value; a
+type constructor (its default); `null` (the Null type); a **record whose values stand for types** (a closed record
+type: `{x: Int, y: Int}`); a **list** of them (a tuple type). Records and lists stay ordinary values everywhere else
+(D10). Surface sugar `{a: Int, b?: Str, ...}` is `Record({a: Int, b: Str}, {optional: ["b"], open: true})`.
+
+## 2. Contracts
+
+`check(value, T, label?)` returns the value if it conforms, else faults `contract` (the message names the label and
+the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` is the Boolean form.
+
+* Structural checks are deep. Records are closed unless open; optional fields may be absent.
+* `refine(T, p)`: the value is checked against `T`, then `p` is called on it; `p` must give a Bool (fault `type`
+  otherwise). A fault raised by the predicate (including a contract failing *inside* it) propagates as that fault:
+  it is distinguishable from a mismatch, and `conforms` does not turn it into `false`.
+* `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total); it is returned
+  **wrapped**: each call checks the arguments against `params` and the result against `R` (a higher-order
+  contract). A function's conformance to a function type is never "proved", only enforced at each call.
+* `Lazy(thunk)`: the thunk is called and its result checked against.
+* `nominal(id, T)`: only values made by calling the type conform. `N(v)` checks `v` against `T` and brands it;
+  `unbrand(n)` returns `v`. Identity is the string `id`. Branding grants no authority.
+
+## 3. Annotations
+
+Parameter types, defaults and return types are **expressions** (spec/core.md §5): evaluated when needed, in the
+closure's scope plus the earlier parameters. So types can depend on values:
+
+```lisse
+let Vector = (n: Int, T: Type) => refine(List<T>, xs => len(xs) == n);
+let replicate = (T: Type, n: Int, x: T): Vector(n, T) => range(n) |> map(_ => x);
+```
+
+`let x: T = e` is `let x = check(e, T)`; `p: T <- m` in `do` puts `T` on the continuation's parameter.
+
+## 4. Partial application and residual signatures
+
+`f @ {name: v}` (`bind`) checks a bound value against its parameter's type **as soon as that type's dependencies
+(earlier parameters) are all bound**: immediately for an independent type, later (at a later `@` or at the call) for
+a dependent one. A value bound before its dependency is checked when the dependency is bound. An incomplete function
+is never rejected because a dependent contract can't be evaluated yet.
+
+`sig(f)` gives `{params: [{name, type, required}], returns}` for the still-unbound parameters, in order, with
+**type values**. A type whose dependencies are not all bound is `#unresolved({needs: [names]})`; binding them
+resolves it:
+
+```lisse
+let Destination = replace => if replace then {new: Int, set: Int} else {new: Int};
+let transfer = (replace: Bool, source, destination: Destination(replace)) => ...;
+sig(transfer @ {replace: false})     // destination: {new: Int}
+```
+
+Dependency order can't be forward or cyclic: a parameter's type or default may read only earlier parameters
+(checked when the AST is validated).
+
+## 5. Equality of types
+
+Structural over descriptors (`{x: Int} == {x: Int}`; two nominal types are equal when their identities and
+representations are). A descriptor containing a function (a refinement predicate, a `Lazy` thunk) has **no
+equality** (fault `no_equality`), like functions: Lisse never compares functions semantically. Conformance, not
+type equality, is the enforcement mechanism.
+
+## 6. Not yet
+
+`Plan(T)`, `Ref`, `Watch`, `Promise`, `Stream` types (stage 4); serialization of type values (stage 5); a static
+checker and `strict` (later); surface sugar for recursive references (today `Lazy(() => Tree(T))`).

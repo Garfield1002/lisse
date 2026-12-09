@@ -28,9 +28,9 @@ BUILTINS = {
 FN_PARAMS = {"map": (1,), "filter": (1,), "flat_map": (1,), "sort_by": (1,), "any": (1,), "all": (1,),
              "count": (1,), "group_by": (1,), "find": (1,), "reduce": (2,), "traverse": (1,), "compose": (0, 1)}
 TAG_HELPERS = {"some", "ok", "err", "known", "unknown"}   # name(p) in a pattern is a tag pattern; `none` too
-TYPE_NAMES = {"Any", "Null", "Bool", "Num", "Int", "Str", "List", "Map", "Option", "Result", "Known", "Fn",
+TYPE_NAMES = {"Type", "Any", "Null", "Bool", "Num", "Int", "Str", "List", "Map", "Option", "Result", "Known", "Fn",
               "Callable", "Plan", "Ref", "Watch", "Promise", "Stream"}
-KEYWORDS = {"let", "match", "is", "true", "false", "null", "do", "strict"}
+KEYWORDS = {"let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do", "strict"}
 
 
 class ParseError(ValueError):
@@ -363,6 +363,8 @@ class Parser:
         t = self.tok
         if t.kind == "name" and t.value == "let":
             return self.let()
+        if t.kind == "name" and t.value == "letrec":
+            return self.letrec()
         if t.kind == "name" and t.value == "do":
             return self.do()
         if t.kind == "name" and t.value == "strict":
@@ -386,6 +388,36 @@ class Parser:
         finally:
             self.pop_scope()
         return ["let", pat, ty, value, body]
+
+    def letrec(self):
+        """letrec f = e and g = e; body: recursive bindings (names only); every name is in scope everywhere."""
+        self.i += 1
+        binds, names = [], []
+        scopes = 0
+        try:
+            while True:
+                name = self.name("a name")
+                if name in KEYWORDS or name == "_":
+                    self.err(f"can't bind {name!r}")
+                if name in names:
+                    self.err(f"{name} is bound twice")
+                names.append(name)
+                self.push_scope([name])
+                scopes += 1
+                ty = self.type_ann()
+                self.expect("=")
+                value = self.blocked("let", self.expr)
+                binds.append([name, ty, value])
+                if self.at_name("and"):
+                    self.i += 1
+                    continue
+                break
+            self.expect(";", "';' after a letrec's value")
+            body = self.expr()
+        finally:
+            for _ in range(scopes):
+                self.pop_scope()
+        return ["letrec", binds, body]
 
     def type_ann(self):
         if self.eat(":"):
@@ -630,7 +662,22 @@ class Parser:
                 return None
             if t.value == "match":
                 return self.match()
-            if t.value in ("let", "do", "strict"):
+            nxt = self.peek()
+            if (t.value in TYPE_NAMES or t.value[:1].isupper()) and nxt.kind == "op" and nxt.value == "<" \
+                    and not nxt.space:
+                return ["type", self.type_atom()]                    # List<Int>, Tree<T> as values
+            if t.value == "if":
+                self.i += 1
+                c = self.pipe()
+                if not self.at_name("then"):
+                    self.err("expected 'then' after the condition of if")
+                self.i += 1
+                a = self.expr()
+                if not self.at_name("else"):
+                    self.err("expected 'else' (if c then a else b)")
+                self.i += 1
+                return ["if", c, a, self.expr()]
+            if t.value in ("let", "letrec", "do", "strict"):
                 return self.expr()
             if t.value in KEYWORDS:
                 self.err(f"unexpected {t.value!r}")
@@ -664,7 +711,11 @@ class Parser:
         self.expect("{")
         fields = []
         seen = set()
+        optional, open_ = [], False
         while not self.at("}"):
+            if self.eat("..."):          # {a: Int, ...}: an open record type
+                open_ = True
+                break
             t = self.tok
             if t.kind == "str":
                 k = t.value
@@ -677,6 +728,9 @@ class Parser:
             if k in seen:
                 self.err(f"field {k} given twice", t)
             seen.add(k)
+            if self.at("?") and self.peek().kind == "op" and self.peek().value == ":":
+                self.i += 1               # b?: T, an optional field of a record type
+                optional.append(k)
             if self.eat(":"):
                 fields.append([k, self.expr()])
             else:
@@ -686,6 +740,8 @@ class Parser:
             if not self.eat(","):
                 break
         self.expect("}")
+        if optional or open_:
+            return ["type", ["Record", {k: ["expr", v] for k, v in fields}, optional, open_]]
         return ["record"] + fields
 
     def match(self):
@@ -917,8 +973,16 @@ class Parser:
             self.i += 1
             return "Null"
         if t.kind == "name":
+            nxt = self.peek()
+            if t.value in KEYWORDS:
+                self.err(f"unexpected {t.value!r} in a type")
+            if nxt.kind == "op" and nxt.value == "(" and not nxt.space:
+                return ["expr", self.postfix(self.primary())]        # Vector(n, T), Record({...}), refine(...)
             if t.value not in TYPE_NAMES:
-                self.err(f"unknown type {t.value}")
+                if nxt.kind == "op" and nxt.value == "<" and not nxt.space:
+                    self.i += 1
+                    return ["App", t.value, self.type_args()]        # Tree<T>: a user's type constructor
+                return ["expr", self.postfix(self.primary())]        # Port, T, content.new, ...
             self.i += 1
             args = self.type_args() or []
             return _type_ctor(self, t, args)
@@ -965,7 +1029,7 @@ class Parser:
 
 def _type_ctor(p, t, args):
     name = t.value
-    arity = {"Any": 0, "Null": 0, "Bool": 0, "Num": 0, "Int": 0, "Str": 0, "Stream": 0, "List": 1, "Map": 1,
+    arity = {"Type": 0, "Any": 0, "Null": 0, "Bool": 0, "Num": 0, "Int": 0, "Str": 0, "Stream": 0, "List": 1, "Map": 1,
              "Option": 1, "Known": 1, "Plan": 1, "Watch": 1, "Promise": 1, "Ref": 1, "Result": 2, "Fn": 2,
              "Callable": 2}[name]
     if len(args) > arity:
