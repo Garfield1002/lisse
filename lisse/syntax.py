@@ -394,6 +394,54 @@ class Parser:
             self.err("a bare `_` is not an expression: write `x => x`")
         return ["twig", VERSION, e]
 
+    def module(self):
+        """A module (spec/modules.md): top-level `let` / `letrec` declarations, each ending with `;`, and nothing
+        else. -> ["module", [decl...]], decl ["let", pat, type, value] or ["letrec", [[name, type, value]...]].
+        Read as a flat list: a module may have any number of declarations."""
+        decls, scopes = [], 0
+        f = _Frame("boundary")
+        self.frames.append(f)
+        try:
+            while self.tok.kind != "eof":
+                if self.at_name("let"):
+                    self.i += 1
+                    pat = self.pattern()
+                    ty = self.type_ann()
+                    self.expect("=")
+                    value = self.blocked("let", self.expr)
+                    self.expect(";", "';' after a let's value")
+                    decls.append(["let", pat, ty, value])
+                    names = pattern_names(pat)
+                elif self.at_name("letrec"):
+                    self.i += 1
+                    binds, names = [], []
+                    while True:
+                        name = self.name("a name")
+                        if name in KEYWORDS or name == "_":
+                            self.err(f"can't bind {name!r}")
+                        if name in names:
+                            self.err(f"{name} is bound twice")
+                        names.append(name)
+                        self.push_scope([name])
+                        scopes += 1
+                        ty = self.type_ann()
+                        self.expect("=")
+                        binds.append([name, ty, self.blocked("let", self.expr)])
+                        if not self.at_name("and"):
+                            break
+                        self.i += 1
+                    self.expect(";", "';' after a letrec's value")
+                    decls.append(["letrec", binds])
+                else:
+                    self.err(f"a module holds only `let` and `letrec` declarations, got {self.tok.value!r}")
+                self.push_scope(names)
+                scopes += 1
+        finally:
+            self.frames.pop()
+            for _ in range(scopes):
+                self.pop_scope()
+        return ["module", decls]
+
     # -- expressions
     def expr(self):
         self.enter()

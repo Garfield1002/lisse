@@ -27,19 +27,44 @@ from . import stdlib as S
 from . import types as T
 from .plans import steps, Invocation, from_host, to_host
 from .host import Host, HostCall
+from .machine import Env
 
 
 class Runtime:
     """host: a Host (or None: no commands). Its environment (namespaces, domain) is read once, here."""
 
-    def __init__(self, host=None, poll=None):
+    def __init__(self, host=None, poll=None, modules=None):
+        """modules: a loader, name -> module source (str), module envelope or None (spec/modules.md); e.g.
+        lisse.DirectoryLoader(path) or lisse.DictLoader({...}). Without one, there are no modules."""
         import lisse
+        from .modules import Modules
         if host is not None and not isinstance(host, Host):
             raise TypeError("host must be a lisse.Host")
         self.host = host
         self.poll = poll
         self._env = host.values() if host is not None else {}
         self.machine = lisse.machine(self._env, poll)
+        self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module)
+
+    def _reserved(self, name):
+        return name in self._env or name in S.LIB or name.startswith("lisse:")
+
+    def _eval_module(self, e, bindings):
+        return self.machine.run(e, Env(bindings, self.machine.globals, top=True) if bindings else None)
+
+    def load_module(self, name):
+        """The record of module `name` (loading it, and what it needs, once per runtime). Fault module if it can't
+        be found or loaded (no such module, a parse error, a dependency cycle, a conflict)."""
+        from .modules import valid_name, module_fault
+        if self.modules is None:
+            raise module_fault("this runtime has no module loader")
+        if not valid_name(name) or self._reserved(name.split(".")[0]):
+            raise module_fault(f"not a module name: {str(name)[:100]!r}")
+        return to_host(self.modules.load([name])[0], self.poll)
+
+    def module_dependencies(self):
+        """{name: [module names it reads]} for the modules loaded so far."""
+        return {} if self.modules is None else {k: list(v) for k, v in self.modules.deps.items()}
 
     # ----------------------------------------------------------------------------------------------- pure steps
 
@@ -51,8 +76,25 @@ class Runtime:
     def evaluate(self, expr, values=None):
         """Evaluate a canonical expression (a record expression is a record, even one with a `lisse` key). Pure: a
         plan it produces is only a description. values: extra free names (Lisse values)."""
-        import lisse
-        return to_host(lisse.evaluate(expr, values, self._env, self.poll), self.poll)
+        from .core import prepare, CoreError
+        try:
+            e = prepare(expr)
+        except CoreError as ex:
+            raise Fault("bad_core", str(ex))
+        bind = {}
+        if values:
+            if not all(type(k) is str and k for k in values):
+                raise Fault("arg", "value names are non-empty strings")
+            clash = sorted(k for k in values if k in S.LIB or k.startswith("lisse:"))
+            if clash:
+                raise Fault("arg", f"values can't redefine standard names: {', '.join(clash[:5])}")
+            bind.update(values)
+        if self.modules is not None:
+            plans, needed = self.modules.plan(e, exclude=bind)
+            self.modules.load(needed)
+            bind.update(self.modules.bindings(plans))
+        return to_host(self.machine.run(e, Env(bind, self.machine.globals, top=True) if bind else None),
+                       self.poll)
 
     def evaluate_program(self, program, values=None):
         """Evaluate a program envelope {"lisse": 1, "expr": ...} (fault bad_core if it isn't one)."""

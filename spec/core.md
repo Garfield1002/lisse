@@ -117,7 +117,9 @@ A pattern binds each name at most once. No arm matching is the fault `no_match`.
 A runtime failure is a **fault** `{code, message}`, not a value. `attempt(() => e)` (a library function) gives
 `ok(v)` or `err({code, message})`. Codes are normative; messages are informational. Catchable: `type`, `no_field`,
 `index`, `div_zero`, `overflow`, `no_match`, `arg`, `arity`, `contract`, `context`, `unbound`, `uninitialized`,
-`no_equality`, `rebind`, and host failures (`denied`, `not_found`, `failed`, ...). Never caught: `cancelled` (the
+`no_equality`, `rebind`, `unencodable` (spec/values.md), and host failures (`denied`, `not_found`, `failed`, ...). Raised to the
+embedder only (outside any evaluation): `bad_value` (a malformed value encoding, spec/values.md) and `module` (module
+loading, spec/modules.md). Never caught: `cancelled` (the
 embedder stopped the evaluation), `internal` and `bad_core` (interpreter safety).
 
 ## 9. Termination and limits

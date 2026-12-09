@@ -42,6 +42,25 @@ Taken in stage 4 (plans and embedding; spec/effects.md, spec/embedding.md), can 
   stage 5 brings decoding.
 * New fault codes: `no_command` (the executing host has no such command), `effects` (fatal), `failed`, `denied`.
 
+Taken in stage 5 (modules and portability; spec/values.md, spec/modules.md), can be revisited:
+
+* **Value format**: data as trees (equal data encodes equally), functions and plans by identity through `shared`
+  entries; cycles broken at a closure. Version 1 for both the AST and the value envelope (`lisse: 1`).
+* **Library and host values are named**, not written out: `$lib` (functions, type constructors, dictionary
+  operations), `$command`, `$host` (`ref`, `Ref`). Decoding a command needs the decoding host to offer it; its
+  declared types are the decoder's. References decode freely (data).
+* **Brands are checked again on decoding** (an encoding can't forge a nominal value); other values are rebuilt
+  through the constructors' checks; partials and contracts are checked when called, as always.
+* **`decode` is not a library function**, only `Runtime.decode`: decoding resolves host commands, the embedder's
+  call. `encode` is (Twig had it); it reveals a closure's captures, which lexical scope never promised to hide.
+* **Host JSON stays separate from the value format**: `$` keys in data a handler returns are still refused; a host
+  that has an encoding decodes it itself.
+* **Modules**: free names left after values, host and library are modules, through a loader the embedder gives
+  (`DictLoader`, `DirectoryLoader`, any callable). Qualified names by literal paths with namespace records; a
+  prefix conflict (`a` and `a.b` both modules) is an error rather than a shadowing rule; cycles refused; one load
+  per runtime. New codes `module`, `bad_value` (embedder-level) and `unencodable` (catchable).
+* **Open**: module versions and a package manifest; encoding modules by name instead of by their records.
+
 ## Twig 2
 
 ## Decided (2026-12-09)
@@ -83,7 +102,9 @@ A failing command fails the plan; `attempt(p)` gives `Plan<Result>`. Implemented
 None yet; self-application is bounded by depth and fuel. A bounded `fix` would be the smallest addition.
 
 ### Serialized closures are linked, not sealed
-A closure's free host names (`content`, `now`) resolve where it is decoded. Not separately reviewed.
+A closure's free host names (`content`, `now`) resolve where it is decoded. Not separately reviewed. (Lisse: a
+closure captures its host values, so a command is named in its captures and must exist where it is decoded; library
+names resolve in the decoder's library.)
 
 ## Known gaps in the implementation
 

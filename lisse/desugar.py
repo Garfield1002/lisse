@@ -32,6 +32,21 @@ def parse(src):
         raise ParseError("nested too deeply to desugar (the host stack ran out)", 1, 1) from None
 
 
+def parse_module(src):
+    """Module source -> the canonical module expression: nested lets ending in the record of every top-level name
+    (spec/modules.md). Raises ParseError."""
+    p = Parser(src)
+    try:
+        tree = p.module()
+    except RecursionError:
+        t = p.tok
+        raise ParseError("nested too deeply for the parser (the host stack ran out)", t.line, t.col) from None
+    try:
+        return Desugar().module(tree[1])
+    except RecursionError:
+        raise ParseError("nested too deeply to desugar (the host stack ran out)", 1, 1) from None
+
+
 class Desugar:
     def __init__(self):
         self.n = 0
@@ -52,6 +67,32 @@ class Desugar:
         return name
 
     # ------------------------------------------------------------------------------------------------ expressions
+
+    def module(self, decls):
+        """Declarations -> nested let/letrec ending in {name: name, ...}: built from the last declaration back, so
+        a module may have any number of them."""
+        from .syntax import pattern_names
+        scopes, scope, exported = [], frozenset(), set()
+        for d in decls:
+            scopes.append(scope)
+            names = pattern_names(d[1]) if d[0] == "let" else [n for n, _, _ in d[1]]
+            names = {self.bindable(n) for n in names if n != "_"}
+            exported |= names
+            scope = scope | names
+        body = {n: n for n in sorted(exported)}
+        for d, sc in reversed(list(zip(decls, scopes))):
+            if d[0] == "let":
+                body = self.let(d[1], d[2], self.expr(d[3], sc, None), lambda _sc, b=body: b, sc, None)
+            else:
+                inner = sc | {self.bindable(n) for n, _, _ in d[1]}
+                binds = {}
+                for n, ty, v in d[1]:
+                    val = self.expr(v, inner, None)
+                    if ty is not None:
+                        val = [self.lib("check", inner), val, self.type(ty, inner, None)]
+                    binds[n] = val
+                body = ["letrec", binds, body]
+        return body
 
     def expr(self, e, scope, under):
         """scope: the names bound locally here; under: the hygienic name `_` stands for (inside a placeholder
