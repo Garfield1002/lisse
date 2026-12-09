@@ -23,9 +23,12 @@ staged plan.
 2. (Done) Stage 2, types as values (`spec/types.md`; `lisse/types.py`): commits `70bd0f6`, review fixes `9a76290`
    and the second-pass fixes after it. Known and accepted: `@` on an `Fn`-wrapped function checks the bound value,
    and each call checks it again (an `Fn`-typed one is wrapped twice); CPython GC slows ~100k-deep checks ~3×.
-3. Stage 3: dictionaries as ordinary values written in Lisse where possible (a prelude), `do` over any dictionary,
-   a user-defined State monad example, law tests (functor/monad laws over Option/Result/Known/List).
-4. Then stages 4–7 as in the report.
+3. (Done) Stage 3, dictionaries (`spec/dictionaries.md`, `lisse/prelude.lisse`): derived map/product/apply in a
+   Lisse prelude, `operation`, `flatten_m`/`lift2`/`map_m`/`fold_m`, State monad in `do`/`sequence`/`traverse`, law
+   tests. Departure from the report: `sequence`/`traverse` stay native (fast paths, and their malformed-dictionary
+   faults are `context`, which Lisse code can't raise); the prelude holds the derivations and the helpers.
+4. Stage 4: Plans, host records of commands, mock executor, context propagation, output contracts, embedding API.
+5. Then stages 5–7 as in the report.
 
 ## Conventions the user asked for
 

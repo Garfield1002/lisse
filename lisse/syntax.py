@@ -503,6 +503,8 @@ class Parser:
             default = None
             if self.eat("="):
                 default = self.blocked("default", self.pipe)
+                if default is None:
+                    default = ["lit", None]       # `= null`: a default, not "no default" (None)
             params.append([pat, ty, default])
             if not self.eat(","):
                 break

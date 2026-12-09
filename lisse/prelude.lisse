@@ -1,0 +1,26 @@
+// The Lisse prelude: library functions written in Lisse, loaded once when the library is imported.
+// It evaluates to {public, private}: `public` names join the standard library; `private` ones are reached only
+// by the native library (derived dictionary operations).
+//
+// A computational dictionary is an ordinary record of functions. A monad needs pure and flat_map; the rest
+// (map, product, apply) is derived from them here when a dictionary doesn't define it.
+
+letrec op = (d, name) => operation(d, name)
+and derive_map = (d, m, f) => d.flat_map(m, x => d.pure(f(x)))
+and derive_product = (d, a, b) => d.flat_map(a, x => op(d, "map")(b, y => [x, y]))
+and derive_apply = (d, mf, mx) => d.flat_map(mf, f => op(d, "map")(mx, f));
+
+{
+  public: {
+    flatten_m: (mm, ctx = null) => flat_map(mm, m => m, ctx),
+    lift2: (f, a, b, ctx = null) => map(product(a, b, ctx), pair => match pair { [x, y] => f(x, y) }, ctx),
+    map_m: (xs, f, ctx) => traverse(xs, f, ctx),
+    fold_m: (xs, init, f, ctx) =>
+      reduce(xs, pure(ctx, init), (acc, x) => flat_map(acc, a => f(a, x), ctx)),
+  },
+  private: {
+    derive_map: derive_map,
+    derive_product: derive_product,
+    derive_apply: derive_apply,
+  },
+}

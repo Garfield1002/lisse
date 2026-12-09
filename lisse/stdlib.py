@@ -501,11 +501,28 @@ def dict_of(ctx, what):
                 f"record of operations), got {describe(ctx)}")
 
 
+PRELUDE = {}            # private prelude functions (lisse/prelude.lisse), filled in by lisse/__init__.py
+DERIVABLE = {"map": ("flat_map", "pure"), "product": ("flat_map",), "apply": ("flat_map",)}
+
+
 def _op(d, op, what):
+    """A dictionary's operation, or one derived (prelude) from its pure and flat_map."""
     f = d.get(op)
-    if f is None:
-        raise Fault("context", f"{what}: {dict_name(d)} has no {op}")
-    return f
+    if f is not None:
+        return f
+    needs = DERIVABLE.get(op)
+    if needs and all(n in d for n in needs) and ("map" in d or "pure" in d) and PRELUDE:
+        return Partial(PRELUDE["derive_" + op], {"d": d})
+    raise Fault("context", f"{what}: {dict_name(d)} has no {op}" +
+                (" (and no pure and flat_map to derive it from)" if needs else ""))
+
+
+@native("operation", "ctx name")
+def b_operation(ctx, name):
+    """A dictionary's operation by name, derived from pure and flat_map when the dictionary has none."""
+    if not isinstance(name, str):
+        raise Fault("type", f"operation: the name is a Str, got {describe(name)}")
+    return _op(dict_of(ctx, "operation"), name, "operation")
 
 
 def context_dict(v, what):
