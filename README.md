@@ -36,4 +36,6 @@ fault denied: agent may not run session.send
 | [`docs/OPEN-QUESTIONS.md`](docs/OPEN-QUESTIONS.md) | provisional decisions and contradictions awaiting review |
 | [`docs/NOTES.md`](docs/NOTES.md) | implementation notes: layout, what came from v1, how fuel is charged |
 | [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) | the brief's acceptance examples and where each is demonstrated |
+| [`docs/PORTABILITY.md`](docs/PORTABILITY.md) | what the JS evaluator needed beyond the spec (input for the next spec revision), incl. the fuel schedule |
+| `js/twig.js`, `js/check.js` | the JavaScript evaluator (cores only; `node js/check.js` runs the fixtures) |
 | `conformance/*.json` | language fixtures, shared with the future JavaScript evaluator |

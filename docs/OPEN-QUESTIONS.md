@@ -43,7 +43,8 @@ A closure's free host names (`content`, `now`) resolve where it is decoded. Not 
 
 ## Known gaps in the implementation
 
-* No JavaScript evaluator yet (next).
+* The JavaScript evaluator (`js/twig.js`) evaluates cores only; the spec gaps it exposed are in
+  [`PORTABILITY.md`](PORTABILITY.md), awaiting a spec revision.
 * Watch/Promise are specified, not implemented (`await` needs a host with promises).
 * `matches`, `glob`, `duration`, `bytes` from v1 not ported; no `to_text` printer.
 * No cancellation mechanism yet (the `cancelled` fault code is reserved and fatal).
