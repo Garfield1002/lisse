@@ -181,50 +181,64 @@ ENCODED = ("$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract"
 _CLAIMS = {"Known": ("Known",), "Option": ("Option", "Null"), "Result": ("Result",)}
 
 
-def to_host(v):
-    """A command's arguments for the host: a copy of every container a handler could mutate (records, lists, tagged
-    values, references, branded values), so a handler can't change a Lisse value or a plan. Iterative."""
+def to_host(v, poll=None):
+    """A copy of a value for the host (a command's arguments, a result handed to the embedder): records, lists,
+    tagged values, references, branded values and plans are rebuilt, so host code mutating them can't change a Lisse
+    value or a plan. Functions and type values are passed as they are (type values hold no mutable state; a function
+    is opaque to the host). Each shared part is copied once (sharing is kept: linear in the value's size), iteratively,
+    calling poll every POLL_EVERY parts."""
     from .host import RefValue
-    root = [None]
-    work = [(v, root, 0)]
+    memo, vals, n = {}, [], 0
+    work = [(True, v)]
     while work:
-        x, parent, key = work.pop()
+        enter, x = work.pop()
         t = type(x)
-        if t is dict:
-            c = {}
-            parent[key] = c
-            work.extend((y, c, k) for k, y in x.items())
-        elif t is list:
-            c = [None] * len(x)
-            parent[key] = c
-            work.extend((y, c, i) for i, y in enumerate(x))
-        elif t is Tagged:
-            if x.has_value:
-                c = Tagged(x.tag, None)
-                parent[key] = c
-                work.append((x.value, _Slot(c), "value"))
+        if enter:
+            n += 1
+            if poll is not None and n % POLL_EVERY == 0:
+                poll()
+            if t is RefValue:
+                vals.append(RefValue(x.type, x.ref))
+                continue
+            kids = _parts(x, t)
+            if kids is None:
+                vals.append(x)
+            elif id(x) in memo:
+                vals.append(memo[id(x)])
             else:
-                parent[key] = Tagged(x.tag)
-        elif t is RefValue:
-            parent[key] = RefValue(x.type, x.ref)
+                work.append((False, x))
+                work.extend((True, k) for k in reversed(kids))
+            continue
+        k = len(_parts(x, t))
+        parts = vals[len(vals) - k:] if k else []
+        del vals[len(vals) - k:]
+        if t is dict:
+            c = dict(zip(x.keys(), parts))
+        elif t is list:
+            c = parts
+        elif t is Tagged:
+            c = Tagged(x.tag, parts[0]) if parts else Tagged(x.tag)
         elif t is T.Branded:
-            c = T.Branded(x.type, None)
-            parent[key] = c
-            work.append((x.value, _Slot(c), "value"))
-        else:
-            parent[key] = x
-    return root[0]
+            c = T.Branded(x.type, parts[0])
+        elif t is Plan:
+            c = Plan(tuple(parts))
+        memo[id(x)] = c
+        vals.append(c)
+    return vals[0]
 
 
-class _Slot:
-    """parent[key] = value for an attribute of an object being copied."""
-    __slots__ = ("obj",)
-
-    def __init__(self, obj):
-        self.obj = obj
-
-    def __setitem__(self, key, value):
-        setattr(self.obj, key, value)
+def _parts(x, t):
+    if t is dict:
+        return list(x.values())
+    if t is list:
+        return x
+    if t is Tagged:
+        return [x.value] if x.has_value else []
+    if t is T.Branded:
+        return [x.value]
+    if t is Plan:
+        return list(x.node)          # its name, data, sub-plans, lists of plans; functions and types pass through
+    return None
 
 
 def from_host(machine, j, t, where):
@@ -247,6 +261,7 @@ class _Reader:
         self.memo = {}          # (id(container), id(type)) -> value | Fault | BUSY: shared types read once per datum
         self.forced = {}        # id(Lazy type) -> its type
         self.keep = []          # keeps forced types alive (their ids stay theirs)
+        self.anymemo = {}       # id(container) -> value read under Any
 
     def force(self, t):
         ft = self.forced.get(id(t))
@@ -338,14 +353,14 @@ class _Reader:
                 try:
                     v = self.read(j, alt, where, d + 1)
                 except Fault as f:
-                    if f.fatal or f.code == "limit" or "ambiguous" in f.message:
+                    if f.fatal or f.code == "limit" or getattr(f, "ambiguous", False):
                         raise
                     continue
                 if self.m.call(T.CONFORMS, [v, alt]) is True and not any(_same(v, w) for w in reads):
                     reads.append(v)
             if len(reads) > 1:
-                raise Fault("arg", f"{where}: ambiguous: the host's data reads as more than one of "
-                            f"{T.type_str(t, 200)}")
+                raise _ambiguous(f"{where}: ambiguous: the host's data reads as more than one of "
+                                 f"{T.type_str(t, 200)}")
             if reads:
                 return reads[0]
         return self.any(j, where, d)                    # the contract says what's wrong with it
@@ -370,8 +385,8 @@ class _Reader:
 
     def unambiguous(self, inner, outer, where):
         if self.heads(inner) & set(_CLAIMS[outer]):
-            raise Fault("arg", f"{where}: ambiguous: untagged data can't tell {outer}<{T.type_str(inner, 200)}>'s "
-                        "outer variant from an inner one")
+            raise _ambiguous(f"{where}: ambiguous: untagged data can't tell {outer}<{T.type_str(inner, 200)}>'s "
+                             "outer variant from an inner one")
 
     def heads(self, t):
         """The constructors a type may stand for, looking through unions, refinements, nominal types and Lazy."""
@@ -395,22 +410,69 @@ class _Reader:
         return out
 
     def any(self, j, where, d):
-        if d > HOST_DEPTH:
-            raise Fault("limit", f"{where}: host data nested deeper than {HOST_DEPTH}")
+        """Host data under Any: plain JSON stays plain, legacy forms are read, tagged values and refs are validated
+        and copied. Iterative (any depth up to HOST_DEPTH, whatever the embedder's stack); shared parts read once;
+        cyclic data is the fault `contract`."""
+        memo, active, vals = self.anymemo, set(), []
+        work = [(True, j, where, d)]
+        while work:
+            enter, x, w, dd = work.pop()
+            if not enter:
+                kind_, n, extra = w
+                parts = vals[len(vals) - n:] if n else []
+                del vals[len(vals) - n:]
+                if kind_ == "record":
+                    v = dict(zip(extra, parts))
+                elif kind_ == "list":
+                    v = parts
+                else:                                   # a tag: its name in extra
+                    v = Tagged(extra, parts[0]) if n else (NONE if extra == "none" else Tagged(extra))
+                memo[id(x)] = v
+                active.discard(id(x))
+                vals.append(v)
+                continue
+            if dd > HOST_DEPTH:
+                raise Fault("limit", f"{w}: host data nested deeper than {HOST_DEPTH}")
+            tx = type(x)
+            if tx is dict or tx is list or tx is Tagged:
+                if id(x) in memo:
+                    vals.append(memo[id(x)])
+                    continue
+                if id(x) in active:
+                    raise Fault("contract", f"{w}: the host returned cyclic data")
+                active.add(id(x))
+                if tx is Tagged:
+                    if type(x.tag) is not str or not x.tag:
+                        raise Fault("contract", f"{w}: a tagged value from the host needs a non-empty Str tag")
+                    kids = [(x.value, w + ".value")] if x.has_value else []
+                    node = ("tag", len(kids), well_formed(x.tag))
+                elif tx is list:
+                    kids = [(y, f"{w}[{i}]") for i, y in enumerate(x)]
+                    node = ("list", len(kids), None)
+                elif any_encoded(x):
+                    raise Fault("contract", f"{w}: the host sent an encoded value; reading encodings from a host "
+                                "isn't supported yet")
+                elif _legacy(x, "$unknown") or _legacy(x, "$err"):
+                    k = next(iter(x))
+                    kids = [(x[k], w)]
+                    node = ("tag", 1, "unknown" if k == "$unknown" else "err")
+                else:
+                    keys = []
+                    for k, y in sorted(x.items(), key=_k):
+                        keys.append(_key(k, w))
+                    if len(set(keys)) != len(keys):
+                        raise Fault("contract", f"{w}: two keys from the host are the same string once made "
+                                    "well-formed (lone surrogates)")
+                    kids = [(y, f"{w}.{key}") for (k, y), key in zip(sorted(x.items(), key=_k), keys)]
+                    node = ("record", len(kids), keys)
+                work.append((False, x, node, dd))
+                work.extend((True, y, yw, dd + 1) for y, yw in reversed(kids))
+                continue
+            vals.append(self.scalar(x, w))
+        return vals[0]
+
+    def scalar(self, j, where):
         tj = type(j)
-        if tj is Tagged:
-            return self.tagged(j, where, d)
-        if tj is dict:
-            if any(k in j for k in ENCODED):
-                raise Fault("contract", f"{where}: the host sent an encoded value; reading encodings from a host "
-                            "isn't supported yet")
-            if _legacy(j, "$unknown"):
-                return Tagged("unknown", self.any(j["$unknown"], where, d + 1))
-            if _legacy(j, "$err"):
-                return Tagged("err", self.any(j["$err"], where, d + 1))
-            return self.record(j, lambda k: T.ANY, where, d)
-        if tj is list:
-            return [self.any(x, f"{where}[{i}]", d + 1) for i, x in enumerate(j)]
         if j is None or j is True or j is False:
             return j
         if tj is str:
@@ -424,6 +486,16 @@ class _Reader:
         if tj is RefValue:
             return _ref_from(j.type, j.ref, where)
         raise Fault("contract", f"{where}: the host returned a Python {tj.__name__}, not Lisse data")
+
+
+def any_encoded(j):
+    return any(k in j for k in ENCODED)
+
+
+def _ambiguous(msg):
+    f = Fault("arg", msg)
+    f.ambiguous = True               # told apart by this mark, never by the message (which holds host-chosen names)
+    return f
 
 
 _BUSY = object()

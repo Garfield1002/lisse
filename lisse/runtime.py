@@ -52,7 +52,7 @@ class Runtime:
         """Evaluate a canonical expression (a record expression is a record, even one with a `lisse` key). Pure: a
         plan it produces is only a description. values: extra free names (Lisse values)."""
         import lisse
-        return lisse.evaluate(expr, values, self._env, self.poll)
+        return to_host(lisse.evaluate(expr, values, self._env, self.poll), self.poll)
 
     def evaluate_program(self, program, values=None):
         """Evaluate a program envelope {"lisse": 1, "expr": ...} (fault bad_core if it isn't one)."""
@@ -69,13 +69,12 @@ class Runtime:
 
     def call(self, fn, *args, **named):
         """Apply a Lisse function value to arguments (Lisse values)."""
-        return self.machine.call(fn, list(args), named or None)
+        return to_host(self.machine.call(fn, list(args), named or None), self.poll)
 
     def inspect(self, plan):
         """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything (a copy: changing
         it changes nothing that runs)."""
-        from .plans import to_host
-        return to_host(self.machine.call(S.LIB["effects"], [plan]))
+        return to_host(self.machine.call(S.LIB["effects"], [plan]), self.poll)
 
     # ----------------------------------------------------------------------------------------------- execution
 
@@ -87,7 +86,7 @@ class Runtime:
         while True:
             req = _advance(gen, send, throw)
             if not isinstance(req, Invocation):
-                return req.value
+                return to_host(req.value, self.poll)     # the embedder's copy
             send = throw = None
             try:
                 try:
@@ -111,7 +110,7 @@ class Runtime:
         while True:
             req = _advance(gen, send, throw)
             if not isinstance(req, Invocation):
-                return req.value
+                return to_host(req.value, self.poll)     # the embedder's copy
             send = throw = None
             try:
                 try:
@@ -143,7 +142,7 @@ class Runtime:
         # checked when the plan was built, and again here: a plan may come from elsewhere (a decoded encoding)
         args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
         try:
-            return cmd, self.host.invoke(HostCall(req.name, to_host(args), context))
+            return cmd, self.host.invoke(HostCall(req.name, to_host(args, self.poll), context))
         except Fault as f:
             raise host_fault(f) from None
 
@@ -152,19 +151,26 @@ class Runtime:
         return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
 
 
+HOST_FATAL_OK = {"cancelled"}     # the only fatal code a host may raise (it stops the plan); the others are Lisse's
+
+
 def host_fault(f):
-    """A fault from host code, made Lisse data: its code a non-empty Str (else `failed`), its message a Str."""
-    from .values import well_formed
-    code, msg = f.code, f.message
+    """A fault from host code, rebuilt as a plain Fault of Lisse data: its code a non-empty Str (else `failed`), its
+    message a Str. A host may raise `cancelled`; Lisse's own fatal codes (internal, effects, bad_core) become
+    `failed`."""
+    from .values import well_formed, FATAL
+    if getattr(f, "lisse_own", False) and type(f) is Fault:
+        return f
+    code, msg = getattr(f, "code", None), getattr(f, "message", None)
     if type(code) is not str or not code:
         return Fault("failed", f"the host failed with a malformed fault ({type(code).__name__} code)")
+    if code in FATAL and code not in HOST_FATAL_OK:
+        return Fault("failed", f"the host raised {code}: {well_formed(str(msg))}")
     if type(msg) is not str:
         try:
             msg = str(msg)
         except Exception:
             msg = "(no message)"
-    if code is f.code and msg is f.message and well_formed(msg) is msg and well_formed(code) is code:
-        return f
     return Fault(well_formed(code), well_formed(msg))
 
 

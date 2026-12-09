@@ -42,15 +42,16 @@ Not offered yet: `check` (static checking: decision D14), `encode`/`decode` (sta
 fault `internal` (fatal).
 
 `host.command(name, input="{}", output="Any", handler)` (or as a decorator). Names are dotted ASCII identifiers, none a
-keyword; a name can't be both a command and a namespace (`a` and `a.b`); its first part can't be a standard library
+keyword or a core form (`fn`, `quote`, ...); a name can't be both a command and a namespace (`a` and `a.b`); its first part can't be a standard library
 name, nor `ref`/`Ref` in a host with a domain (all refused by `command`, `ValueError`).
 Types are Lisse type values or Lisse source text evaluated in the standard library (`"{of: Str, n?: Int}"`,
 `"List<Str>"`, and `"Ref<content>"` in a host with a domain); the input must be a record type. `domain={"doc:file": ["content"], ...}` provides `ref`/`Ref`
 (effects.md §5).
 
 A handler gets a `HostCall` (`name`, `args`, `context`) and returns host data (§4), or raises `lisse.Fault(code,
-message)` for a failure with its own code (a code that isn't a non-empty Str becomes `failed`; the message is made a
-Str); any other exception is the fault `failed`. A handler may be `async`.
+message)` for a failure with its own code. The fault is rebuilt as a plain one: a code that isn't a non-empty Str
+becomes `failed`, the message is made a Str; a host may raise the fatal `cancelled` (it stops the plan), but Lisse's
+own fatal codes (`internal`, `effects`, `bad_core`) become `failed`. Any other exception is the fault `failed`. A handler may be `async`.
 
 The runtime reads the host's environment (its namespaces and domain) once, when it is made.
 
@@ -75,7 +76,10 @@ number of dependent steps don't use Python's stack. Invocations run one at a tim
 ## 4. The host boundary
 
 Arguments go to the handler as checked Lisse values, copied (records, lists, tagged values, references, branded
-values): a handler mutating them can't change a Lisse value or the plan. Results come back as **host data read by the declared output type** (Twig decision 2, spec §41), then
+values, plans): a handler mutating them can't change a Lisse value or a plan. Type values are immutable (their
+record fields too; a `Ref<I>` type holds a frozen set of resource types, never the host's domain). Functions are
+passed as they are: opaque to the host. Every value the runtime hands the embedder (from `evaluate`, `run`, `call`,
+`inspect`, `execute`) is such a copy too. Copies keep sharing (each shared part copied once) and poll. Results come back as **host data read by the declared output type** (Twig decision 2, spec §41), then
 checked against it:
 
 | declared | host data | Lisse value |
@@ -92,7 +96,8 @@ Nothing is invented: data two readings could explain (`null` for `Option<Option<
 alternatives, looking through refinements, nominal and `Lazy` types) is the fault `arg` ("ambiguous"). Tagged values
 and references a host returns are read like data (validated and copied; a tagged payload is read under `Any`).
 Recursive (`Lazy`) types are read through, and each piece of host data is read once per type (shared types stay
-linear). The result shares nothing with the host's data. Anything else is the fault `contract`: a Python object that isn't Lisse data, a number Lisse can't represent
+linear); under `Any` reading is iterative, so the 256 levels hold whatever the embedder's stack. Cyclic host data
+is the fault `contract`. The result shares nothing with the host's data. Anything else is the fault `contract`: a Python object that isn't Lisse data, a number Lisse can't represent
 (NaN, infinities, beyond ±2^1024), a non-string key, two keys equal once lone surrogates are replaced, or an encoded
 value (`{"$tag": ...}`; reading encodings is stage
 5). Host data deeper than 256 levels is the fault `limit` (a codec limit, not a language one).

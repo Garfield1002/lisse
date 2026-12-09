@@ -17,6 +17,8 @@ Lazy thunk, even a contract failing inside it) is not, so `conforms` and union a
 Every helper here is iterative: type descriptors and values may be nested to any depth.
 """
 
+from types import MappingProxyType
+
 from .values import Fault, Tagged, NOPAY, Native, describe, is_int, kind, quote, equal
 from .machine import Call, TailCall
 
@@ -29,6 +31,8 @@ class Type:
     __slots__ = ("ctor", "args", "plain", "has_fn", "has_union")
 
     def __init__(self, ctor, args=()):
+        if ctor == "Record" and type(args[0]) is dict:
+            args = (MappingProxyType(args[0]),) + tuple(args[1:])      # type values are immutable, fields too
         self.ctor, self.args = ctor, tuple(args)
         subs = _subtypes(self)
         self.has_fn = ctor in ("Refine", "Lazy") or any(a.has_fn for a in subs)
@@ -56,6 +60,8 @@ class Type:
             return [] if self.args[1] is None else [(self.args[1], other.args[1])]
         if self.ctor == "Nominal":
             return [(self.args[1], other.args[1])] if self.args[0] == other.args[0] else False
+        if self.ctor == "Ref":
+            return [] if self.args == other.args else False
         if self.ctor == "Fn":
             if len(self.args[0]) != len(other.args[0]):
                 return False
@@ -638,11 +644,12 @@ def _same_type(a, b):
 
 
 def ref_ok(v, t):
-    """Ref<I>: a resource reference whose type is I or, by the host's declared metadata, implements I."""
+    """Ref<I>: a resource reference whose type is I or, by the host's declared metadata, implements I (the frozen
+    set of such resource types, taken from the host's domain when the type was made)."""
     if kind(v) != "ref":
         return False
-    iface, implements = t.args
-    return iface is None or v.type == iface or iface in implements.get(v.type, ())
+    iface, accepted = t.args
+    return iface is None or v.type == iface or v.type in accepted
 
 
 def conforms_gen(value, type_):

@@ -69,7 +69,7 @@ Nodes run one at a time, depth first, left to right. Each `invoke`:
 A fault stops the plan at once: no later invocation runs and nothing is rolled back (plans are not transactions).
 `attempt` turns a catchable fault inside it into `err({code, message})`: language faults (`type`, `contract`, ...)
 and host faults (`denied`, `not_found`, `failed`, ...) alike. Fatal faults (`cancelled`, `effects`, `internal`,
-`bad_core`) are never caught.
+`bad_core`) are never caught; of these a host may raise only `cancelled` (embedding.md §2).
 
 ## 5. Resource references
 

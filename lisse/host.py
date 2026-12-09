@@ -82,7 +82,7 @@ class Host:
                 for k, v in domain.items()):
             raise ValueError("a domain is {resource_type: [interface, ...]} with string names")
         self.domain = {k: sorted(set(v)) for k, v in sorted(domain.items())}
-        self.ref_type = ref_ctor(self.domain)
+        self.ref_type = ref_ctor({k: frozenset(v) for k, v in self.domain.items()})     # its own frozen snapshot
 
     # ------------------------------------------------------------------------------------------- what Lisse sees
 
@@ -116,12 +116,12 @@ class Host:
         try:
             ok = self.authorize(call)
         except Exception as ex:          # a failing authorizer (a Fault too) stops the plan: fatal, never an allow
-            raise Fault("internal", f"authorize failed: {type(ex).__name__}: {ex}") from ex
+            raise _own(Fault("internal", f"authorize failed: {type(ex).__name__}: {ex}")) from ex
         if ok is not True:
             if ok is not False:
                 if inspect.isawaitable(ok) and hasattr(ok, "close"):
                     ok.close()
-                raise Fault("internal", f"authorize must give True or False, got {type(ok).__name__}")
+                raise _own(Fault("internal", f"authorize must give True or False, got {type(ok).__name__}"))
             raise Fault("denied", f"{call.name} is not allowed here")
         try:
             return entry[1](call)
@@ -129,6 +129,11 @@ class Host:
             raise
         except Exception as ex:
             raise Fault("failed", f"{call.name} failed: {type(ex).__name__}: {ex}") from ex
+
+
+def _own(f):
+    f.lisse_own = True              # raised by Lisse's host machinery, not by host code: kept as it is
+    return f
 
 
 def allow_all(call):
@@ -139,8 +144,9 @@ def allow_all(call):
 def _check_name(name):
     import re
     from .syntax import KEYWORDS
+    from .core import SPECIAL
     if not isinstance(name, str) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", seg) and seg not in KEYWORDS
-                                            and seg != "_" for seg in name.split(".")):
+                                            and seg not in SPECIAL and seg != "_" for seg in name.split(".")):
         raise ValueError(f"a command name is dotted identifiers, none a keyword (content.get), got {name!r}")
 
 
@@ -197,10 +203,10 @@ def ref_ctor(domain):
     """Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`)."""
     def build(args):
         if not args or args[0] is T.ANY or isinstance(args[0], T.Type) and args[0].ctor == "Any":
-            return T.Type("Ref", (None, domain))
+            return T.Type("Ref", (None, frozenset()))
         if not isinstance(args[0], str) or not args[0]:
             raise Fault("type", f"Ref takes an interface name, got {describe(args[0])}")
-        return T.Type("Ref", (args[0], domain))
+        return T.Type("Ref", (args[0], frozenset(k for k, ifaces in domain.items() if args[0] in ifaces)))
     return T.TypeCtor("Ref", 0, 1, build, ["interface"])
 
 
