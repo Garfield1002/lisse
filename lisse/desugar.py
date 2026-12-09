@@ -20,8 +20,11 @@ STD_PREFIX = "lisse:"
 
 def parse(src):
     """Source -> canonical expression. Raises ParseError."""
-    tree = Parser(src).program()
-    return Desugar().expr(tree[2], frozenset(), None)
+    try:
+        tree = Parser(src).program()
+        return Desugar().expr(tree[2], frozenset(), None)
+    except RecursionError:
+        raise ParseError("nested too deeply", 0, 0) from None
 
 
 class Desugar:
@@ -243,7 +246,8 @@ class Desugar:
         computation bound), and every step calls it, so the context is the same throughout the block."""
         c = self.fresh("C")
         if ctx is not None:
-            return ["let", {c: self.expr(ctx, scope, under)}, self.stmts(stmts, c, scope, under, True)]
+            return ["let", {c: [self.lib("as_dictionary", scope), self.expr(ctx, scope, under)]},
+                    self.stmts(stmts, c, scope, under, True)]
         return self.stmts(stmts, c, scope, under, False)
 
     def stmts(self, s, c, scope, under, known):

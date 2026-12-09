@@ -59,10 +59,11 @@ def _load_prelude():
     with open(os.path.join(os.path.dirname(__file__), "prelude.lisse"), encoding="utf-8") as f:
         out = machine().run(prepare(parse(f.read())))
     _stdlib.PRELUDE.update(out["private"])
-    clash = sorted(k for k in out["public"] if k in _stdlib.LIB)
+    clash = sorted(k for k in out["public"] if k in _stdlib.LIB and k not in _stdlib.PRELUDE_PUBLIC)
     if clash:
         raise RuntimeError(f"prelude redefines {clash}")
     _stdlib.LIB.update(out["public"])
+    _stdlib.PRELUDE_PUBLIC.update(out["public"])     # a re-import replaces them
 
 
 def parse(src):

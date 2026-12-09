@@ -455,12 +455,21 @@ def _list_dict():
     def product(a, b):
         need(a, "List", "List.product")
         need(b, "List", "List.product")
-        return [[x, y] for x in a for y in b]
+        out = []
+        for x in a:
+            for y in b:
+                out.append([x, y])
+                if len(out) % TICK_EVERY == 0:
+                    yield Call(_TICK, [])
+        return out
 
     def apply(mf, mx):
+        need(mf, "List", "List.apply")
+        need(mx, "List", "List.apply")
         out = []
-        for f, x in product(mf, mx):
-            out.append((yield Call(f, [x])))
+        for f in mf:
+            for x in mx:
+                out.append((yield Call(f, [x])))
         return out
 
     def has(value):
@@ -501,15 +510,21 @@ def dict_of(ctx, what):
                 f"record of operations), got {describe(ctx)}")
 
 
+PRELUDE_PUBLIC = set()  # names the prelude added to LIB
 PRELUDE = {}            # private prelude functions (lisse/prelude.lisse), filled in by lisse/__init__.py
 DERIVABLE = {"map": ("flat_map", "pure"), "product": ("flat_map",), "apply": ("flat_map",)}
 
 
 def _op(d, op, what):
-    """A dictionary's operation, or one derived (prelude) from its pure and flat_map."""
+    """A dictionary's operation, or one derived: apply from product and map (natively, so a malformed product is a
+    `context` fault), sequence natively, the rest from pure and flat_map (prelude)."""
     f = d.get(op)
     if f is not None:
         return f
+    if op == "apply" and "product" in d:
+        return Partial(_APPLY_VIA_PRODUCT, {"d": d})
+    if op == "sequence":
+        return Partial(LIB["sequence"], {"ctx": d})
     needs = DERIVABLE.get(op)
     if needs and all(n in d for n in needs) and ("map" in d or "pure" in d) and PRELUDE:
         return Partial(PRELUDE["derive_" + op], {"d": d})
@@ -549,9 +564,18 @@ def b_in_context(ctx, value):
     if has is None:
         return value
     ok = yield Call(has, [value])
+    if ok is not True and ok is not False:
+        raise Fault("type", f"do: {dict_name(d)}'s has must give a Bool, got {describe(ok)}")
     if ok is not True:
         raise Fault("context", f"do: a {context_name(value) or describe(value)} where a {dict_name(d)} was expected")
     return value
+
+
+@native("as_dictionary", "ctx")
+def b_as_dictionary(ctx):
+    """ctx, if it is a computational dictionary (do C { ... } checks C with it)."""
+    dict_of(ctx, "do")
+    return ctx
 
 
 @native("pure", "ctx value")
@@ -577,10 +601,7 @@ native("product", "a b ?ctx")(_generic("product", None))
 @native("apply", "mf mx ?ctx")
 def b_apply(mf, mx, ctx):
     d = context_dict(mf, "apply") if ctx is NOPAY or ctx is None else dict_of(ctx, "apply")
-    if "apply" in d:
-        return TailCall(d["apply"], [mf, mx])
-    pair = yield Call(_op(d, "product", "apply"), [mf, mx])
-    return TailCall(_op(d, "map", "apply"), [pair, _APPLY_PAIR])
+    return TailCall(_op(d, "apply", "apply"), [mf, mx])
 
 
 def _pair(what, v):
@@ -595,14 +616,36 @@ def _apply_pair(pair):
 
 
 def _snoc(pair):
+    """The derived sequence accumulates a chain [previous, x] (null when empty): constant work per element."""
     xs, x = _pair("sequence", pair)
-    if type(xs) is not list:
-        raise Fault("context", f"sequence: the dictionary must accumulate a list, got {describe(xs)}")
-    return xs + [x]
+    if not (xs is None or (type(xs) is list and len(xs) == 2)):
+        raise Fault("context", f"sequence: the dictionary must carry the accumulated values, got {describe(xs)}")
+    return [xs, x]
+
+
+def _unchain(chain):
+    out = []
+    while chain is not None:
+        if type(chain) is not list or len(chain) != 2:
+            raise Fault("context", f"sequence: the dictionary must carry the accumulated values, got "
+                        f"{describe(chain)}")
+        chain, x = chain
+        out.append(x)
+    out.reverse()
+    return out
+
+
+def _apply_via_product(d, mf, mx):
+    pair = yield Call(_op(d, "product", "apply"), [mf, mx])
+    return TailCall(_op(d, "map", "apply"), [pair, _APPLY_PAIR])
 
 
 _APPLY_PAIR = Native("apply_pair", [("pair", True)], _apply_pair, False)
 _SNOC = Native("snoc", [("pair", True)], _snoc, False)
+_UNCHAIN = Native("unchain", [("chain", True)], _unchain, False)
+_APPLY_VIA_PRODUCT = Native("apply", [("d", True), ("mf", True), ("mx", True)], _apply_via_product, True)
+_TICK = Native("tick", [], lambda: None, False)
+TICK_EVERY = 256            # a long native loop yields to the machine this often, so `poll` can cancel it
 
 
 @native("sequence", "ms ?ctx")
@@ -610,6 +653,8 @@ def b_sequence(ms, ctx):
     if type(ms) is not list:
         raise Fault("type", f"sequence: expected a list of computations, got {describe(ms)}")
     given = not (ctx is NOPAY or ctx is None)
+    if given and "sequence" in dict_of(ctx, "sequence"):
+        return TailCall(dict_of(ctx, "sequence")["sequence"], [ms])
     if not ms:
         if not given:
             raise Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)")
@@ -620,9 +665,16 @@ def b_sequence(ms, ctx):
         for m in ms:
             need(m, name, "sequence")
         if name == "List":
-            rows = [[]]
+            rows, n = [[]], 0
             for m in ms:
-                rows = [r + [x] for r in rows for x in m]
+                new = []
+                for r in rows:
+                    for x in m:
+                        new.append(r + [x])
+                        n += 1
+                        if n % TICK_EVERY == 0:
+                            yield Call(_TICK, [])
+                rows = new
             return rows
         s = SUCCESS[name]
         for m in ms:
@@ -631,12 +683,12 @@ def b_sequence(ms, ctx):
         return Tagged(s, [m.value for m in ms])
     if "sequence" in d:
         return TailCall(d["sequence"], [ms])
-    # derived: fold with product and map (no dependence between elements)
-    acc = yield Call(_op(d, "pure", "sequence"), [[]])
+    # derived: fold with product and map (no dependence between elements), accumulating a chain
+    acc = yield Call(_op(d, "pure", "sequence"), [None])
     for m in ms:
         pair = yield Call(_op(d, "product", "sequence"), [acc, m])
         acc = yield Call(_op(d, "map", "sequence"), [pair, _SNOC])
-    return acc
+    return TailCall(_op(d, "map", "sequence"), [acc, _UNCHAIN])
 
 
 @native("traverse", "xs f ?ctx")

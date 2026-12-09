@@ -819,6 +819,8 @@ class Parser:
         elif self.at("("):
             self.i += 1
             ctx = self.expr()
+            if ctx is None:
+                ctx = ["lit", None]          # do (null) { ... }: a (bad) dictionary, not "none named"
             self.expect(")")
         self.expect("{")
         if self.at("}"):
@@ -829,9 +831,11 @@ class Parser:
 
     def do_stmts(self, has_ctx):
         stmts = []   # (kind, pattern, type, expr)
-        scopes = 0
+        scopes = depth = 0
         try:
             while True:
+                self.enter()                 # each statement nests the rest (as a let chain does)
+                depth += 1
                 if self.eat("<-"):
                     e = self.expr()
                     if not self.at("}"):
@@ -871,6 +875,8 @@ class Parser:
         finally:
             for _ in range(scopes):
                 self.pop_scope()
+            for _ in range(depth):
+                self.leave()
         if not has_ctx and not any(s[0] in ("bind", "seq", "cont") for s in stmts):
             self.err("this do block binds nothing, so its context is unknown: name it (do Option { ... })")
         node = None

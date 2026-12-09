@@ -13,11 +13,15 @@ A computational dictionary is an ordinary record of functions. Nothing registers
 | `map` | `(m, f) -> m` | derived from `pure` + `flat_map` if absent |
 | `product` | `(a, b) -> m` of pairs `[x, y]` | derived from `flat_map` + `map` if absent |
 | `apply` | `(mf, mx) -> m` | derived from `product` + `map`, else `flat_map` + `map` |
-| `has` | `(value) -> Bool` | optional: lets `do` check a final `<- e` belongs to the dictionary |
-| `sequence` | `(ms) -> m` of a list | optional: replaces the derived one |
+| `has` | `(value) -> Bool` | optional: lets `do` check a final `<- e` belongs to the dictionary (a non-Bool is the fault `type`) |
+| `sequence` | `(ms) -> m` of a list | optional: replaces the derived one, for every list including the empty one |
 
-The derivations are written in Lisse (`lisse/prelude.lisse`). `operation(d, name)` gives a dictionary's operation,
-or the derived one; a missing operation that can't be derived is the fault `context`.
+The derivations of `map`, `product` and `apply` (from `flat_map`) are written in Lisse (`lisse/prelude.lisse`);
+`apply` from `product` + `map` and the derived `sequence` are native, so a dictionary whose `product` doesn't give
+pairs is the fault `context`. The derived `sequence` is linear: it accumulates a chain (`null`, then `[previous, x]`
+links) through the dictionary and flattens it with one final `map`. `operation(d, name)` gives a dictionary's
+operation, or the derived one (`map`, `product`, `apply`, `sequence`); a missing operation that can't be derived is
+the fault `context`.
 
 The standard dictionaries `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) are the type constructors of the
 same name (spec/types.md §1): `Option.pure(1)`, `Option.flat_map(m, f)`. Their operations are native and complete.
@@ -35,7 +39,7 @@ Prelude helpers (Lisse): `flatten_m(mm, ctx?)`, `lift2(f, a, b, ctx?)`, `map_m(x
 ## 3. `do`
 
 `do { x <- m; ...; e }` takes its dictionary from the first bound computation; `do C { ... }` names it (needed for
-a user's dictionary). Each `x <- m` is `C.flat_map(m, x => rest)`; the final expression `e` is `C.pure(e)`; a final
+a user's dictionary; `C` must be a dictionary: a record or a constructor carrying one, else the fault `type`). Each `x <- m` is `C.flat_map(m, x => rest)`; the final expression `e` is `C.pure(e)`; a final
 `<- e` is `e` itself (checked with `C.has` when the dictionary has one). The dictionary is held in a hygienic
 variable, so user names can't capture it.
 
@@ -52,3 +56,9 @@ traverse(["a", "b"], name => do State { i <- tick; name + "#" + str(i) }, State)
 Dictionaries are expected (not checked) to satisfy the functor, applicative and monad laws. `tests/test_lisse_dicts.py`
 checks them for the standard dictionaries, a State monad and a dictionary with only `pure` and `flat_map` (so the
 derivations are tested too).
+
+## 5. Limits
+
+The standard `List` operations loop natively but yield to the machine every 256 rows, so an embedder's `poll` can
+cancel a combinatorial `sequence` or `product`. Derived operations run as Lisse code (~100µs per element for a
+derived `sequence`); a dictionary that cares about speed defines its own operations.
