@@ -79,30 +79,23 @@ class Host:
         raise Fault("denied", f"this host executes nothing ({cmd})")
 
 
-_FREE = {}
-
-
-def _free_of(c):
-    """The free variables of a closure (cached per function node)."""
-    key = id(c.body)
-    r = _FREE.get(key)
-    if r is None or r[0] is not c.body:
-        from .core import free_vars
-        r = (c.body, sorted(free_vars(["fn", c.params, c.ret, c.body])))
-        _FREE[key] = r
-    return r[1]
-
-
 def _env_get(env, name):
+    n = 0
     while env is not None:
         if env[0] == name:
-            return True, env[1]
+            return True, env[1], n
         env = env[2]
-    return False, None
+        n += 1
+    return False, None, n
 
 
-def _core_size(e):
-    return 1 if not isinstance(e, list) else 1 + sum(_core_size(x) for x in e)
+def json_size(j):
+    """Nodes and characters of a JSON value (a core, a type): what encoding it writes."""
+    if isinstance(j, list):
+        return 1 + sum(json_size(x) for x in j)
+    if isinstance(j, dict):
+        return 1 + sum(len(k) + json_size(x) for k, x in j.items())
+    return 1 + (len(j) if isinstance(j, str) else 0)
 
 
 def _plan_size(cx, node):
@@ -117,7 +110,7 @@ def _plan_size(cx, node):
         return 1 + sum(cx.size(p) for p in node[1])
     if h == "attempt":
         return 1 + cx.size(node[1])
-    return 1 + cx.size(node[2])
+    return 1 + cx.json_cached(node[1]) + cx.size(node[2])
 
 
 def _is_type_name(s):
@@ -133,6 +126,30 @@ class Ctx:
         self._sizes = {}
         self._keep = []
         self._lits = {}
+        self._json = {}      # id(core or type node) -> (node, size): per evaluation, freed with it
+        self._free = {}      # id(fn body) -> (body, free variables)
+
+    def json_cached(self, j):
+        """json_size of a core/type node, computed once per evaluation and charged then."""
+        if not isinstance(j, (list, dict)):
+            return json_size(j)
+        hit = self._json.get(id(j))
+        if hit is not None and hit[0] is j:
+            return hit[1]
+        n = json_size(j)
+        self.charge(n // 16)
+        self._json[id(j)] = (j, n)
+        return n
+
+    def free_of(self, c):
+        hit = self._free.get(id(c.body))
+        if hit is not None and hit[0] is c.body:
+            return hit[1]
+        from .core import free_vars
+        fv = sorted(free_vars(["fn", c.params, c.ret, c.body]))
+        self.charge(self.json_cached(c.body) // 16)
+        self._free[id(c.body)] = (c.body, fv)
+        return fv
 
     def charge(self, n=1):
         if n:
@@ -161,15 +178,16 @@ class Ctx:
         elif isinstance(v, Tagged):
             s = 1 + len(v.tag) + (self.size(v.value) if v.has_value else 0)
         elif isinstance(v, Closure):
-            s = 1 + _core_size(v.body)
-            for name in _free_of(v):
-                found, val = _env_get(v.env, name)
+            s = 1 + self.json_cached(v.body) + sum(self.json_cached(p) for p in v.params)
+            for name in self.free_of(v):
+                found, val, walked = _env_get(v.env, name)
+                self.charge(walked // ENV_CHUNK)
                 if found:
                     s += len(name) + self.size(val)
         elif isinstance(v, Partial):
             s = 1 + self.size(v.fn) + sum(len(k) + self.size(x) for k, x in v.bound.items())
         elif isinstance(v, Contracted):
-            s = 1 + self.size(v.fn)
+            s = 1 + self.json_cached(v.type) + self.size(v.fn)
         elif isinstance(v, Ref):
             s = 1 + len(v.type) + self.size(v.ref)
         else:
@@ -380,10 +398,11 @@ def f_index(cx, e, env):
 
 def f_optchain(cx, e, env):
     v = ev(cx, e[1], env)
-    if isinstance(v, Tagged) and v.tag in ("some", "known", "ok") and v.has_value:
+    from .monads import context_of
+    if isinstance(v, Tagged) and context_of(v) is not None:
+        if v.tag in ("none", "unknown", "err"):
+            return v
         return cx.built(Tagged(v.tag, ev(cx, e[3], (e[2], v.value, env))))
-    if isinstance(v, Tagged) and v.tag in ("none", "unknown", "err"):
-        return v
     if v is None:
         return None
     return ev(cx, e[3], (e[2], v, env))
@@ -406,11 +425,11 @@ def f_default(cx, e, env):
     v = ev_soft(cx, e[1], env)
     if v is MISSING or v is None:
         return ev(cx, e[2], env)
-    if isinstance(v, Tagged):
+    from .monads import context_of
+    if isinstance(v, Tagged) and context_of(v) is not None:     # well-formed variants only
         if v.tag in ("none", "unknown", "err"):
             return ev(cx, e[2], env)
-        if v.tag in ("some", "known", "ok") and v.has_value:
-            return v.value
+        return v.value
     return v
 
 
@@ -699,7 +718,31 @@ def call_command(cx, f, pos, named):
 
 
 def _command_like(f):
-    return isinstance(f, Command) or (isinstance(f, Partial) and isinstance(f.fn, Command))
+    """A command, possibly partially applied or under contracts: it takes one record."""
+    while isinstance(f, (Partial, Contracted)):
+        f = f.fn
+    return isinstance(f, Command)
+
+
+def contract_fits(f, t):
+    """None if an Fn contract t can describe f, else why not (checked when the contract is applied)."""
+    ptypes = t[1]
+    if _command_like(f):
+        if len(ptypes) != 1:
+            return f"a command takes one record, the contract says {len(ptypes)} parameters"
+        rp = record_props(ptypes[0])
+        if rp is not None and not accepts_any_name(f):
+            names = {p["name"] for p in params_of(f)}
+            extra = [k for k in rp[0] if k not in names]
+            if extra:
+                return f"the function doesn't take {extra[0]} (already bound, or not a parameter)"
+        return None
+    ps = params_of(f)
+    required = sum(1 for p in ps if p["required"])
+    if len(ptypes) > len(ps) or len(ptypes) < required:
+        return f"the function takes {required}" + (f" to {len(ps)}" if len(ps) != required else "") + \
+               f" arguments, the contract says {len(ptypes)}"
+    return None
 
 
 def call_contracted(cx, f, pos, named):
@@ -772,11 +815,8 @@ def params_of(f):
                    [{"name": k, "type": t, "required": k not in rp[1], "default": None}
                     for k, t in rp[0].items() if k not in {p["name"] for p in inner}]
         out = []
-        for i, p in enumerate(params_of(f.fn)):
-            q = dict(p)
-            if i < len(f.type[1]):
-                q["type"] = f.type[1][i]
-            out.append(q)
+        for i, p in enumerate(params_of(f.fn)[:len(f.type[1])]):   # the contract's parameters, no others
+            out.append({**p, "type": f.type[1][i]})
         return out
     raise Fault("type", f"{describe(f)} is not a function")
 
@@ -785,7 +825,8 @@ def accepts_any_name(f):
     """A command whose input isn't a closed record accepts names it doesn't list."""
     base = f.fn if isinstance(f, Partial) else f
     if isinstance(base, Contracted) and _command_like(base.fn):
-        return accepts_any_name(base.fn)
+        rp = record_props(base.type[1][0]) if len(base.type[1]) == 1 else None
+        return accepts_any_name(base.fn) and (rp is None or rp[2])
     if isinstance(base, Command):
         rp = record_props(base.sig.get("input"))
         return rp is None or rp[2]

@@ -148,3 +148,83 @@ class Review(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecondReview(unittest.TestCase):
+    """Regressions for the second review (of the fixes)."""
+
+    def test_making_closures_costs_their_body_once(self):
+        body = "[" + ",".join(["1"] * 25000) + "]"
+        src = f"len(filter(range(10000), i => (let f = x => {body}; true)))"
+        t = time.monotonic()
+        self.assertEqual(twig.run(src), {"ok": 10000})
+        self.assertLess(time.monotonic() - t, 3.0)
+
+    def test_no_global_cache_keeps_bodies_alive(self):
+        import twig.eval as E
+        self.assertFalse(hasattr(E, "_FREE"))
+
+    def test_types_count_toward_size_and_encoding(self):
+        fields = ", ".join(f"f{i}: Int" for i in range(4000))
+        src = f"let g: ({{{fields}}}) -> Any = x => x; map(range(2000), i => g)"
+        t = time.monotonic()
+        self.assertEqual(twig.run(src)["fault"]["code"], "limit")
+        self.assertLess(time.monotonic() - t, 3.0)
+        r = twig.run(f"let g: ({{{fields}}}) -> Any = x => x; len(encode(map(range(200), i => g)))",
+                     budget=Budget(fuel=50_000))
+        self.assertIn(r["fault"]["code"], ("fuel", "limit"))
+
+    def test_decode_never_leaks_python_exceptions(self):
+        for env in [{"x": {"$builtin": []}}, {"x": {"$contract": {"type": ["Fn", [], "Any"]}}},
+                    {"x": {"$fn": {"params": 5, "ret": None, "body": "x", "env": {}}}}]:
+            self.assertIn("fault", twig.run("x", env=env), env)
+        self.assertEqual(code(decode, {1: 2}), "arg")
+
+    def test_nested_contracts_over_commands(self):
+        h = demo_host()
+        pre = 'let g: ({of: Str}) -> Plan<Any> = content.get; let h: ({of: Str}) -> Plan<Any> = g; '
+        self.assertEqual(twig.run(pre + '(h @ {of: "a"})()', host=h)["ok"]["$plan"], ["invoke", "content.get", {"of": "a"}])
+        r = twig.run('let g: ({of: Str}) -> Plan<Any> = content.get; let f = (c: ({of: Str}) -> Plan<Any>) => '
+                     '(c @ {of: "a"})(); f(g)', host=h)
+        self.assertEqual(r["ok"]["$plan"][0], "invoke")
+
+    def test_refutation_in_always_running_code_is_an_error_whatever_the_order(self):
+        for src in ['let f = x => x * "a"; let y = (false ? f(1) : 0); f(2)',
+                    'let f = x => x * "a"; [f(2), true ? f(1) : 0]']:
+            sev = [d["severity"] for d in check(src) if d["verdict"] == "refuted"]
+            self.assertEqual(sev, ["error"], src)
+
+    def test_execution_check_does_not_rewrap(self):
+        from twig.host import MockHost
+        seen = []
+        h = MockHost({"k.run": {"input": "{step: (Int) -> Int, after: Plan<Int>}",
+                                "run": lambda a: seen.append(encode(a)) or 1}}, {"u": ["*"]})
+        p = twig.evaluate("k.run({step: x => x, after: Plan.pure(1)})", host=h)
+        built = encode(p.node[2])
+        twig.execute(p, h, "u")
+        self.assertEqual(seen, [built])
+
+    def test_contract_arity_is_checked_when_applied(self):
+        self.assertEqual(twig.run("let g: (Int) -> Any = (a, b) => [a, b]; g")["fault"]["code"], "contract")
+        r = twig.run("let g: (Int) -> Any = (a, b = 2) => [a, b]; sig(g @ {a: 5})")
+        self.assertEqual(r["ok"]["params"], [])
+        self.assertEqual(twig.run("let g: (Int) -> Any = (a, b = 2) => [a, b]; g @ {b: 1}")["fault"]["code"], "arg")
+        h = demo_host()
+        r = twig.run('let h: ({session: Str, text: Str}) -> Plan<Any> = session.send @ {session: "s"}; h', host=h)
+        self.assertEqual(r["fault"]["code"], "contract")
+        r = twig.run('let h: ({text: Str}) -> Plan<Any> = session.send @ {session: "s"}; h({text: "hi"})', host=h)
+        self.assertEqual(r["ok"]["$plan"][2], {"session": "s", "text": "hi"})
+
+    def test_malformed_tags_are_plain_values_everywhere(self):
+        for src, want in [("#none(5) ?? 1", {"$tag": "none", "value": 5}), ("#err ?? 1", {"$tag": "err"}),
+                          ("#some ?? 1", {"$tag": "some"}), ("#ok ?? 1", {"$tag": "ok"}),
+]:
+            self.assertEqual(twig.run(src), {"ok": want}, src)
+        self.assertEqual(twig.run("to_option(#ok)")["fault"]["code"], "type")
+        self.assertEqual(twig.run("#some?.a")["fault"]["code"], "type")     # not a computation: plain .a
+
+    def test_describe_pays_for_what_it_writes(self):
+        s = "x" * 300_000
+        r = twig.run("let p = Plan.pure(s); range(300).map(i => len(describe(p))).len()", env={"s": s},
+                     budget=Budget(fuel=1_000_000))
+        self.assertEqual(r["fault"]["code"], "fuel")

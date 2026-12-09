@@ -137,13 +137,17 @@ class Conformer:
         if h == "Fn":
             if not isinstance(v, FUNCTIONS):
                 self.fail(where, t, v)
+            from .eval import contract_fits
+            why = contract_fits(v, t)
+            if why:
+                raise Fault("contract", f"{where}: {type_str(t)} can't describe this function: {why}")
             if all(p == "Any" for p in t[1]) and t[2] == "Any":
                 return v
-            return Contracted(v, t, where)
+            return cx.built(Contracted(v, t, where))
         if h == "Plan":
             if not isinstance(v, Plan):
                 self.fail(where, t, v)
-            return v if t[1] == "Any" else Plan(("check", t[1], v))
+            return v if t[1] == "Any" else cx.built(Plan(("check", t[1], v)))
         if h == "Ref":
             if not isinstance(v, Ref):
                 self.fail(where, t, v)

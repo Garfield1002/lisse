@@ -15,6 +15,7 @@ from .core import validate, CoreError, pat_names
 
 MAX_STEPS = 50_000
 MAX_INLINE = 8
+RANK = {"info": 0, "warning": 1, "error": 2}
 ANY = "Any"
 
 
@@ -52,7 +53,7 @@ class Checker:
         self.diags = []
         self.steps = 0
         self.inline = 0
-        self.seen = set()
+        self.seen = {}
         self.lambdas = {}      # id(fn node) -> (node, env, strict) for lambdas not (yet) applied
         self.cond = 0          # > 0 inside code that may not run (a branch, an arm, a ?. chain, a do continuation)
 
@@ -81,9 +82,12 @@ class Checker:
         if at:
             d["line"], d["col"] = at
         key = (verdict, msg, d.get("line"), d.get("col"))
-        if key not in self.seen:
-            self.seen.add(key)
+        prev = self.seen.get(key)
+        if prev is None:
+            self.seen[key] = d
             self.diags.append(d)
+        elif RANK[sev] > RANK[prev["severity"]]:
+            prev["severity"] = sev      # met again where it always runs: the stronger verdict wins, whatever the order
 
     def need(self, node, actual, expected, what):
         """An obligation: actual must conform to expected."""

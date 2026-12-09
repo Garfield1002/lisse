@@ -38,14 +38,20 @@ def evaluate(src_or_core, env=None, host=None, budget=None, ctx=None, values=Non
     core = compile(src_or_core)
     cx = ctx or Ctx(host, budget)
     env_chain = None
+    if not isinstance(env or {}, dict) or not isinstance(values or {}, dict):
+        raise Fault("arg", "env and values are records")
     for k, v in (env or {}).items():
         env_chain = (k, decode(v, cx.host), env_chain)
     for k, v in (values or {}).items():
         env_chain = (k, v, env_chain)
     try:
         return ev(cx, core[2], env_chain)
+    except Fault:
+        raise
     except RecursionError:
         raise Fault("depth", "evaluation nested too deeply")
+    except Exception as e:   # SPEC §6.2: only faults leave the evaluator
+        raise Fault("internal", f"internal error ({type(e).__name__})")
 
 
 def run(src_or_core, env=None, host=None, budget=None):
@@ -64,5 +70,9 @@ def execute(plan, host, caller, budget=None, ctx=None):
         cx.host = host
     try:
         return _plans.execute(cx, plan, caller)
+    except Fault:
+        raise
     except RecursionError:
         raise Fault("depth", "plan nested too deeply")
+    except Exception as e:
+        raise Fault("internal", f"internal error ({type(e).__name__})")

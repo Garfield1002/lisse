@@ -64,7 +64,7 @@ def _run(cx, p, caller, depth):
                 raise Fault("type", f"{cmd}: the arguments are a record")
             if sig is not None:
                 # checked when the call was built, and again here: a plan may come from an untrusted encoding
-                args = cx.conform(sig.get("input", "Any"), args, f"{cmd} input")
+                cx.conform(sig.get("input", "Any"), args, f"{cmd} input")   # validates; the host gets args as built
             r = cx.host.invoke(caller, cmd, args)
             if sig is not None:
                 r = cx.conform(sig.get("output", "Any"), r, f"{cmd} output (the host's fault)")

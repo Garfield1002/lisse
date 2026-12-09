@@ -40,6 +40,14 @@ faults instead of error values; built-ins as values; `@`; `do`; plans; contracts
 * Partial applications normalise (`(f @ a) @ b` is one `Partial(f, a ∪ b)`), so the partial-application laws hold on
   encodings, not only observationally.
 
+## Reviews
+
+Two adversarial reviews (2026-12-09): 14 findings, then 11 in the fixes; all fixed, each with a regression test in
+`tests/test_review.py` checked to fail on the code before it. The lessons worth keeping: every kind that *holds*
+values must count toward size (closures, plans, partials, contracts, refs), or a DAG hides an exponential encoding
+behind O(1) fuel; caches belong to the evaluation (`Ctx`), never the module; anything that decodes untrusted JSON
+must turn every failure into a fault.
+
 ## Fuel (what is charged)
 
 1 per core node evaluated; 1 per call; 1 per 4 parameters bound; 1 per 16 names passed over in a lookup; 1 per

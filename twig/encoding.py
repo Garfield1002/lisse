@@ -46,6 +46,7 @@ def encode(v, flags=None, depth=0):
             found, val = _env_get(v.env, name)
             if found:
                 env[name] = encode(val, flags, d)
+        _spend(flags, [v.params, v.ret, v.body])
         return {"$fn": {"params": v.params, "ret": v.ret, "body": v.body, "env": env}}
     if isinstance(v, Builtin):
         return {"$builtin": v.name}
@@ -54,6 +55,7 @@ def encode(v, flags=None, depth=0):
     if isinstance(v, Partial):
         return {"$partial": {"fn": encode(v.fn, flags, d), "bound": {k: encode(x, flags, d) for k, x in v.bound.items()}}}
     if isinstance(v, Contracted):
+        _spend(flags, v.type)
         return {"$contract": {"type": v.type, "label": v.label, "fn": encode(v.fn, flags, d)}}
     if isinstance(v, Plan):
         return {"$plan": _enc_node(v.node, flags, d)}
@@ -68,6 +70,13 @@ def encode(v, flags=None, depth=0):
             flags.authority = True
         return {"$handle": {"kind": v.kind, "id": v.id}}
     raise Fault("internal", f"can't encode {type(v).__name__}")
+
+
+def _spend(flags, j):
+    from .eval import json_size
+    flags.left -= json_size(j)
+    if flags.left < 0:
+        raise Fault("limit", "value too large to encode")
 
 
 def _env_get(env, name):
@@ -91,6 +100,7 @@ def _enc_node(node, flags, d):
     if h == "attempt":
         return ["attempt", encode(node[1], flags, d)["$plan"]]
     if h == "check":
+        _spend(flags, node[1])
         return ["check", node[1], encode(node[2], flags, d)["$plan"]]
     raise Fault("internal", f"unknown plan node {h}")
 
@@ -110,8 +120,12 @@ def decode(j, host=None, depth=0):
     anything malformed is a Fault, never another exception."""
     try:
         return _decode(j, host, depth)
+    except Fault:
+        raise
     except RecursionError:
         raise Fault("limit", "value nested too deeply to decode")
+    except Exception as e:   # anything else is a malformed encoding, never the caller's crash
+        raise Fault("arg", f"a malformed encoding ({type(e).__name__})")
 
 
 def _decode(j, host=None, depth=0):

@@ -173,7 +173,7 @@ def b_describe(cx, plan):
     from .values import decode_json
     if not isinstance(plan, Plan):
         raise Fault("type", f"describe: expected a Plan, got {describe(plan)}")
-    return cx.built(decode_json(encode(plan)["$plan"]))
+    return cx.built(decode_json(_charged_encode(cx, plan)["$plan"]))
 
 
 def b_context_of(cx, v):
@@ -182,6 +182,8 @@ def b_context_of(cx, v):
 
 
 def b_to_result(cx, v, error):
+    if M.context_of(v) is None:
+        raise Fault("type", f"to_result: expected an Option or a Known, got {describe(v)}")
     if isinstance(v, Tagged) and v.tag in ("some", "known"):
         return Tagged("ok", v.value)
     if isinstance(v, Tagged) and v.tag in ("none", "unknown"):
@@ -190,6 +192,8 @@ def b_to_result(cx, v, error):
 
 
 def b_to_option(cx, v):
+    if M.context_of(v) is None:
+        raise Fault("type", f"to_option: expected a Result or a Known, got {describe(v)}")
     if isinstance(v, Tagged) and v.tag in ("ok", "known"):
         return Tagged("some", v.value)
     if isinstance(v, Tagged) and v.tag in ("err", "unknown"):
@@ -499,13 +503,27 @@ def b_id(cx, x):
 def b_compose(cx, f, g):
     # compose(f, g) = x => f(g(x)), as Twig code (so it serializes like any closure)
     _fn("compose", f), _fn("compose", g)
-    return Closure([["x", None, None]], None, ["call", "f", ["call", "g", "x"]], ("g", g, ("f", f, None)))
+    return cx.built(Closure([["x", None, None]], None, ["call", "f", ["call", "g", "x"]], ("g", g, ("f", f, None))))
+
+
+def _charged_encode(cx, v):
+    """encode inside an evaluation: it may write at most what fuel is left, and pays for what it wrote."""
+    from .encoding import encode, Flags, MAX_NODES
+    cap = max(0, min(MAX_NODES, cx.budget.fuel))
+    f = Flags(max_nodes=cap)
+    try:
+        j = encode(v, f)
+    except Fault as e:
+        if f.left < 0 and cap < MAX_NODES:
+            raise Fault("fuel", "out of fuel")
+        raise
+    cx.charge(2 * (cap - f.left) + cx.size(v) // 16)     # nodes written and read back, and their characters
+    return j
 
 
 def b_encode(cx, v):
-    from .encoding import encode
     from .values import decode_json
-    return cx.built(decode_json(encode(v)))
+    return cx.built(decode_json(_charged_encode(cx, v)))
 
 
 IMPL = {name: globals().get("b_" + name) for name in SIGS}

@@ -140,7 +140,10 @@ checker concluded:
 * parameter annotations on entry, a return annotation on exit, `let x: T = e` on binding, `p: T <- e` in `do`;
 * binding with `@` checks the bound value against the parameter's type at binding time (§7.3);
 * `Fn<A, B>` contracts on a function value **wrap** it (a higher-order contract): the wrapper checks `A` on each call and
-  `B` on each result, and blames the caller or the function accordingly (the fault message says which);
+  `B` on each result, and blames the caller or the function accordingly (the fault message says which). When applied,
+  the contract must be able to describe the function: as many parameters as it takes (defaults may be left out), and
+  for a command one record whose fields it still takes. Contract parameter *i* is the function's parameter *i*,
+  matched by name when bound with `@`; a contract's own parameters are all that `@` and `sig` see through it;
 * `Plan<T>` contracts wrap the plan: `T` is checked on its result when it is executed;
 * every other type is checked structurally, deeply, charging fuel for what it visits.
 
@@ -295,7 +298,8 @@ within ±(2⁵³−1) or it is `overflow`; no Infinity or NaN ever; `str(x)` for
 
 ### 6.6 Absence operators
 
-* Malformed variants (`#some` without a payload, `#none(1)`) are tagged values but not computations.
+* Malformed variants (`#some` without a payload, `#none(1)`) are tagged values but not computations: `??`, `?.`,
+  `map` and the conversions treat them as plain values.
 * `e ?? d` (**P9**): evaluates `e`; the result is `d` if `e` is `null`, `#none`, `#unknown(_)` or `#err(_)`, the
   payload if `e` is `#some(x)`, `#known(x)` or `#ok(x)`, and `e` otherwise. In addition, a `no_field` or `index` fault
   raised **by the access chain written directly as `e`** (`r.a.b[0] ?? d`) gives `d`; faults raised anywhere else
