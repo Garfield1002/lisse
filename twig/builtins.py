@@ -118,7 +118,7 @@ def b_tag(tag):
 
 
 def b_ref(cx, t, r):
-    return Ref(_str("ref", t), r)
+    return cx.built(Ref(_str("ref", t), r))
 
 
 def b_map(cx, m, f, ctx):
@@ -151,7 +151,7 @@ def b_traverse(cx, xs, f, ctx):
 
 def b_attempt(cx, action):
     if isinstance(action, Plan):
-        return Plan(("attempt", action))
+        return cx.built(Plan(("attempt", action)))
     _fn("attempt", action)
     try:
         return Tagged("ok", _call(cx, action))
@@ -292,7 +292,7 @@ def b_group_by(cx, xs, f):
 def b_unique(cx, xs):
     out = []
     for x in _list("unique", xs):
-        if not any(kind(x) == kind(y) and equal(x, y, cx.charge) for y in out):
+        if not any(equal(x, y, cx.charge) for y in out):    # cross-kind: a fault, as == (P4)
             out.append(x)
     return cx.built(out)
 
@@ -422,7 +422,7 @@ def b_contains(cx, v, x):
         cx.charge(len(v) // 64 + 1)
         return _str("contains", x) in v
     if isinstance(v, list):
-        return any(kind(x) == kind(y) and equal(x, y, cx.charge) for y in v)
+        return any(equal(x, y, cx.charge) for y in v)       # cross-kind: a fault, as == (P4), never false
     raise Fault("type", f"contains: expected a Str or a List, got {describe(v)}")
 
 

@@ -9,14 +9,23 @@ from .syntax import VERSION
 MAX_DEPTH = 64
 
 
+MAX_NODES = 1_000_000
+
+
 class Flags:
-    def __init__(self):
+    def __init__(self, max_nodes=MAX_NODES):
         self.authority = False
+        self.left = max_nodes
 
 
 def encode(v, flags=None, depth=0):
+    if flags is None:
+        flags = Flags()
     if depth > MAX_DEPTH:
         raise Fault("limit", "value nested too deeply to encode")
+    flags.left -= 1
+    if flags.left < 0:
+        raise Fault("limit", "value too large to encode")
     d = depth + 1
     if v is None or isinstance(v, (bool, str)):
         return v
@@ -96,27 +105,37 @@ def pack(v):
 # ------------------------------------------------------------------------------------------------------- decoding
 
 def decode(j, host=None, depth=0):
-    """JSON -> value. host gives command signatures for {"$cmd": name} (absent: Any -> Plan<Any>)."""
+    """JSON -> value. host gives command signatures for {"$cmd": name} (absent: Any -> Plan<Any>), and is the only
+    way to get a handle back ({"$handle"} needs host.handle(kind, id) to vouch for it). Untrusted input is fine:
+    anything malformed is a Fault, never another exception."""
+    try:
+        return _decode(j, host, depth)
+    except RecursionError:
+        raise Fault("limit", "value nested too deeply to decode")
+
+
+def _decode(j, host=None, depth=0):
     if depth > MAX_DEPTH:
         raise Fault("limit", "value nested too deeply to decode")
     d = depth + 1
     if j is None or isinstance(j, (bool, int, float, str)):
         return decode_json(j)
     if isinstance(j, list):
-        return [decode(x, host, d) for x in j]
+        return [_decode(x, host, d) for x in j]
     if not isinstance(j, dict):
         raise Fault("arg", f"not JSON: {type(j).__name__}")
     special = [k for k in j if k.startswith("$")]
     if not special:
-        return {well_formed(k): decode(x, host, d) for k, x in j.items()}
+        return {well_formed(k): _decode(x, host, d) for k, x in j.items()}
     k = special[0]
     v = j[k]
     if k == "$record":
         _need(len(j) == 1 and isinstance(v, dict), "$record holds a record")
-        return {well_formed(a): decode(x, host, d) for a, x in v.items()}
+        return {well_formed(a): _decode(x, host, d) for a, x in v.items()}
     if k == "$tag":
-        _need(isinstance(v, str) and set(j) <= {"$tag", "value"}, "a bad $tag")
-        return Tagged(v, decode(j["value"], host, d)) if "value" in j else Tagged(v)
+        _need(isinstance(v, str) and v != "" and set(j) <= {"$tag", "value"}, "a bad $tag")
+        v = well_formed(v)
+        return Tagged(v, _decode(j["value"], host, d)) if "value" in j else Tagged(v)
     _need(len(j) == 1, f"{k} stands alone")
     if k == "$fn":
         _need(isinstance(v, dict) and set(v) == {"params", "ret", "body", "env"}, "a bad $fn")
@@ -128,7 +147,7 @@ def decode(j, host=None, depth=0):
         _need(isinstance(v["env"], dict), "a $fn's env is a record")
         env = None
         for name in sorted(v["env"]):
-            env = (name, decode(v["env"][name], host, d), env)
+            env = (name, _decode(v["env"][name], host, d), env)
         return Closure(v["params"], v["ret"], v["body"], env)
     if k == "$builtin":
         from .builtins import SIGS
@@ -140,10 +159,20 @@ def decode(j, host=None, depth=0):
         return Command(v, sig)
     if k == "$partial":
         _need(isinstance(v, dict) and set(v) == {"fn", "bound"} and isinstance(v["bound"], dict), "a bad $partial")
-        return Partial(decode(v["fn"], host, d), {a: decode(x, host, d) for a, x in v["bound"].items()})
+        fn = _decode(v["fn"], host, d)
+        _need(isinstance(fn, (Closure, Builtin, Command, Contracted, Partial)), "a $partial's fn is a function")
+        bound = {well_formed(a): _decode(x, host, d) for a, x in v["bound"].items()}
+        if isinstance(fn, Partial):     # normalise, as `@` does: never two layers, never a silent rebinding
+            _need(not (set(fn.bound) & set(bound)), "a $partial rebinds a name its fn already binds")
+            fn, bound = fn.fn, {**fn.bound, **bound}
+        return Partial(fn, bound) if bound else fn
     if k == "$contract":
-        _need(isinstance(v, dict) and valid_type(v.get("type")), "a bad $contract")
-        return Contracted(decode(v["fn"], host, d), v["type"], v.get("label", "contract"))
+        t = v.get("type") if isinstance(v, dict) else None
+        _need(valid_type(t) and isinstance(t, list) and t[0] == "Fn", "a $contract's type is an Fn type")
+        fn = _decode(v["fn"], host, d)
+        _need(isinstance(fn, (Closure, Builtin, Command, Contracted, Partial)), "a $contract's fn is a function")
+        label = v.get("label", "contract")
+        return Contracted(fn, t, well_formed(label) if isinstance(label, str) else "contract")
     if k == "$plan":
         return Plan(_dec_node(v, host, d))
     if k == "$context":
@@ -155,22 +184,30 @@ def decode(j, host=None, depth=0):
         return Namespace(v)
     if k == "$ref":
         _need(isinstance(v, dict) and isinstance(v.get("type"), str) and "ref" in v, "a bad $ref")
-        return Ref(v["type"], decode(v["ref"], host, d))
+        return Ref(well_formed(v["type"]), _decode(v["ref"], host, d))
     if k == "$handle":
+        # a handle may be authority: an encoding naming one proves nothing, so only the host can give it back
         _need(isinstance(v, dict) and isinstance(v.get("kind"), str), "a bad $handle")
-        return Handle(v["kind"], v.get("id"))
+        vouch = getattr(host, "handle", None)
+        if vouch is None:
+            raise Fault("denied", "a handle can't be decoded without a host that vouches for it")
+        h = vouch(v["kind"], v.get("id"))
+        _need(isinstance(h, Handle), "the host refused the handle")
+        return h
     raise Fault("arg", f"unknown special form {k}")
 
 
 def _dec_node(n, host, d):
+    _need(d <= MAX_DEPTH, "plan nested too deeply")
     _need(isinstance(n, list) and n and isinstance(n[0], str), "a bad plan node")
     h = n[0]
     if h == "pure" and len(n) == 2:
-        return ("pure", decode(n[1], host, d))
-    if h == "invoke" and len(n) == 3 and isinstance(n[1], str):
-        return ("invoke", n[1], decode(n[2], host, d))
+        return ("pure", _decode(n[1], host, d))
+    if h == "invoke" and len(n) == 3 and isinstance(n[1], str) and isinstance(n[2], dict):
+        # the arguments are a record; their contract is checked again when the plan runs (plans.py)
+        return ("invoke", n[1], _decode(n[2], host, d))
     if h in ("map", "bind") and len(n) == 3:
-        return (h, Plan(_dec_node(n[1], host, d + 1)), decode(n[2], host, d))
+        return (h, Plan(_dec_node(n[1], host, d + 1)), _decode(n[2], host, d))
     if h == "all" and len(n) == 2 and isinstance(n[1], list):
         return ("all", [Plan(_dec_node(x, host, d + 1)) for x in n[1]])
     if h == "attempt" and len(n) == 2:

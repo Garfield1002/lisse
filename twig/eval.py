@@ -79,6 +79,47 @@ class Host:
         raise Fault("denied", f"this host executes nothing ({cmd})")
 
 
+_FREE = {}
+
+
+def _free_of(c):
+    """The free variables of a closure (cached per function node)."""
+    key = id(c.body)
+    r = _FREE.get(key)
+    if r is None or r[0] is not c.body:
+        from .core import free_vars
+        r = (c.body, sorted(free_vars(["fn", c.params, c.ret, c.body])))
+        _FREE[key] = r
+    return r[1]
+
+
+def _env_get(env, name):
+    while env is not None:
+        if env[0] == name:
+            return True, env[1]
+        env = env[2]
+    return False, None
+
+
+def _core_size(e):
+    return 1 if not isinstance(e, list) else 1 + sum(_core_size(x) for x in e)
+
+
+def _plan_size(cx, node):
+    h = node[0]
+    if h == "pure":
+        return 1 + cx.size(node[1])
+    if h == "invoke":
+        return 1 + len(node[1]) + cx.size(node[2])
+    if h in ("map", "bind"):
+        return 1 + cx.size(node[1]) + cx.size(node[2])
+    if h == "all":
+        return 1 + sum(cx.size(p) for p in node[1])
+    if h == "attempt":
+        return 1 + cx.size(node[1])
+    return 1 + cx.size(node[2])
+
+
 def _is_type_name(s):
     return s in ("Any", "Null", "Bool", "Num", "Int", "Str", "Stream")
 
@@ -91,6 +132,7 @@ class Ctx:
         self.conf = Conformer(self)
         self._sizes = {}
         self._keep = []
+        self._lits = {}
 
     def charge(self, n=1):
         if n:
@@ -105,17 +147,35 @@ class Ctx:
         """A value's total size (memoised per object, so a shared part costs once to measure)."""
         if isinstance(v, str):
             return 1 + len(v)
-        if not isinstance(v, (list, dict, Tagged)):
+        if not isinstance(v, (list, dict, Tagged, Closure, Partial, Contracted, Plan, Ref)):
             return 1
         s = self._sizes.get(id(v))
         if s is not None:
             return s
+        # every kind that holds values counts what it holds (what encoding it would write): a shared part counts
+        # each time it appears, so a DAG of closures or plans can't hide an exponential encoding behind O(1) fuel
         if isinstance(v, list):
             s = 1 + sum(self.size(x) for x in v)
         elif isinstance(v, dict):
             s = 1 + sum(len(k) + self.size(x) for k, x in v.items())
-        else:
+        elif isinstance(v, Tagged):
             s = 1 + len(v.tag) + (self.size(v.value) if v.has_value else 0)
+        elif isinstance(v, Closure):
+            s = 1 + _core_size(v.body)
+            for name in _free_of(v):
+                found, val = _env_get(v.env, name)
+                if found:
+                    s += len(name) + self.size(val)
+        elif isinstance(v, Partial):
+            s = 1 + self.size(v.fn) + sum(len(k) + self.size(x) for k, x in v.bound.items())
+        elif isinstance(v, Contracted):
+            s = 1 + self.size(v.fn)
+        elif isinstance(v, Ref):
+            s = 1 + len(v.type) + self.size(v.ref)
+        else:
+            s = 1 + _plan_size(self, v.node)
+        if s > self.budget.max_size:
+            raise Fault("limit", "value too large")
         self._sizes[id(v)] = s
         self._keep.append(v)
         return s
@@ -192,20 +252,25 @@ def ev(cx, e, env):
         cx.charge(1)
         if isinstance(e, str):
             return lookup(cx, env, e)
-        if e is None or isinstance(e, (bool, int, float)):
+        if e is None or isinstance(e, bool):
             return e
+        if isinstance(e, (int, float)):
+            return norm(e)          # one representation per number, whoever wrote the core
         return FORMS[e[0]](cx, e, env)
     finally:
         cx.depth -= 1
 
 
 def f_lit(cx, e, env):
+    """A literal is decoded once per evaluation context (well-formed strings, normalised numbers) and then shared:
+    evaluating it again costs its size / 64, as v1 charged, without redoing the work."""
     from .values import decode_json
-    j = e[1]
-    if isinstance(j, str):
-        cx.charge(len(j) // 64)
-        return j
-    v = decode_json(j)
+    hit = cx._lits.get(id(e))
+    if hit is not None and hit[0] is e:
+        v = hit[1]
+    else:
+        v = decode_json(e[1])
+        cx._lits[id(e)] = (e, v)
     cx.charge(cx.size(v) // 64)
     return v
 
@@ -217,7 +282,8 @@ def f_list(cx, e, env):
 
 
 def f_record(cx, e, env):
-    out = {k: ev(cx, x, env) for k, x in e[1:]}
+    from .values import well_formed
+    out = {well_formed(k): ev(cx, x, env) for k, x in e[1:]}
     cx.charge(len(out))
     return cx.built(out)
 
@@ -229,7 +295,7 @@ def f_tag(cx, e, env):
 
 
 def f_fn(cx, e, env):
-    return Closure(e[1], e[2], e[3], env)
+    return cx.built(Closure(e[1], e[2], e[3], env))
 
 
 def f_call(cx, e, env):
@@ -629,21 +695,47 @@ def call_command(cx, f, pos, named):
             args[k] = v
     args = cx.conform(f.sig.get("input", "Any"), args, f"{f.name} input")
     cx.charge(len(args))
-    return Plan(("invoke", f.name, args))
+    return cx.built(Plan(("invoke", f.name, args)))
+
+
+def _command_like(f):
+    return isinstance(f, Command) or (isinstance(f, Partial) and isinstance(f.fn, Command))
 
 
 def call_contracted(cx, f, pos, named):
+    """An Fn<A..., B> contract. Parameter i of the contract is parameter i of the wrapped function, matched by its
+    name whether it arrives positionally or bound by `@`; for a command, the one parameter is its input record."""
     ptypes, rtype = f.type[1], f.type[2]
-    names = [p["name"] for p in params_of(f.fn)]
-    if len(pos) + len(named) != len(ptypes):
-        raise Fault("contract", f"{f.label}: expected {len(ptypes)} argument{'s' if len(ptypes) != 1 else ''}, "
-                                f"got {len(pos) + len(named)} (caller's fault)")
-    pos2 = [cx.conform(ptypes[i], v, f"{f.label}: argument {i + 1} (caller's fault)") for i, v in enumerate(pos)]
-    named2 = {}
-    for k, v in named.items():
-        i = names.index(k) if k in names else -1
-        named2[k] = cx.conform(ptypes[i], v, f"{f.label}: argument {k} (caller's fault)") if 0 <= i < len(ptypes) else v
-    r = call(cx, f.fn, pos2, named2)
+    if _command_like(f.fn):
+        if len(ptypes) != 1 or len(pos) > 1:
+            raise Fault("contract", f"{f.label}: a command takes one record (caller's fault)")
+        args = dict(named)
+        if pos:
+            if not isinstance(pos[0], dict):
+                raise Fault("contract", f"{f.label}: expected a record, got {describe(pos[0])} (caller's fault)")
+            for k, v in pos[0].items():
+                if k in args:
+                    raise Fault("rebind", f"{k} is already bound")
+                args[k] = v
+        args = cx.conform(ptypes[0], args, f"{f.label}: argument 1 (caller's fault)")
+        r = call(cx, f.fn, [args])
+    else:
+        names = [p["name"] for p in params_of(f.fn)]
+        slots, it, used = [], iter(pos), set()
+        for i, t in enumerate(ptypes):
+            name = names[i] if i < len(names) else None
+            if name is not None and name in named:
+                v = named[name]
+                used.add(name)
+            else:
+                v = next(it, NOPAY)
+                if v is NOPAY:
+                    raise Fault("contract", f"{f.label}: missing argument {name or i + 1} (caller's fault)")
+            slots.append(cx.conform(t, v, f"{f.label}: argument {name or i + 1} (caller's fault)"))
+        if next(it, NOPAY) is not NOPAY or set(named) - used:
+            raise Fault("contract", f"{f.label}: expected {len(ptypes)} argument{'s' if len(ptypes) != 1 else ''} "
+                                    "(caller's fault)")
+        r = call(cx, f.fn, slots)
     return cx.conform(rtype, r, f"{f.label}: result (the function's fault)")
 
 
@@ -670,9 +762,17 @@ def params_of(f):
     if isinstance(f, Partial):
         return [p for p in params_of(f.fn) if p["name"] not in f.bound]
     if isinstance(f, Contracted):
-        inner = params_of(f.fn)
+        if _command_like(f.fn):
+            # the contract's one parameter is the input record: its fields, typed by the contract where it says
+            rp = record_props(f.type[1][0]) if len(f.type[1]) == 1 else None
+            inner = params_of(f.fn)
+            if rp is None:
+                return inner
+            return [{**p, "type": rp[0].get(p["name"], p["type"])} for p in inner] + \
+                   [{"name": k, "type": t, "required": k not in rp[1], "default": None}
+                    for k, t in rp[0].items() if k not in {p["name"] for p in inner}]
         out = []
-        for i, p in enumerate(inner):
+        for i, p in enumerate(params_of(f.fn)):
             q = dict(p)
             if i < len(f.type[1]):
                 q["type"] = f.type[1][i]
@@ -684,6 +784,8 @@ def params_of(f):
 def accepts_any_name(f):
     """A command whose input isn't a closed record accepts names it doesn't list."""
     base = f.fn if isinstance(f, Partial) else f
+    if isinstance(base, Contracted) and _command_like(base.fn):
+        return accepts_any_name(base.fn)
     if isinstance(base, Command):
         rp = record_props(base.sig.get("input"))
         return rp is None or rp[2]
@@ -713,7 +815,7 @@ def partial(cx, f, r):
             raise Fault("arg", f"the function has no parameter {quote(k)}"
                                + (f" (it takes {', '.join(names)})" if names else " (it takes no named parameters)"))
         bound[k] = cx.conform(params[k]["type"], r[k], f"binding {k}")
-    return Partial(base, bound)
+    return cx.built(Partial(base, bound))
 
 
 def returns_of(f):

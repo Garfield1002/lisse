@@ -158,7 +158,7 @@ result on every input where the first doesn't fault. Annotations can only *add* 
 | verdict | meaning | gradual mode | strict mode |
 |---|---|---|---|
 | **proven** | the property holds on every run | silent | silent |
-| **refuted** | it can never hold (`"a" * 2`, a field absent from a closed record, binding a name the function doesn't have) | error | error |
+| **refuted** | it can never hold (`"a" * 2`, a field absent from a closed record, binding a name the function doesn't have) | error (a **warning** in code that may not run: a `?:` branch, a `match` arm, the right of `&&`/`\|\|`/`??`, a `?.` chain, what follows a bind in `do`) | error |
 | **residual** | it depends on values the checker can't see (`Any` flowing into `Int`) | allowed; a runtime contract enforces it | error |
 
 **Strict contexts (P13).** `strict` before an expression, or `check(..., strict=True)` from a host, rejects residual
@@ -284,7 +284,9 @@ A fault is `{code, message}`. Codes: `type`, `no_field`, `index`, `div_zero`, `o
 `==`/`!=` are deep structural equality on data: null, bool, num, str, list, record, tagged, ref; contexts by
 name; handles by id. `1 == 1.0`. **Values of different kinds are not comparable: a fault (`type`)**, except that
 `null` compares unequal to everything but `null`. Functions, plans and namespaces have no equality (`no_equality`).
-So `#unknown(r) == "idle"` is a fault, never `false`.
+So `#unknown(r) == "idle"` is a fault, never `false`. `contains` and `unique` compare with `==`, so they fault the
+same way (`contains(["busy"], unknown(r))` is a fault, not `false`). Values nested deeper than 64 can't be compared,
+encoded or decoded (`limit`, fatal).
 
 ### 6.5 Numbers
 
@@ -293,6 +295,7 @@ within ±(2⁵³−1) or it is `overflow`; no Infinity or NaN ever; `str(x)` for
 
 ### 6.6 Absence operators
 
+* Malformed variants (`#some` without a payload, `#none(1)`) are tagged values but not computations.
 * `e ?? d` (**P9**): evaluates `e`; the result is `d` if `e` is `null`, `#none`, `#unknown(_)` or `#err(_)`, the
   payload if `e` is `#some(x)`, `#known(x)` or `#ok(x)`, and `e` otherwise. In addition, a `no_field` or `index` fault
   raised **by the access chain written directly as `e`** (`r.a.b[0] ?? d`) gives `d`; faults raised anywhere else
@@ -586,7 +589,11 @@ checks against metadata it was given.
   recorded in the plan: a serialized plan carries no identity). Interface dispatch happens inside the host's
   authorization, so it can't bypass concrete command checks.
 * Static checks and contracts never replace runtime authorization. `Any` changes nothing here.
+* **Encodings are untrusted input.** `decode` turns anything malformed into a fault; a decoded plan's `invoke`
+  arguments are checked against the command's input contract again when it runs.
 * **References vs capabilities.** A `ref` is a name: anyone may hold one; using it is authorized at execution.
+  A `{"$handle"}` encoding proves nothing: `decode` returns a handle only when the host vouches for it
+  (`host.handle(kind, id)`), so an untrusted encoding can't mint one by naming its id.
   A `handle` (Stream, Writer, Resolver, ...) may *be* authority (possession). A closure or plan capturing a handle
   carries that authority transitively: `encode(v)` reports `authority: true` when a handle is reachable, and a host
   must treat such a value as a capability when storing or sharing it (default: refuse to share).
@@ -600,7 +607,9 @@ plan execution (they do not get fresh budgets):
 | limit | default | on exhaustion |
 |---|---|---|
 | fuel (1 per node evaluated + 1 per element/field/char-chunk allocated + contract checks + sorting n·log n) | 1,000,000 | `fuel` |
-| value size (nodes + characters, per value built) | 1,000,000 | `limit` |
+| value size (nodes + characters, per value built; a closure counts its captured values, a plan, partial or ref what it holds; a shared part counts each time it appears, as encoding would write it) | 1,000,000 | `limit` |
+| encoding (nodes written by `encode`, a backstop for values that didn't come through a budget) | 1,000,000 | `limit` |
+| value nesting (compare, encode, decode) | 64 | `limit` |
 | evaluation depth (calls included) | 200 | `depth` |
 | core size / depth | 1,000,000 / 100 | `bad_core` |
 | effects executed | 1,000 | `effects` |
@@ -672,7 +681,7 @@ Laws claimed:
 | `map(product(product(a, b), c), ([[x, y], z]) => [x, [y, z]]) ≡ product(a, product(b, c))` | same |
 | `product(a, b) ≡ flat_map(a, x => map(b, y => [x, y]))` (the applicative agrees with the monad) | same |
 | `f @ {} ≡ f`, `(f @ a) @ b ≡ f @ (a ∪ b) ≡ (f @ b) @ a` for disjoint, valid `a`, `b` | every function |
-| gradual guarantee: removing an annotation never changes a non-faulting result | all code |
+| gradual guarantee: removing an annotation never changes a non-faulting *data* result | all code (a contract wraps a function or plan, so its encoding, `sig` and `describe` do change: they show the contract) |
 
 Each is a property test in `tests/test_laws.py` over generated values.
 

@@ -19,7 +19,8 @@ ANY = "Any"
 
 
 class Diagnostic(dict):
-    """{verdict: refuted|residual, severity: error|info, message, line?, col?}"""
+    """{verdict: refuted|residual, severity: error|warning|info, message, line?, col?}. A refutation is an error,
+    or a warning in code that may not run (a branch, an arm, after a do bind, a ?. chain)."""
 
 
 def check(src_or_core, host=None, env_types=None, strict=False):
@@ -53,6 +54,7 @@ class Checker:
         self.inline = 0
         self.seen = set()
         self.lambdas = {}      # id(fn node) -> (node, env, strict) for lambdas not (yet) applied
+        self.cond = 0          # > 0 inside code that may not run (a branch, an arm, a ?. chain, a do continuation)
 
     def unapplied(self):
         """Lambdas never applied are checked once with their declared parameter types (Any if none)."""
@@ -69,7 +71,11 @@ class Checker:
     # -- reporting
     def report(self, verdict, node, msg, strict=None):
         strict = self.strict if strict is None else strict
-        sev = "error" if verdict == "refuted" or strict else "info"
+        if verdict == "refuted":
+            # what may not run can't be proven to fault: a warning (strict: still an error)
+            sev = "warning" if self.cond and not strict else "error"
+        else:
+            sev = "error" if strict else "info"
         d = Diagnostic(verdict=verdict, severity=sev, message=msg)
         at = self.pos.get(id(node)) if isinstance(node, list) else None
         if at:
@@ -126,8 +132,12 @@ class Checker:
                 self.report("refuted", e, f"{h}: {show(a)} and {show(b)} are never comparable (a runtime fault)")
             return "Bool"
         if h in ("and", "or", "not"):
-            for x in e[1:]:
-                self.need(x, self.expr(x, env), "Bool", h if h != "not" else "!")
+            for i, x in enumerate(e[1:]):
+                self.cond += i
+                try:
+                    self.need(x, self.expr(x, env), "Bool", h if h != "not" else "!")
+                finally:
+                    self.cond -= i
             return "Bool"
         if h == "neg":
             t = self.expr(e[1], env)
@@ -233,7 +243,11 @@ class Checker:
 
     def e_default(self, e, env):
         a = self.expr(e[1], env, soft=True)
-        b = self.expr(e[2], env)
+        self.cond += 1
+        try:
+            b = self.expr(e[2], env)
+        finally:
+            self.cond -= 1
         if isinstance(a, list) and a[0] in ("Option", "Known", "Result"):
             a = a[1]
         return join(a, b)
@@ -241,7 +255,11 @@ class Checker:
     def e_optchain(self, e, env):
         base = self.expr(e[1], env)
         inner = base[1] if isinstance(base, list) and base[0] in ("Option", "Known", "Result") else ANY
-        t = self.expr(e[3], {**env, e[2]: inner})
+        self.cond += 1
+        try:
+            t = self.expr(e[3], {**env, e[2]: inner})
+        finally:
+            self.cond -= 1
         if isinstance(base, list) and base[0] in ("Option", "Known", "Result"):
             return [base[0], t] + base[2:]
         return ANY
@@ -266,7 +284,11 @@ class Checker:
 
     def e_if(self, e, env):
         self.need(e, self.expr(e[1], env), "Bool", "?:")
-        return join(self.expr(e[2], env), self.expr(e[3], env))
+        self.cond += 1
+        try:
+            return join(self.expr(e[2], env), self.expr(e[3], env))
+        finally:
+            self.cond -= 1
 
     def e_let(self, e, env):
         t = self.expr(e[3], env)
@@ -275,10 +297,10 @@ class Checker:
             t = e[2]
         return self.expr(e[4], self.bind(e[1], t, env))
 
-    def bind(self, p, t, env):
+    def bind(self, p, t, env, param=False):
         env = dict(env)
         if isinstance(p, str):
-            if p != "_":
+            if p != "_" or param:      # a function's `_` parameter is the placeholder's, and is bound
                 env[p] = t
             return env
         for n in pat_names(p):
@@ -288,9 +310,13 @@ class Checker:
     def e_match(self, e, env):
         self.expr(e[1], env)
         out = None
-        for p, body in e[2:]:
-            t = self.expr(body, self.bind(p, ANY, env))
-            out = t if out is None else join(out, t)
+        self.cond += 1
+        try:
+            for p, body in e[2:]:
+                t = self.expr(body, self.bind(p, ANY, env))
+                out = t if out is None else join(out, t)
+        finally:
+            self.cond -= 1
         return out or ANY
 
     def e_is(self, e, env):
@@ -347,7 +373,11 @@ class Checker:
             f = self.field_of(e, recv, e[2], False)
             return self.apply(e, f, args, e[3:], env)
         if e[2] not in BUILTINS:
-            self.report("refuted", e, f"no method {e[2]} (a function in a field is called as (r.f)(x))")
+            k = kinds(recv)
+            if k is None or k & {"namespace", "context"}:
+                self.report("residual", e, f".{e[2]}(...): a member of a namespace or context, looked up at runtime")
+            else:
+                self.report("refuted", e, f"no method {e[2]} on {show(recv)} (a function in a field: (r.f)(x))")
             return ANY
         return self.apply(e, ("builtin", e[2]), [recv] + args, [e[1]] + list(e[3:]), env)
 
@@ -384,7 +414,7 @@ class Checker:
         for p, a in zip(params, args + [ANY] * (len(params) - len(args))):
             if p[1] is not None:
                 self.need(node, a, p[1], f"parameter {p[0] if isinstance(p[0], str) else ''}".strip())
-            env = self.bind(p[0], p[1] or a, env)
+            env = self.bind(p[0], p[1] or a, env, param=True)
         for p in lam[1]:
             if isinstance(p[0], str) and p[0] in bound:
                 env[p[0]] = p[1] or ANY
@@ -417,7 +447,10 @@ class Checker:
                         self.need(node, t, props[k], f"{name} argument {k}")
                 for k in props:
                     if k not in optional and k not in arp[0] and k not in bound:
-                        self.report("refuted", node, f"{name}: missing argument {k}")
+                        if arp[2]:
+                            self.report("residual", node, f"{name}: argument {k} is checked at runtime")
+                        else:
+                            self.report("refuted", node, f"{name}: missing argument {k}")
             elif kinds(args[0]) is not None and "record" not in kinds(args[0]):
                 self.report("refuted", node, f"{name} takes a record of arguments, got {show(args[0])}")
         elif not args and rp is not None:
@@ -451,7 +484,11 @@ class Checker:
             t = self.expr(e[1], env)
             if isinstance(t, tuple) and t[0] == "ctx":
                 ctx = t[1]
-        return self.stmts(e[2], env, ctx, e)
+        saved = self.cond
+        try:
+            return self.stmts(e[2], env, ctx, e)
+        finally:
+            self.cond = saved
 
     def stmts(self, s, env, ctx, node):
         while True:
@@ -479,6 +516,7 @@ class Checker:
                     self.report("refuted", s[1] if h in ("seq", "cont") else s[3], f"a {c} in a do block over {ctx}")
             if h == "cont":
                 return m
+            self.cond += 1          # what follows a bind may never run (none, err, [], a failed command)
             if h == "seq":
                 s = s[2]
                 continue
@@ -550,15 +588,20 @@ def compat(actual, expected):
     erp, arp = record_props(expected), record_props(actual)
     if erp is not None and arp is not None:
         props, optional, open_ = erp
+        actual_open = arp[2]           # an open record type may have fields it doesn't list
         out = True
         for k in props:
             if k not in arp[0]:
                 if k not in optional:
-                    return False
+                    if not actual_open:
+                        return False
+                    out = _and(out, None)
                 continue
             out = _and(out, compat(arp[0][k], props[k]))
         if not open_ and any(k not in props for k in arp[0]):
             return False
+        if not open_ and actual_open:
+            out = _and(out, None)
         return out
     if isinstance(expected, list) and expected[0] == "List" and isinstance(actual, list):
         if actual[0] == "List":

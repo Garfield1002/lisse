@@ -59,8 +59,13 @@ def _run(cx, p, caller, depth):
         if h == "invoke":
             cx.budget.effect()
             cmd, args = node[1], node[2]
-            r = cx.host.invoke(caller, cmd, args)
             sig = cx.host.commands.get(cmd)
+            if not isinstance(args, dict):
+                raise Fault("type", f"{cmd}: the arguments are a record")
+            if sig is not None:
+                # checked when the call was built, and again here: a plan may come from an untrusted encoding
+                args = cx.conform(sig.get("input", "Any"), args, f"{cmd} input")
+            r = cx.host.invoke(caller, cmd, args)
             if sig is not None:
                 r = cx.conform(sig.get("output", "Any"), r, f"{cmd} output (the host's fault)")
             return r

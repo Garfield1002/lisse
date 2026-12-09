@@ -15,7 +15,11 @@ def context_of(v):
     if isinstance(v, list):
         return "List"
     if isinstance(v, Tagged):
-        return CONTEXT_OF_TAG.get(v.tag)
+        # only well-formed variants are computations: #some needs a payload, #none has none
+        c = CONTEXT_OF_TAG.get(v.tag)
+        if c is not None and v.has_value == (v.tag != "none"):
+            return c
+        return None
     if isinstance(v, Plan):
         return "Plan"
     return None
@@ -51,7 +55,7 @@ def pure(cx, ctx, v):
     if ctx == "List":
         return [v]
     if ctx == "Plan":
-        return Plan(("pure", v))
+        return cx.built(Plan(("pure", v)))
     return cx.built(Tagged(SUCCESS[ctx], v))
 
 
@@ -61,7 +65,7 @@ def fmap(cx, m, f, ctx=None):
         cx.charge(len(m))
         return cx.built([_call(cx, f, x) for x in m])
     if c == "Plan":
-        return Plan(("map", m, f))
+        return cx.built(Plan(("map", m, f)))
     if m.tag == SUCCESS[c]:
         return cx.built(Tagged(m.tag, _call(cx, f, m.value)))
     return m
@@ -78,7 +82,7 @@ def flat_map(cx, m, k, ctx=None):
             out.extend(r)
         return cx.built(out)
     if c == "Plan":
-        return Plan(("bind", m, k))
+        return cx.built(Plan(("bind", m, k)))
     if m.tag == SUCCESS[c]:
         r = _call(cx, k, m.value)
         need(r, c, "flat_map's function result")
@@ -93,7 +97,7 @@ def product(cx, a, b, ctx=None):
         cx.charge(len(a) * len(b) + 1)
         return cx.built([[x, y] for x in a for y in b])
     if c == "Plan":
-        return Plan(("all", [a, b]))
+        return cx.built(Plan(("all", [a, b])))
     s = SUCCESS[c]
     if a.tag != s:
         return a
@@ -122,7 +126,7 @@ def sequence(cx, ms, ctx=None):
         need(m, c, "sequence")
     cx.charge(len(ms))
     if c == "Plan":
-        return Plan(("all", list(ms)))
+        return cx.built(Plan(("all", list(ms))))
     if c == "List":
         rows = [[]]
         for m in ms:

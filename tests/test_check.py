@@ -81,7 +81,7 @@ class Checker(unittest.TestCase):
                 host = fixture_host(data["hosts"][case["host"]]) if "host" in case else None
                 env = {k: "Any" for k in case.get("env", {})}
                 ds = check(case["src"], host=host, env_types=env)
-                errs = [d["message"] for d in ds if d["verdict"] == "refuted"]
+                errs = [d["message"] for d in ds if d["severity"] == "error"]
                 with self.subTest(case["src"]):
                     self.assertEqual(errs, [], case["src"])
 

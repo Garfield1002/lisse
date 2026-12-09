@@ -28,6 +28,12 @@ def validate(core):
     return core[2]
 
 
+def _wf(s):
+    """A name, key, field or tag: no lone surrogate (it couldn't be written as UTF-8, and JS would differ)."""
+    _need(not any(0xD800 <= ord(c) <= 0xDFFF for c in s), "a lone surrogate in a name")
+    return s
+
+
 def _need(ok, msg):
     if not ok:
         raise CoreError(msg)
@@ -45,6 +51,7 @@ def _val(e, d, size):
     if isinstance(e, str):
         size[0] += len(e)
         _need(e != "", "an empty variable name")
+        _wf(e)
         return
     _need(isinstance(e, list) and e and isinstance(e[0], str), f"not an expression: {str(e)[:60]}")
     h = e[0]
@@ -61,12 +68,14 @@ def _val(e, d, size):
         keys = set()
         for f in e[1:]:
             _need(isinstance(f, list) and len(f) == 2 and isinstance(f[0], str), "a record field is [key, expr]")
+            _wf(f[0])
             _need(f[0] not in keys, f"field {f[0]} given twice")
             keys.add(f[0])
             _val(f[1], d + 1, size)
         return
     if h == "tag":
-        _need(len(e) in (2, 3) and isinstance(e[1], str), "tag is [\"tag\", name] or [\"tag\", name, expr]")
+        _need(len(e) in (2, 3) and isinstance(e[1], str) and e[1] != "", "tag is [\"tag\", name] or [\"tag\", name, expr]")
+        _wf(e[1])
         if len(e) == 3:
             _val(e[2], d + 1, size)
         return
@@ -92,6 +101,7 @@ def _val(e, d, size):
         return
     if h == "method":
         _need(len(e) >= 3 and isinstance(e[2], str), "method is [\"method\", recv, name, args...]")
+        _wf(e[2])
         _val(e[1], d + 1, size)
         for x in e[3:]:
             _val(x, d + 1, size)
@@ -99,6 +109,8 @@ def _val(e, d, size):
     if h == ".":
         _need(isinstance(e[2], str) or (isinstance(e[2], int) and not isinstance(e[2], bool) and e[2] >= 0),
               "a field is a name or an index")
+        if isinstance(e[2], str):
+            _wf(e[2])
         _val(e[1], d + 1, size)
         return
     if h == "?.":
@@ -165,6 +177,7 @@ def _pat(p, d):
     _need(d <= MAX_CORE_DEPTH, "too deep")
     if isinstance(p, str):
         _need(p != "", "an empty name")
+        _wf(p)
         return [] if p == "_" else [p]
     _need(isinstance(p, list) and p and isinstance(p[0], str), "a bad pattern")
     h = p[0]
