@@ -83,8 +83,14 @@ class Review(unittest.TestCase):
     def test_contains_is_charged_and_fails_closed(self):
         r = twig.run('let xs = range(100000); range(2000).map(_ => contains(xs, -1)).len()', budget=Budget(fuel=2_000_000))
         self.assertEqual(r["fault"]["code"], "fuel")
-        self.assertEqual(twig.run('contains(["busy"], unknown("timeout"))')["fault"]["code"], "type")
-        self.assertEqual(twig.run('[1, "a"].unique()')["fault"]["code"], "type")
+        # (decided 2026-12-09: cross-kind == is false; conditions use decide(), which fails closed)
+        self.assertEqual(twig.run('contains(["busy"], unknown("timeout"))'), {"ok": False})
+        u = {"s": twig.evaluate('unknown("t")')}
+        # plain equality can't know the state is unknown: the condition must propagate it (SPEC §13.1)
+        self.assertEqual(twig.decide('contains(["busy"], s)', values=u), "false")
+        self.assertEqual(twig.decide('do { x <- s; contains(["busy"], x) }', values=u), "indeterminate")
+        self.assertEqual(twig.decide('do { x <- s; x == "busy" }', values={"s": twig.evaluate('known("busy")')}), "true")
+        self.assertEqual(twig.run('[1, "a"].unique()'), {"ok": [1, "a"]})
         self.assertEqual(twig.run('contains([null, 1], null)'), {"ok": True})
 
     # 7-10. checker false refutations
@@ -94,7 +100,7 @@ class Review(unittest.TestCase):
                     'let r: {...} = {of: "a"}; content.get(r)',
                     "let r: {a: Int, ...} = {a: 1, b: 2}; let s: {a: Int, b: Int} = r; s.b",
                     "[content].map(n => n.list())",
-                    "let o: Option<{a: Int}> = none; o?.b ?? 0",
+                    "let o: Option<{a: Int}> = none; o?.a ?? 0",
                     "let o: Option<{a: Int}> = none; do { x <- o; x.b }",
                     'let r = {a: 1}; has(r, "b") ? r.b : 0']:
             self.assertIn("ok", twig.run(src, host=h), src)

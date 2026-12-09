@@ -70,11 +70,13 @@ class Checker:
                 self.strict = saved
 
     # -- reporting
-    def report(self, verdict, node, msg, strict=None):
+    def report(self, verdict, node, msg, strict=None, lint=False):
+        """lint: a property that is refuted but doesn't fault at runtime (an always-false comparison): a warning,
+        an error when strict."""
         strict = self.strict if strict is None else strict
         if verdict == "refuted":
             # what may not run can't be proven to fault: a warning (strict: still an error)
-            sev = "warning" if self.cond and not strict else "error"
+            sev = "warning" if (self.cond or lint) and not strict else "error"
         else:
             sev = "error" if strict else "info"
         d = Diagnostic(verdict=verdict, severity=sev, message=msg)
@@ -133,7 +135,8 @@ class Checker:
             a, b = self.expr(e[1], env), self.expr(e[2], env)
             ka, kb = kinds(a), kinds(b)
             if ka and kb and not (ka & kb) and "null" not in ka | kb:
-                self.report("refuted", e, f"{h}: {show(a)} and {show(b)} are never comparable (a runtime fault)")
+                self.report("refuted", e, f"{h}: {show(a)} and {show(b)} are never equal "
+                                          f"(always {'false' if h == '==' else 'true'})", lint=True)
             return "Bool"
         if h in ("and", "or", "not"):
             for i, x in enumerate(e[1:]):
@@ -246,7 +249,7 @@ class Checker:
         return ANY
 
     def e_default(self, e, env):
-        a = self.expr(e[1], env, soft=True)
+        a = self.expr(e[1], env)
         self.cond += 1
         try:
             b = self.expr(e[2], env)
@@ -257,16 +260,22 @@ class Checker:
         return join(a, b)
 
     def e_optchain(self, e, env):
+        """e?.f: a missing field is none, not an error; a field of something that can't have fields still is."""
         base = self.expr(e[1], env)
-        inner = base[1] if isinstance(base, list) and base[0] in ("Option", "Known", "Result") else ANY
-        self.cond += 1
-        try:
-            t = self.expr(e[3], {**env, e[2]: inner})
-        finally:
-            self.cond -= 1
-        if isinstance(base, list) and base[0] in ("Option", "Known", "Result"):
-            return [base[0], t] + base[2:]
-        return ANY
+        wrap = base[0] if isinstance(base, list) and base[0] in ("Option", "Known", "Result") else None
+        inner = base[1] if wrap else base
+        k = kinds(inner)
+        rp = record_props(inner)
+        if rp is not None:
+            t = rp[0].get(e[2], ANY)
+        elif k is not None and not (k & {"record", "list", "null", "ref", "namespace", "context"}):
+            self.report("refuted", e, f"?.{e[2]} on {show(inner)}")
+            t = ANY
+        else:
+            t = ANY
+        if wrap in ("Known", "Result"):
+            return [wrap, ["Option", t]] + base[2:]
+        return ["Option", t]
 
     def arith(self, e, env):
         op = e[0]

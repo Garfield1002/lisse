@@ -397,33 +397,34 @@ def f_index(cx, e, env):
 
 
 def f_optchain(cx, e, env):
-    v = ev(cx, e[1], env)
+    return opt_field(cx, ev(cx, e[1], env), e[2])
+
+
+def opt_field(cx, v, f):
+    """e?.f (SPEC §6.6): optional access. On a plain value or an Option it gives an Option (some(field) / none); on
+    Known and Result it maps inside the context; none, null, unknown and err pass through as values."""
     from .monads import context_of
-    if isinstance(v, Tagged) and context_of(v) is not None:
-        if v.tag in ("none", "unknown", "err"):
-            return v
-        return cx.built(Tagged(v.tag, ev(cx, e[3], (e[2], v.value, env))))
+    c = context_of(v) if isinstance(v, Tagged) else None
+    if c is None:
+        return _get_opt(cx, v, f)
+    if v.tag in ("none", "unknown", "err"):
+        return v
+    if v.tag == "some":
+        return _get_opt(cx, v.value, f)                 # Option's flat_map with get
+    return cx.built(Tagged(v.tag, _get_opt(cx, v.value, f)))
+
+
+def _get_opt(cx, v, f):
     if v is None:
-        return None
-    return ev(cx, e[3], (e[2], v, env))
-
-
-def ev_soft(cx, e, env):
-    """The left of ??: a missing field or index in the access chain written there gives MISSING (SPEC §6.6)."""
-    if isinstance(e, list) and e and e[0] in (".", "index"):
-        cx.charge(1)
-        base = ev_soft(cx, e[1], env)
-        if base is MISSING:
-            return MISSING
-        if e[0] == ".":
-            return field(cx, base, e[2], soft=True)
-        return index(cx, base, ev(cx, e[2], env), soft=True)
-    return ev(cx, e, env)
+        return NONE
+    r = field(cx, v, f, soft=True)
+    return NONE if r is MISSING else cx.built(Tagged("some", r))
 
 
 def f_default(cx, e, env):
-    v = ev_soft(cx, e[1], env)
-    if v is MISSING or v is None:
+    """e ?? d: on values only. d if e is null, none, unknown or err; the payload of some, known or ok; else e."""
+    v = ev(cx, e[1], env)
+    if v is None:
         return ev(cx, e[2], env)
     from .monads import context_of
     if isinstance(v, Tagged) and context_of(v) is not None:     # well-formed variants only

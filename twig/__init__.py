@@ -14,6 +14,7 @@ from .core import validate, CoreError
 from .eval import Budget, Ctx, Host
 from .encoding import encode, decode, pack
 from .host import MockHost, demo_host
+from .boundary import from_host
 from . import plans as _plans
 
 __all__ = ["parse", "parse_type", "compile", "evaluate", "run", "execute", "encode", "decode", "pack", "dumps",
@@ -76,3 +77,24 @@ def execute(plan, host, caller, budget=None, ctx=None):
         raise Fault("depth", "plan nested too deeply")
     except Exception as e:
         raise Fault("internal", f"internal error ({type(e).__name__})")
+
+
+def decide(src_or_core, env=None, host=None, budget=None, values=None):
+    """A condition's outcome for an authorization engine: "true", "false" or "indeterminate".
+
+    true/false (or known(true)/known(false)) are determinate. Everything else is "indeterminate": unknown(...),
+    none, err(...), a non-Bool, any fault including running out of fuel. What an indeterminate allow or deny rule
+    means is the host's policy (Grovy: fail closed), not the language's: equality stays ordinary equality.
+    """
+    from .values import Tagged
+    try:
+        v = evaluate(src_or_core, env, host, budget, values=values)
+    except (Fault, ParseError):
+        return "indeterminate"
+    if isinstance(v, Tagged) and v.tag == "known" and v.has_value:
+        v = v.value
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    return "indeterminate"

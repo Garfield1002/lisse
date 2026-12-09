@@ -1,501 +1,73 @@
-{
- "about": "Computational interfaces and do notation (SPEC §8-§10).",
+{"about": "Computational interfaces and do notation (SPEC §8-§10).",
  "cases": [
-  {
-   "src": "some(2).map(_ + 1)",
-   "expect": {
-    "$tag": "some",
-    "value": 3
-   }
-  },
-  {
-   "src": "none.map(_ + 1)",
-   "expect": {
-    "$tag": "none"
-   }
-  },
-  {
-   "src": "ok(2).map(_ + 1)",
-   "expect": {
-    "$tag": "ok",
-    "value": 3
-   }
-  },
-  {
-   "src": "err(\"e\").map(_ + 1)",
-   "expect": {
-    "$tag": "err",
-    "value": "e"
-   }
-  },
-  {
-   "src": "known(2).map(_ + 1)",
-   "expect": {
-    "$tag": "known",
-    "value": 3
-   }
-  },
-  {
-   "src": "unknown(\"r\").map(_ + 1)",
-   "expect": {
-    "$tag": "unknown",
-    "value": "r"
-   }
-  },
-  {
-   "src": "unknown(\"r\") + 1",
-   "fault": "type",
-   "note": "Unknown no longer propagates through operators (P1)"
-  },
-  {
-   "src": "some(2).flat_map(x => x > 1 ? some(x) : none)",
-   "expect": {
-    "$tag": "some",
-    "value": 2
-   }
-  },
-  {
-   "src": "some(2).flat_map(x => ok(x))",
-   "fault": "context"
-  },
-  {
-   "src": "[1, 2].flat_map(x => [x, x])",
-   "expect": [
-    1,
-    1,
-    2,
-    2
-   ]
-  },
-  {
-   "src": "[1, 2].flat_map(x => some(x))",
-   "fault": "context"
-  },
-  {
-   "src": "5.map(_ + 1)",
-   "fault": "context"
-  },
-  {
-   "src": "product(some(1), some(2))",
-   "expect": {
-    "$tag": "some",
-    "value": [
-     1,
-     2
-    ]
-   }
-  },
-  {
-   "src": "product(some(1), none)",
-   "expect": {
-    "$tag": "none"
-   }
-  },
-  {
-   "src": "product(err(1), err(2))",
-   "expect": {
-    "$tag": "err",
-    "value": 1
-   },
-   "note": "the first error, left to right"
-  },
-  {
-   "src": "product([1, 2], [\"a\", \"b\"])",
-   "expect": [
-    [
-     1,
-     "a"
-    ],
-    [
-     1,
-     "b"
-    ],
-    [
-     2,
-     "a"
-    ],
-    [
-     2,
-     "b"
-    ]
-   ]
-  },
-  {
-   "src": "zip([1, 2], [\"a\", \"b\"])",
-   "expect": [
-    [
-     1,
-     "a"
-    ],
-    [
-     2,
-     "b"
-    ]
-   ]
-  },
-  {
-   "src": "product(some(1), [2])",
-   "fault": "context"
-  },
-  {
-   "src": "apply(some(x => x * 10), some(4))",
-   "expect": {
-    "$tag": "some",
-    "value": 40
-   }
-  },
-  {
-   "src": "apply([x => x, x => -x], [1, 2])",
-   "expect": [
-    1,
-    2,
-    -1,
-    -2
-   ]
-  },
-  {
-   "src": "pure(Option, 1)",
-   "expect": {
-    "$tag": "some",
-    "value": 1
-   }
-  },
-  {
-   "src": "Option.pure(1)",
-   "expect": {
-    "$tag": "some",
-    "value": 1
-   }
-  },
-  {
-   "src": "List.pure(1)",
-   "expect": [
-    1
-   ]
-  },
-  {
-   "src": "Result.pure(1)",
-   "expect": {
-    "$tag": "ok",
-    "value": 1
-   }
-  },
-  {
-   "src": "Option.map([1], x => x)",
-   "fault": "context",
-   "note": "a context's members check the context"
-  },
-  {
-   "src": "pure(1)",
-   "fault": "arity"
-  },
-  {
-   "src": "context_of(some(1))",
-   "expect": {
-    "$context": "Option"
-   }
-  },
-  {
-   "src": "context_of(1)",
-   "expect": null
-  },
-  {
-   "src": "sequence([some(1), some(2)])",
-   "expect": {
-    "$tag": "some",
-    "value": [
-     1,
-     2
-    ]
-   }
-  },
-  {
-   "src": "sequence([ok(1), err(\"a\"), err(\"b\")])",
-   "expect": {
-    "$tag": "err",
-    "value": "a"
-   }
-  },
-  {
-   "src": "sequence([[1, 2], [3]])",
-   "expect": [
-    [
-     1,
-     3
-    ],
-    [
-     2,
-     3
-    ]
-   ]
-  },
-  {
-   "src": "sequence([])",
-   "fault": "context"
-  },
-  {
-   "src": "sequence([], List)",
-   "expect": [
-    []
-   ]
-  },
-  {
-   "src": "sequence([some(1), ok(2)])",
-   "fault": "context"
-  },
-  {
-   "src": "traverse([1, 2, 3], x => x > 0 ? some(x) : none)",
-   "expect": {
-    "$tag": "some",
-    "value": [
-     1,
-     2,
-     3
-    ]
-   }
-  },
-  {
-   "src": "traverse([1, -2, 3], x => x > 0 ? some(x) : none)",
-   "expect": {
-    "$tag": "none"
-   }
-  },
-  {
-   "src": "traverse([], x => some(x))",
-   "fault": "context"
-  },
-  {
-   "src": "traverse([], x => some(x), Option)",
-   "expect": {
-    "$tag": "some",
-    "value": []
-   }
-  },
-  {
-   "src": "traverse([1, 2], x => some(x), Result)",
-   "fault": "context"
-  },
-  {
-   "src": "to_result(none, \"missing\")",
-   "expect": {
-    "$tag": "err",
-    "value": "missing"
-   }
-  },
-  {
-   "src": "to_option(ok(1))",
-   "expect": {
-    "$tag": "some",
-    "value": 1
-   }
-  },
-  {
-   "src": "do { x <- some(5); y <- some(2); x + y }",
-   "expect": {
-    "$tag": "some",
-    "value": 7
-   }
-  },
-  {
-   "src": "do { x <- some(5); some(x) }",
-   "expect": {
-    "$tag": "some",
-    "value": {
-     "$tag": "some",
-     "value": 5
-    }
-   },
-   "note": "a plain final expression is always lifted: nested Option"
-  },
-  {
-   "src": "do { x <- some(5); <- some(x) }",
-   "expect": {
-    "$tag": "some",
-    "value": 5
-   },
-   "note": "explicit final binding continues in Option"
-  },
-  {
-   "src": "do { x <- some(5); <- x }",
-   "fault": "context"
-  },
-  {
-   "src": "do { x <- none; x + 1 }",
-   "expect": {
-    "$tag": "none"
-   }
-  },
-  {
-   "src": "do { m <- [\"a\", \"b\"]; p <- [1, 2]; {m, p} }",
-   "expect": [
-    {
-     "m": "a",
-     "p": 1
-    },
-    {
-     "m": "a",
-     "p": 2
-    },
-    {
-     "m": "b",
-     "p": 1
-    },
-    {
-     "m": "b",
-     "p": 2
-    }
-   ]
-  },
-  {
-   "src": "do { x <- [1, 2, 3]; [x, x].filter(_ > 1); x }",
-   "expect": [
-    2,
-    2,
-    3,
-    3
-   ],
-   "note": "a statement sequences: in List it multiplies"
-  },
-  {
-   "src": "do { x <- ok(1); y <- err(\"no\"); x + y }",
-   "expect": {
-    "$tag": "err",
-    "value": "no"
-   }
-  },
-  {
-   "src": "do { x <- some(1); y <- ok(2); x }",
-   "fault": "context"
-  },
-  {
-   "src": "do Option { 42 }",
-   "expect": {
-    "$tag": "some",
-    "value": 42
-   }
-  },
-  {
-   "src": "do Option { let x = 1; x + 1 }",
-   "expect": {
-    "$tag": "some",
-    "value": 2
-   }
-  },
-  {
-   "src": "do Result { x <- some(1); x }",
-   "fault": "context"
-  },
-  {
-   "src": "do { 42 }",
-   "parse_error": "context is unknown"
-  },
-  {
-   "src": "do { let x = 1; x }",
-   "parse_error": "context is unknown"
-  },
-  {
-   "src": "do {}",
-   "parse_error": "empty do block"
-  },
-  {
-   "src": "do { x <- some(1); x; }",
-   "parse_error": "ends with an expression"
-  },
-  {
-   "src": "do { x <- some(1); 5; x }",
-   "fault": "context",
-   "note": "a statement must be a computation"
-  },
-  {
-   "src": "do { [a, b] <- some([1, 2]); a + b }",
-   "expect": {
-    "$tag": "some",
-    "value": 3
-   }
-  },
-  {
-   "src": "do { [a, b] <- some([1]); a }",
-   "fault": "no_match"
-  },
-  {
-   "src": "do { x: Int <- some(\"s\"); x }",
-   "fault": "contract"
-  },
-  {
-   "src": "do { x <- some(1); let y = x * 10; z <- some(y + 1); [x, y, z] }",
-   "expect": {
-    "$tag": "some",
-    "value": [
-     1,
-     10,
-     11
-    ]
-   }
-  },
-  {
-   "src": "do { x <- some(1); do { y <- [x, x + 1]; y * 2 } }",
-   "expect": {
-    "$tag": "some",
-    "value": [
-     2,
-     4
-    ]
-   },
-   "note": "nested blocks have their own context"
-  },
-  {
-   "src": "do { x <- some(1); xs.map(_ + x) }",
-   "env": {
-    "xs": [
-     1
-    ]
-   },
-   "expect": {
-    "$tag": "some",
-    "value": [
-     2
-    ]
-   }
-  },
-  {
-   "src": "do (ctx) { 1 }",
-   "env": {},
-   "fault": "unbound"
-  },
-  {
-   "src": "let c = Known; do (c) { 1 }",
-   "expect": {
-    "$tag": "known",
-    "value": 1
-   }
-  },
-  {
-   "src": "do { u <- known(\"idle\"); u == \"idle\" }",
-   "expect": {
-    "$tag": "known",
-    "value": true
-   }
-  },
-  {
-   "src": "do { u <- unknown(\"stale\"); u == \"idle\" }",
-   "expect": {
-    "$tag": "unknown",
-    "value": "stale"
-   }
-  },
-  {
-   "src": "do { x <- some(_); x }",
-   "parse_error": "inside a do block",
-   "note": "P15: a placeholder may not expand at or beyond a do block"
-  },
-  {
-   "src": "xs.map(do { y <- some(_); y })",
-   "env": {
-    "xs": [
-     1
-    ]
-   },
-   "parse_error": "inside a do block"
-  }
- ]
-}
+  {"src": "some(2).map(_ + 1)", "expect": {"$tag": "some", "value": 3}},
+  {"src": "none.map(_ + 1)", "expect": {"$tag": "none"}},
+  {"src": "ok(2).map(_ + 1)", "expect": {"$tag": "ok", "value": 3}},
+  {"src": "err(\"e\").map(_ + 1)", "expect": {"$tag": "err", "value": "e"}},
+  {"src": "known(2).map(_ + 1)", "expect": {"$tag": "known", "value": 3}},
+  {"src": "unknown(\"r\").map(_ + 1)", "expect": {"$tag": "unknown", "value": "r"}},
+  {"src": "unknown(\"r\") + 1", "fault": "type", "note": "Unknown no longer propagates through operators (P1)"},
+  {"src": "some(2).flat_map(x => x > 1 ? some(x) : none)", "expect": {"$tag": "some", "value": 2}},
+  {"src": "some(2).flat_map(x => ok(x))", "fault": "context"},
+  {"src": "[1, 2].flat_map(x => [x, x])", "expect": [1, 1, 2, 2]},
+  {"src": "[1, 2].flat_map(x => some(x))", "fault": "context"},
+  {"src": "5.map(_ + 1)", "fault": "context"},
+  {"src": "product(some(1), some(2))", "expect": {"$tag": "some", "value": [1, 2]}},
+  {"src": "product(some(1), none)", "expect": {"$tag": "none"}},
+  {"src": "product(err(1), err(2))", "expect": {"$tag": "err", "value": 1}, "note": "the first error, left to right"},
+  {"src": "product([1, 2], [\"a\", \"b\"])", "expect": [[1, "a"], [1, "b"], [2, "a"], [2, "b"]]},
+  {"src": "zip([1, 2], [\"a\", \"b\"])", "expect": [[1, "a"], [2, "b"]]},
+  {"src": "product(some(1), [2])", "fault": "context"},
+  {"src": "apply(some(x => x * 10), some(4))", "expect": {"$tag": "some", "value": 40}},
+  {"src": "apply([x => x, x => -x], [1, 2])", "expect": [1, 2, -1, -2]},
+  {"src": "pure(Option, 1)", "expect": {"$tag": "some", "value": 1}},
+  {"src": "Option.pure(1)", "expect": {"$tag": "some", "value": 1}},
+  {"src": "List.pure(1)", "expect": [1]},
+  {"src": "Result.pure(1)", "expect": {"$tag": "ok", "value": 1}},
+  {"src": "Option.map([1], x => x)", "fault": "context", "note": "a context's members check the context"},
+  {"src": "pure(1)", "fault": "arity"},
+  {"src": "context_of(some(1))", "expect": {"$context": "Option"}},
+  {"src": "context_of(1)", "expect": null},
+  {"src": "sequence([some(1), some(2)])", "expect": {"$tag": "some", "value": [1, 2]}},
+  {"src": "sequence([ok(1), err(\"a\"), err(\"b\")])", "expect": {"$tag": "err", "value": "a"}},
+  {"src": "sequence([[1, 2], [3]])", "expect": [[1, 3], [2, 3]]},
+  {"src": "sequence([])", "fault": "context"},
+  {"src": "sequence([], List)", "expect": [[]]},
+  {"src": "sequence([some(1), ok(2)])", "fault": "context"},
+  {"src": "traverse([1, 2, 3], x => x > 0 ? some(x) : none)", "expect": {"$tag": "some", "value": [1, 2, 3]}},
+  {"src": "traverse([1, -2, 3], x => x > 0 ? some(x) : none)", "expect": {"$tag": "none"}},
+  {"src": "traverse([], x => some(x))", "fault": "context"},
+  {"src": "traverse([], x => some(x), Option)", "expect": {"$tag": "some", "value": []}},
+  {"src": "traverse([1, 2], x => some(x), Result)", "fault": "context"},
+  {"src": "to_result(none, \"missing\")", "expect": {"$tag": "err", "value": "missing"}},
+  {"src": "to_option(ok(1))", "expect": {"$tag": "some", "value": 1}},
+  {"src": "do { x <- some(5); y <- some(2); x + y }", "expect": {"$tag": "some", "value": 7}},
+  {"src": "do { x <- some(5); some(x) }", "expect": {"$tag": "some", "value": {"$tag": "some", "value": 5}}, "note": "a plain final expression is always lifted: nested Option"},
+  {"src": "do { x <- some(5); <- some(x) }", "expect": {"$tag": "some", "value": 5}, "note": "explicit final binding continues in Option"},
+  {"src": "do { x <- some(5); <- x }", "fault": "context"},
+  {"src": "do { x <- none; x + 1 }", "expect": {"$tag": "none"}},
+  {"src": "do { m <- [\"a\", \"b\"]; p <- [1, 2]; {m, p} }", "expect": [{"m": "a", "p": 1}, {"m": "a", "p": 2}, {"m": "b", "p": 1}, {"m": "b", "p": 2}]},
+  {"src": "do { x <- [1, 2, 3]; [x, x].filter(_ > 1); x }", "expect": [2, 2, 3, 3], "note": "a statement sequences: in List it multiplies"},
+  {"src": "do { x <- ok(1); y <- err(\"no\"); x + y }", "expect": {"$tag": "err", "value": "no"}},
+  {"src": "do { x <- some(1); y <- ok(2); x }", "fault": "context"},
+  {"src": "do Option { 42 }", "expect": {"$tag": "some", "value": 42}},
+  {"src": "do Option { let x = 1; x + 1 }", "expect": {"$tag": "some", "value": 2}},
+  {"src": "do Result { x <- some(1); x }", "fault": "context"},
+  {"src": "do { 42 }", "parse_error": "context is unknown"},
+  {"src": "do { let x = 1; x }", "parse_error": "context is unknown"},
+  {"src": "do {}", "parse_error": "empty do block"},
+  {"src": "do { x <- some(1); x; }", "parse_error": "ends with an expression"},
+  {"src": "do { x <- some(1); 5; x }", "fault": "context", "note": "a statement must be a computation"},
+  {"src": "do { [a, b] <- some([1, 2]); a + b }", "expect": {"$tag": "some", "value": 3}},
+  {"src": "do { [a, b] <- some([1]); a }", "fault": "no_match"},
+  {"src": "do { x: Int <- some(\"s\"); x }", "fault": "contract"},
+  {"src": "do { x <- some(1); let y = x * 10; z <- some(y + 1); [x, y, z] }", "expect": {"$tag": "some", "value": [1, 10, 11]}},
+  {"src": "do { x <- some(1); do { y <- [x, x + 1]; y * 2 } }", "expect": {"$tag": "some", "value": [2, 4]}, "note": "nested blocks have their own context"},
+  {"src": "do { x <- some(1); xs.map(_ + x) }", "env": {"xs": [1]}, "expect": {"$tag": "some", "value": [2]}},
+  {"src": "do (ctx) { 1 }", "env": {}, "fault": "unbound"},
+  {"src": "let c = Known; do (c) { 1 }", "expect": {"$tag": "known", "value": 1}},
+  {"src": "do { u <- known(\"idle\"); u == \"idle\" }", "expect": {"$tag": "known", "value": true}},
+  {"src": "do { u <- unknown(\"stale\"); u == \"idle\" }", "expect": {"$tag": "unknown", "value": "stale"}},
+  {"src": "do { x <- some(_); x }", "parse_error": "inside a do block", "note": "P15: a placeholder may not expand at or beyond a do block"},
+  {"src": "xs.map(do { y <- some(_); y })", "env": {"xs": [1]}, "parse_error": "inside a do block"}
+ ]}

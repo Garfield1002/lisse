@@ -7,7 +7,7 @@ MAX_CORE_DEPTH = 100
 MAX_CORE_SIZE = 1_000_000
 
 BINOPS = ("+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=")
-FIXED = {"lit": 2, "partial": 3, ".": 3, "?.": 4, "index": 3, "??": 3, "and": 3, "or": 3, "not": 2, "neg": 2,
+FIXED = {"lit": 2, "partial": 3, ".": 3, "?.": 3, "index": 3, "??": 3, "and": 3, "or": 3, "not": 2, "neg": 2,
          "if": 4, "let": 5, "is": 3, "do": 3, "strict": 2, "context": 2, "fn": 4}
 FIXED.update({op: 3 for op in BINOPS})
 CONTEXTS = ("Option", "Result", "Known", "List", "Plan")
@@ -106,17 +106,12 @@ def _val(e, d, size):
         for x in e[3:]:
             _val(x, d + 1, size)
         return
-    if h == ".":
+    if h in (".", "?."):
         _need(isinstance(e[2], str) or (isinstance(e[2], int) and not isinstance(e[2], bool) and e[2] >= 0),
               "a field is a name or an index")
         if isinstance(e[2], str):
             _wf(e[2])
         _val(e[1], d + 1, size)
-        return
-    if h == "?.":
-        _need(isinstance(e[2], str), "?. needs a temporary name")
-        _val(e[1], d + 1, size)
-        _val(e[3], d + 1, size)
         return
     if h == "let":
         _pat(e[1], d + 1)
@@ -245,12 +240,8 @@ def _fv(e, bound, out):
         for x in e[3:]:
             _fv(x, bound, out)
         return
-    if h == ".":
+    if h in (".", "?."):
         _fv(e[1], bound, out)
-        return
-    if h == "?.":
-        _fv(e[1], bound, out)
-        _fv(e[3], bound | {e[2]}, out)
         return
     if h == "let":
         _fv(e[3], bound, out)

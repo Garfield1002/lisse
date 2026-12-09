@@ -66,6 +66,9 @@ def _run(cx, p, caller, depth):
                 # checked when the call was built, and again here: a plan may come from an untrusted encoding
                 cx.conform(sig.get("input", "Any"), args, f"{cmd} input")   # validates; the host gets args as built
             r = cx.host.invoke(caller, cmd, args)
+            from .boundary import from_host
+            # host JSON is read by the declared output type (legacy $unknown/$err/null become tagged), then checked
+            r = from_host(r, sig.get("output", "Any") if sig else "Any", cx.host, f"{cmd} output")
             if sig is not None:
                 r = cx.conform(sig.get("output", "Any"), r, f"{cmd} output (the host's fault)")
             return r

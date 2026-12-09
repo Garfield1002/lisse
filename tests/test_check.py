@@ -14,7 +14,8 @@ CASES = [
     ("let double = (x: Int) => x * 2; double(1.5)", [], 1, False),          # Num -> Int: a runtime check
     ('"a" * 2', ["can't apply to Str and Int"], None, False),
     ("{a: 1, map: 2}.mpa", ["no field mpa", "did you mean map"], None, False),
-    ("{a: 1}.b ?? 0", [], 0, False),                                          # ?? makes a missing field fine
+    ("{a: 1}?.b ?? 0", [], 0, False),                                         # ?. makes a missing field none
+    ("{a: 1}.b ?? 0", ["no field b"], None, False),                           # ?? doesn't catch errors
     ("[1, 2].5", ["no element 5"], None, False),
     ("let add = (a, b) => a + b; add @ {c: 1}", ["no parameter c"], None, False),
     ("let add = (a, b) => a + b; add @ {a: 1} @ {a: 2}", ["already bound"], None, False),
@@ -27,7 +28,7 @@ CASES = [
     ("let f = (r: {a: Int}) => r.a; f({a: 1, b: 2})", ["expected {a: Int}"], None, False),
     ("let f = (r: {a: Int, ...}) => r.a; f({a: 1, b: 2})", [], 0, False),
     ("let f = (o: Option<Int>) => o ?? 0; f(some(\"s\"))", ["expected Option<Int>"], None, False),
-    ("1 == \"a\"", ["never comparable"], None, False),
+    ("1 == \"a\"", ["never equal"], None, False),
     ("(x => x(x))(x => x(x))", [], None, False),                              # terminates
     ("x => x + 1", [], 1, False),                                             # unapplied: checked as declared
     ("(x: Int) => x.foo", [".foo on Int"], None, False),

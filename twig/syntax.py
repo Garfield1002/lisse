@@ -576,9 +576,11 @@ class Parser:
                 continue
             if t.value == "?.":
                 self.i += 1
-                tmp = self.fresh()
-                chain = self.postfix_chain(tmp)
-                e = ["?.", e, tmp, chain]
+                f = self.tok
+                if f.kind not in ("name", "num") or (f.kind == "name" and f.value in KEYWORDS):
+                    self.err("expected a field after ?.")
+                self.i += 1
+                e = ["?.", e, f.value]
                 continue
             if t.value == "[":
                 self.i += 1
@@ -595,24 +597,6 @@ class Parser:
                 e = ["partial", e, self.primary()]
                 continue
             return e
-
-    def postfix_chain(self, tmp):
-        """After `?.`: a name/index then the rest of the postfix chain, over the variable tmp."""
-        t = self.tok
-        if t.kind in ("name", "num"):
-            self.i += 1
-            if t.kind == "name" and self.at("(") and not self.tok.space:
-                b = t.value if t.value in BUILTINS else None
-                e = ["method", tmp, t.value] + self.args(b, offset=1)
-            else:
-                e = [".", tmp, t.value]
-        elif self.eat("["):
-            i = self.expr()
-            self.expect("]")
-            e = ["index", tmp, i]
-        else:
-            self.err("expected a field after ?.")
-        return self.postfix(e)
 
     def primary(self):
         t = self.tok

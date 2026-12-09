@@ -1,7 +1,7 @@
 # Twig v2: language specification
 
-Status: **Phase 0 draft** (2026-12-09). Decisions marked **(P*n*)** are provisional: the implementation follows them,
-but each is listed in [`OPEN-QUESTIONS.md`](OPEN-QUESTIONS.md) for review. Nothing here is integrated with Grovy.
+Status: **Phase 0 draft** (2026-12-09), with the first round of decisions taken (listed in
+[`OPEN-QUESTIONS.md`](OPEN-QUESTIONS.md), with what is still open). The **(P*n*)** marks name those decisions. Nothing here is integrated with Grovy.
 
 > Rich semantics. Pragmatic typing. Composable effects. Explicit authority.
 
@@ -49,11 +49,25 @@ So v2 makes three representation changes (all **P1**):
    `#known(x) | #unknown(r)`. They nest. `null` is an ordinary scalar (JSON's), distinct from `#none`.
 2. **Runtime failures are faults, not values.** Division by zero, a missing field, a contract violation abort the
    evaluation (like an exception). The evaluation boundary turns a fault into `#err({code, message})`; inside the
-   language, `attempt(() => e)` does the same. Resource exhaustion (fuel, size, depth, deadline) is **fatal**: not
-   catchable by anything.
+   language, `attempt(() => e)` does the same. Resource exhaustion (fuel, size, depth, deadline, effects),
+   cancellation and interpreter safety violations (a malformed core, an internal error) are **fatal**: not catchable
+   by anything.
 3. **Unknown no longer propagates silently.** `#unknown(r) + 1` is a type fault; to compute through Known, use `map`,
-   `do`, `?.` or `??`. Comparing an Unknown with a plain value is a fault, never `false` (**P4**), so a deny condition
-   such as `s.state == "busy"` over an unknown state still fails closed.
+   `do`, `?.` or `??`. Equality stays ordinary equality (`#unknown(r) == "busy"` is `false`): whether a *proposition*
+   is known is a separate question, answered by computing in Known and reading the result with `decide` (§13.1).
+
+The resulting division of labour (decided 2026-12-09):
+
+| abstraction | responsibility |
+|---|---|
+| `Fn` | pure computation (a Callable is only `Fn<A, Plan<B>>`) |
+| `Plan` | effect description and composition: the one effect-sequencing mechanism |
+| `Promise` | an eventual outcome, awaited inside a Plan |
+| `Watch` | reactive state: `map`, `zip`, later `switch_map`; not a Monad |
+| `Stream` | byte history |
+| `Ref` | resource identity |
+| interfaces | behavioural contracts (host-registered) |
+| monads | algebraic composition (built-in dictionaries) |
 
 Kept from v1: the lexer and literal syntax, numbers (IEEE doubles with exact-integer overflow checks), canonical
 `dumps`, code-point strings, the syntactic `_` placeholder, `|>`, method sugar for built-ins, a fuel model that
@@ -161,7 +175,7 @@ result on every input where the first doesn't fault. Annotations can only *add* 
 | verdict | meaning | gradual mode | strict mode |
 |---|---|---|---|
 | **proven** | the property holds on every run | silent | silent |
-| **refuted** | it can never hold (`"a" * 2`, a field absent from a closed record, binding a name the function doesn't have) | error (a **warning** in code that may not run: a `?:` branch, a `match` arm, the right of `&&`/`\|\|`/`??`, a `?.` chain, what follows a bind in `do`) | error |
+| **refuted** | it can never hold (`"a" * 2`, a field absent from a closed record, binding a name the function doesn't have) | error (a **warning** in code that may not run: a `?:` branch, a `match` arm, the right of `&&`/`\|\|`/`??`, what follows a bind in `do`; and for an always-false `==` between incompatible types, which doesn't fault) | error |
 | **residual** | it depends on values the checker can't see (`Any` flowing into `Int`) | allowed; a runtime contract enforces it | error |
 
 **Strict contexts (P13).** `strict` before an expression, or `check(..., strict=True)` from a host, rejects residual
@@ -177,7 +191,7 @@ The text syntax desugars to the core (§5); the core is what is checked, stored,
 ```
 literals     1  2.5e3  "s" 's'  true false null  [1, 2]  {a: 1, "b c": 2, name}
 tags         #circle  #circle(2)  some(1)  none  ok(x)  err(e)  known(x)  unknown(r)
-access       r.f   t.0   xs[i]   r?.f            (?. = map over Option/Known/Result: §6.6)
+access       r.f   t.0   xs[i]   r?.a?.b         (?. = optional access, one step: §6.6)
 calls        f(a, b)   xs.map(f)   ns.cmd({...})  (method sugar: built-ins, namespaces, contexts: §6.7)
 lambdas      x => e   (x, y) => e   (x: Int, n: Int = 1): Int => e   ({a, b}) => e   ([x, y]) => e
 placeholder  _.cpu > 50   xs.map(_ * 2)                                  (v1's syntactic rule, §4.2)
@@ -214,8 +228,9 @@ argument, `reduce` its 3rd, `traverse` its 2nd, both of `compose`'s), every argu
 the whole expression. A built-in's value arguments, a method receiver and the operand of `@` are
 transparent: `xs.map(add @ {a: _})` is `xs.map(x => add @ {a: x})`. Errors, as in v1: `_` inside an explicit lambda's
 body, in a `let` value, a bare `_` where a function is expected. New: **a `_` that would expand at or beyond a `do`
-block is a parse error** (**P15**: `_ <- m` there means "ignore", and mixing the two reads badly); a boundary inside
-the block keeps its own (`do { x <- m; xs.map(_ + x) }` is fine).
+block is a parse error** (a restriction for now, not an ambiguity: `_ <- m` is a discard pattern, `some(_)` an
+expression); a boundary inside the block keeps its own (`do { x <- m; xs.map(_ + x) }` is fine), and named variables
+follow ordinary lexical scoping across blocks.
 
 ## 5. Core
 
@@ -231,7 +246,7 @@ is `[head, ...]`:
 | `["call", f, e...]` | application (f any expression; built-ins are variables) |
 | `["method", recv, name, e...]` | `recv.name(e...)`: member of a namespace/context, else built-in `name(recv, e...)` |
 | `["partial", f, e]` | `f @ e` |
-| `[".", e, name \| index]`, `["?.", e, tmp, chain]`, `["index", e, i]` | access |
+| `[".", e, name \| index]`, `["?.", e, name \| index]`, `["index", e, i]` | access |
 | `["??", a, b]`, `["and"\|"or", a, b]`, `["not", e]`, `["neg", e]`, `[op, a, b]`, `["if", c, a, b]` | operators |
 | `["let", pattern, type \| null, value, body]` | local binding (not recursive) |
 | `["match", e, [pattern, body]...]`, `["is", e, tag]` | tagged dispatch |
@@ -272,8 +287,9 @@ Built-ins are first-class function values (`xs.map(some)`, `len @ {...}` are leg
 ### 6.2 Faults
 
 A fault is `{code, message}`. Codes: `type`, `no_field`, `index`, `div_zero`, `overflow`, `no_match`, `arg`,
-`contract`, `context`, `unbound`, `bad_core`, `no_equality`, `rebind`, `arity` (catchable) and `fuel`, `limit`,
-`depth`, `deadline`, `effects`, `internal` (**fatal**). `attempt(thunk)` evaluates `thunk()` and returns `#ok(v)` or
+`contract`, `context`, `unbound`, `no_equality`, `rebind`, `arity`, and a command's own failures such as `denied`,
+`not_found`, `failed` (catchable); `fuel`, `limit`, `depth`, `deadline`, `effects` (resource exhaustion),
+`cancelled` (cancellation), `bad_core`, `internal` (interpreter safety) are **fatal**. `attempt(thunk)` evaluates `thunk()` and returns `#ok(v)` or
 `#err({code, message})` for a catchable fault; fatal faults pass through everything.
 
 ### 6.3 Operators
@@ -282,14 +298,19 @@ A fault is `{code, message}`. Codes: `type`, `no_field`, `index`, `div_zero`, `o
 * `+`: num+num, str+str, list+list. `- * / %`: nums. `/` is real division; `%` truncates toward zero.
 * `<`, `<=`, `>`, `>=`: two nums or two strs (code-point order), else `type`.
 
-### 6.4 Equality (P4)
+### 6.4 Equality
 
-`==`/`!=` are deep structural equality on data: null, bool, num, str, list, record, tagged, ref; contexts by
-name; handles by id. `1 == 1.0`. **Values of different kinds are not comparable: a fault (`type`)**, except that
-`null` compares unequal to everything but `null`. Functions, plans and namespaces have no equality (`no_equality`).
-So `#unknown(r) == "idle"` is a fault, never `false`. `contains` and `unique` compare with `==`, so they fault the
-same way (`contains(["busy"], unknown(r))` is a fault, not `false`). Values nested deeper than 64 can't be compared,
-encoded or decoded (`limit`, fatal).
+`==`/`!=` are deep structural equality: null, bool, num, str, list, record, tagged (tag, then contents), ref;
+contexts by name; handles by id. `1 == 1.0`. **Values of different kinds are unequal** (`1 == "1"` and
+`#unknown(r) == "busy"` are `false`; `none == some(none)` is `false`). Functions, plans and namespaces have no
+comparable contents: comparing one, anywhere inside either side, is the fault `no_equality`. `contains` and `unique`
+use `==` (`[1, "a"].unique()` is `[1, "a"]`). Values nested deeper than 64 can't be compared, encoded or decoded
+(`limit`, fatal).
+
+Equality of values is not knowledge of a proposition: a condition that must not decide on unknown data computes in
+Known (`do { s <- state; s == "busy" }` is `known(...)` or `unknown(...)`), and the host reads it with `decide`
+(§13.1). The checker warns about comparisons between statically incompatible types and rejects them under
+`strict` (§3.3).
 
 ### 6.5 Numbers
 
@@ -300,12 +321,18 @@ within ±(2⁵³−1) or it is `overflow`; no Infinity or NaN ever; `str(x)` for
 
 * Malformed variants (`#some` without a payload, `#none(1)`) are tagged values but not computations: `??`, `?.`,
   `map` and the conversions treat them as plain values.
-* `e ?? d` (**P9**): evaluates `e`; the result is `d` if `e` is `null`, `#none`, `#unknown(_)` or `#err(_)`, the
-  payload if `e` is `#some(x)`, `#known(x)` or `#ok(x)`, and `e` otherwise. In addition, a `no_field` or `index` fault
-  raised **by the access chain written directly as `e`** (`r.a.b[0] ?? d`) gives `d`; faults raised anywhere else
-  (inside a called function) propagate. `??` is a pragmatic operator, not an algebraic one.
-* `e?.f.g` is `map(e, x => x.f.g)` when `e` is an Option, Known or Result (the whole chain is mapped, v1's
-  short-circuit); `null?.f` is `null`; on anything else it is `e.f.g`.
+* `e ?? d` works on **values only**: the result is `d` if `e` is `null`, `#none`, `#unknown(_)` or `#err(_)`, the
+  payload if `e` is `#some(x)`, `#known(x)` or `#ok(x)`, and `e` otherwise. It never catches a fault: `r.a ?? 0`
+  with no field `a` is `no_field`. It unwraps one level (`some(none) ?? 1` is `none`).
+* `e?.f` is **optional access**, one step (`r?.a?.b`; `r?.a.b` is `.b` applied to an Option, a type fault):
+  * on a plain record or list (`f` an index): `#some(e.f)`, or `#none` if there is no such field or element;
+  * on `null` or `#none`: `#none`; on `#some(x)`: `x?.f` (Option's `flat_map` with optional access);
+  * on `#known(x)` / `#ok(x)`: `#known(x?.f)` / `#ok(x?.f)` (it maps inside the context);
+    `#unknown(_)` and `#err(_)` pass through unchanged;
+  * on anything that can't have fields (a number, a string): the fault `type`, as for `.f`.
+
+  So `r?.a?.b ?? 0` reads a nested optional field with a default, and no fault is ever caught by where it came
+  from.
 
 ### 6.7 Calls and method sugar
 
@@ -434,9 +461,12 @@ Contexts are values named like their types (`Option`, `Result`, `Known`, `List`,
   design). `product` is `zip`. **No Monad**: `flat_map` would be a dynamic re-subscription (`switch`), whose
   observable behaviour depends on timing and cancellation; offer `switch_map` later as a named operation without a
   law claim.
-* **Promise&lt;A&gt;** is a host handle. Making it a pure context would need the host to run Twig continuations when it
-  settles, i.e. a Plan anyway. So: `await(p)` is a command returning `Plan<A>`, and Promises compose inside `do`
-  over Plan. One mechanism instead of two.
+* **Promise&lt;A&gt;** is a host handle: an eventual outcome, which may already be progressing independently of any Plan.
+  Making it a pure context would need the host to run Twig continuations when it settles, i.e. a Plan anyway. So
+  `await(p)` is a command returning `Plan<A>`, and Promises compose inside `do` over Plan:
+  `do { result <- await(p); result.value }`. One sequencing mechanism.
+* Watch transformations respect the boundary between **describing** a subscription (pure: `map(w, f)` is a new
+  description) and **establishing** one (an effect: subscribing is a command, authorized like any other).
 * **Stream** stays a byte history with offset reads (commands).
 
 ## 9. `do` notation
@@ -514,7 +544,10 @@ sequence([m, ...ms]) = map(product(m, sequence(ms)), ([x, xs]) => [x] + xs)   (i
 3. any **closure** returning a Plan: `(src, dst) => do { r <- content.get({of: src}); <- content.new(...) }`.
 
 Grovy's Callable record `{cmd, args}` is `(cmd @ args)` with every required field bound; calling it with no
-arguments gives the Plan.
+arguments gives the Plan. The two are different values: the fully bound function is still a function (it can be
+stored, passed, given optional fields, inspected with `sig`), the Plan is a description of one invocation. Command
+references keep an identifiable encoding (`{"$cmd": name}`) but have no application or composition mechanism of
+their own.
 
 ### 11.2 The Plan algebra
 
@@ -568,7 +601,27 @@ Built with `ref("grovy:page", "p1")`. `Ref<"grovy:content">` (in the core `["Ref
 ref's concrete type **implements** that interface according to the domain metadata the host passed, never by
 comparing operation names. `Ref<Any>` accepts any ref.
 
-### 12.2 Resource interfaces vs computational interfaces
+### 12.2 Host data: read by the declared type
+
+Hosts write absence, unknown and failure untagged (Grovy: a field is `"idle"`, or `{"$unknown": {...}}`, or
+`{"$err": {...}}`, or `null`). A command's declared output type says what such JSON means (`twig.from_host`, applied
+by the executor to every command result before its output contract is checked):
+
+| declared | JSON | value |
+|---|---|---|
+| `Known<T>` | `{"$unknown": r}` / anything else | `unknown(r)` / `known(<T>)` |
+| `Option<T>` | `null` / anything else | `none` / `some(<T>)` |
+| `Result<T, E>` | `{"$err": e}` / anything else | `err(<E>)` / `ok(<T>)` |
+| records, lists, tuples, maps | | field by field, element by element |
+| `Any` | plain JSON | itself; only reserved encodings are read (`{"$tag"}` etc., and the legacy `$unknown` / `$err`) |
+
+**Nothing is invented.** An explicit encoding (`{"$tag": ...}`) always says exactly what it is. A legacy form is
+claimed by the outermost type that can claim it; when an inner type is *explicitly* one that could claim the same
+JSON (`Option<Option<T>>` given `null`, `Known<Known<T>>` given `{"$unknown"}`, `Option<Int> | Null` given `null`),
+the JSON can't say which was meant, and reading it is the fault `arg` ("ambiguous"), never a guess. A union takes the
+one alternative that reads the JSON.
+
+### 12.3 Resource interfaces vs computational interfaces
 
 Both are dictionaries selected at runtime by a tag, resolved through **explicit registered instances** and never
 inferred structurally. They differ in who owns them and when they run:
@@ -595,6 +648,7 @@ checks against metadata it was given.
 * Static checks and contracts never replace runtime authorization. `Any` changes nothing here.
 * **Encodings are untrusted input.** `decode` turns anything malformed into a fault; a decoded plan's `invoke`
   arguments are checked against the command's input contract again when it runs.
+* **Conditions and decisions** are §13.1.
 * **References vs capabilities.** A `ref` is a name: anyone may hold one; using it is authorized at execution.
   A `{"$handle"}` encoding proves nothing: `decode` returns a handle only when the host vouches for it
   (`host.handle(kind, id)`), so an untrusted encoding can't mint one by naming its id.
@@ -602,6 +656,27 @@ checks against metadata it was given.
   carries that authority transitively: `encode(v)` reports `authority: true` when a handle is reachable, and a host
   must treat such a value as a capability when storing or sharing it (default: refuse to share).
 * Contexts, built-ins and command references are names; serializing them leaks nothing.
+
+### 13.1 Conditions and decisions
+
+Twig's equality is not changed to serve authorization. Instead, a host that uses Twig for a decision (a grant
+condition, a rule guard) reads the result with `decide(expr)`:
+
+| result | decision |
+|---|---|
+| `true`, `known(true)` | **true** |
+| `false`, `known(false)` | **false** |
+| anything else: `unknown(_)`, `none`, `err(_)`, a non-Bool, any fault (fuel included) | **indeterminate** |
+
+A condition that depends on data which may be unknown must propagate it: mapping a predicate over `Known<Str>`
+gives `Known<Bool>` (`do { s <- state; s == "busy" }`), which `decide` reports as indeterminate when the state is
+unknown. Writing `state == "busy"` over a Known value is ordinary equality and is `false` for an unknown; the checker
+flags it under `strict` (a comparison of incompatible types). Hosts should check security-sensitive conditions in
+strict mode.
+
+**How an indeterminate condition combines with other grants is the host's authorization policy, not the
+language's** (an open question for Grovy: OPEN-QUESTIONS.md). The minimum rule: an indeterminate result never
+allows, including for a deny rule (an indeterminate deny must not let the action through).
 
 ## 14. Resource accounting
 

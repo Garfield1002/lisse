@@ -12,8 +12,9 @@ MAX_FLOAT_INT = 2 ** 1024 - 2 ** 970
 QUOTE_MAX = 200
 
 CATCHABLE = {"type", "no_field", "index", "div_zero", "overflow", "no_match", "arg", "contract", "context",
-             "unbound", "bad_core", "no_equality", "rebind", "arity", "failed", "denied", "not_found"}
-FATAL = {"fuel", "limit", "depth", "deadline", "effects", "internal"}
+             "unbound", "no_equality", "rebind", "arity", "failed", "denied", "not_found"}
+# never caught by attempt (pure or in a plan): resource exhaustion, cancellation, interpreter safety
+FATAL = {"fuel", "limit", "depth", "deadline", "effects", "cancelled", "internal", "bad_core"}
 
 
 class Fault(Exception):
@@ -241,16 +242,20 @@ def well_formed(s):
 # -------------------------------------------------------------------------------------------------------- equality
 
 def equal(a, b, charge=None, depth=0):
-    """Deep equality (SPEC §6.4). Different kinds: a fault, except null. charge(n) is called per node compared."""
+    """Deep structural equality (SPEC §6.4). Values of different kinds are unequal; functions, plans and namespaces
+    have no equality (a fault). charge(n) is called per node compared."""
     if depth > 64:
         raise Fault("limit", "values nested too deeply to compare")
     if charge:
         charge(1)
     ka, kb = kind(a), kind(b)
-    if ka == "null" or kb == "null":
-        return ka == kb
+    for k in (ka, kb):
+        if k in ("function", "plan", "namespace"):
+            raise Fault("no_equality", f"{k}s have no equality")
     if ka != kb:
-        raise Fault("type", f"can't compare {describe(a)} with {describe(b)}")
+        return False
+    if ka == "null":
+        return True
     if ka in ("bool", "num"):
         return a == b
     if ka == "str":

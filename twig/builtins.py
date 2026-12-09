@@ -296,7 +296,7 @@ def b_group_by(cx, xs, f):
 def b_unique(cx, xs):
     out = []
     for x in _list("unique", xs):
-        if not any(equal(x, y, cx.charge) for y in out):    # cross-kind: a fault, as == (P4)
+        if not any(equal(x, y, cx.charge) for y in out):
             out.append(x)
     return cx.built(out)
 
@@ -426,7 +426,7 @@ def b_contains(cx, v, x):
         cx.charge(len(v) // 64 + 1)
         return _str("contains", x) in v
     if isinstance(v, list):
-        return any(equal(x, y, cx.charge) for y in v)       # cross-kind: a fault, as == (P4), never false
+        return any(equal(x, y, cx.charge) for y in v)
     raise Fault("type", f"contains: expected a Str or a List, got {describe(v)}")
 
 
