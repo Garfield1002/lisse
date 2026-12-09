@@ -392,7 +392,7 @@ class Parser:
             self.err(f"unexpected {self.tok.value!r}")
         if e == "_":
             self.err("a bare `_` is not an expression: write `x => x`")
-        return ["twig", VERSION, e]
+        return ["program", VERSION, e]
 
     def module(self):
         """A module (spec/modules.md): top-level `let` / `letrec` declarations, each ending with `;`, and nothing
@@ -1165,7 +1165,7 @@ def pattern_names(p):
 
 
 def parse(src):
-    """Source -> core ["twig", 2, expr]. Raises ParseError(message, line, col)."""
+    """Source -> the surface tree ["program", VERSION, expr] (desugar.py lowers it). Raises ParseError."""
     return Parser(src).program()
 
 
