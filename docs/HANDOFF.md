@@ -26,7 +26,9 @@ staged plan.
 3. (Done) Stage 3, dictionaries (`spec/dictionaries.md`, `lisse/prelude.lisse`): derived map/product/apply in a
    Lisse prelude, `operation`, `flatten_m`/`lift2`/`map_m`/`fold_m`, State monad in `do`/`sequence`/`traverse`, law
    tests. Departure from the report: `sequence`/`traverse` stay native (fast paths, and their malformed-dictionary
-   faults are `context`, which Lisse code can't raise); the prelude holds the derivations and the helpers.
+   faults are `context`, which Lisse code can't raise); the prelude holds the derivations and the helpers. Two
+   review rounds fixed (`3f91c99` and after). Surface limits now stated in spec/core.md §9 (do blocks ≤ 250
+   statements; nesting 100). `as_dictionary` is a new public library name (do C checks C with it).
 4. Stage 4: Plans, host records of commands, mock executor, context propagation, output contracts, embedding API.
 5. Then stages 5–7 as in the report.
 

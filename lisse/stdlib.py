@@ -515,13 +515,21 @@ PRELUDE = {}            # private prelude functions (lisse/prelude.lisse), fille
 DERIVABLE = {"map": ("flat_map", "pure"), "product": ("flat_map",), "apply": ("flat_map",)}
 
 
+def _own(d, op):
+    """The dictionary's own operation op (null counts as absent); a non-function is the fault `context`."""
+    f = d.get(op)
+    if f is not None and not is_fn(f):
+        raise Fault("context", f"{dict_name(d)}'s {op} is not a function ({describe(f)})")
+    return f
+
+
 def _op(d, op, what):
     """A dictionary's operation, or one derived: apply from product and map (natively, so a malformed product is a
     `context` fault), sequence natively, the rest from pure and flat_map (prelude)."""
-    f = d.get(op)
+    f = _own(d, op)
     if f is not None:
         return f
-    if op == "apply" and "product" in d:
+    if op == "apply" and d.get("product") is not None:
         return Partial(_APPLY_VIA_PRODUCT, {"d": d})
     if op == "sequence":
         return Partial(LIB["sequence"], {"ctx": d})
@@ -653,8 +661,9 @@ def b_sequence(ms, ctx):
     if type(ms) is not list:
         raise Fault("type", f"sequence: expected a list of computations, got {describe(ms)}")
     given = not (ctx is NOPAY or ctx is None)
-    if given and "sequence" in dict_of(ctx, "sequence"):
-        return TailCall(dict_of(ctx, "sequence")["sequence"], [ms])
+    own = _own(dict_of(ctx, "sequence"), "sequence") if given else None
+    if own is not None:
+        return TailCall(own, [ms])
     if not ms:
         if not given:
             raise Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)")
@@ -665,24 +674,25 @@ def b_sequence(ms, ctx):
         for m in ms:
             need(m, name, "sequence")
         if name == "List":
-            rows, n = [[]], 0
+            rows, n = [None], 0          # rows as [previous, x] chains (no copying), flattened at the end
             for m in ms:
                 new = []
                 for r in rows:
                     for x in m:
-                        new.append(r + [x])
+                        new.append([r, x])
                         n += 1
                         if n % TICK_EVERY == 0:
                             yield Call(_TICK, [])
                 rows = new
-            return rows
+            return [_unchain(r) for r in rows]
         s = SUCCESS[name]
         for m in ms:
             if m.tag != s:
                 return m      # the first failure, left to right (as product does)
         return Tagged(s, [m.value for m in ms])
-    if "sequence" in d:
-        return TailCall(d["sequence"], [ms])
+    own = _own(d, "sequence")
+    if own is not None:
+        return TailCall(own, [ms])
     # derived: fold with product and map (no dependence between elements), accumulating a chain
     acc = yield Call(_op(d, "pure", "sequence"), [None])
     for m in ms:

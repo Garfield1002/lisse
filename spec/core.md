@@ -126,6 +126,11 @@ Lisse does not guarantee termination and has no fuel. Time, memory, cancellation
 an evaluator offers a hook to stop an evaluation (`cancelled`), polled regularly. Hosts running untrusted programs
 must use it, and bound memory by other means.
 
+The canonical core has no depth limit: deep ASTs, data and recursion are evaluated without host recursion. The
+**surface parser** (Python) has limits: source of at most 65536 characters, syntactic nesting of 100 (parentheses,
+blocks, `let` chains), and do blocks of at most 250 statements. Beyond those, or where the host's stack runs out
+first (very long operator chains), parsing is a `ParseError` ("nested too deeply"), never a crash.
+
 ## 10. Surface notes that affect the core
 
 Field access `x.name` is `["get", x, ["quote", "name"]]`, so `x.name(a)` reads the field and calls it: there are

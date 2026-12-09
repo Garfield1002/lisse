@@ -20,11 +20,16 @@ STD_PREFIX = "lisse:"
 
 def parse(src):
     """Source -> canonical expression. Raises ParseError."""
+    p = Parser(src)
     try:
-        tree = Parser(src).program()
+        tree = p.program()
+    except RecursionError:       # a guard short of the parser's own limits: report where it was
+        t = p.tok
+        raise ParseError("nested too deeply for the parser (the host stack ran out)", t.line, t.col) from None
+    try:
         return Desugar().expr(tree[2], frozenset(), None)
     except RecursionError:
-        raise ParseError("nested too deeply", 0, 0) from None
+        raise ParseError("nested too deeply to desugar (the host stack ran out)", 1, 1) from None
 
 
 class Desugar:

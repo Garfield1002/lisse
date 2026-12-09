@@ -10,6 +10,7 @@ from .values import SAFE, MAX_FLOAT_INT, norm
 VERSION = 2
 MAX_SOURCE = 65536
 MAX_DEPTH = 100
+MAX_STATEMENTS = 250       # do statements nested (they nest the rest of the block), across nested blocks
 
 # Built-in names known to the parser (for the `_` rule and `|>`); the evaluator defines each (a test checks).
 BUILTINS = {
@@ -238,6 +239,7 @@ class Parser:
         self.scopes = [set()]
         self.tmp = 0
         self.depth = 0
+        self.statements = 0
         self.pos = {}      # id(core node) -> (line, col), for the checker's messages
 
     def mark(self, node, tok):
@@ -834,8 +836,10 @@ class Parser:
         scopes = depth = 0
         try:
             while True:
-                self.enter()                 # each statement nests the rest (as a let chain does)
+                self.statements += 1         # each statement nests the rest of the block
                 depth += 1
+                if self.statements > MAX_STATEMENTS:
+                    self.err(f"a do block of more than {MAX_STATEMENTS} statements (split it into functions)")
                 if self.eat("<-"):
                     e = self.expr()
                     if not self.at("}"):
@@ -875,8 +879,7 @@ class Parser:
         finally:
             for _ in range(scopes):
                 self.pop_scope()
-            for _ in range(depth):
-                self.leave()
+            self.statements -= depth
         if not has_ctx and not any(s[0] in ("bind", "seq", "cont") for s in stmts):
             self.err("this do block binds nothing, so its context is unknown: name it (do Option { ... })")
         node = None

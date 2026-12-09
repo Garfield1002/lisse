@@ -16,6 +16,8 @@ A computational dictionary is an ordinary record of functions. Nothing registers
 | `has` | `(value) -> Bool` | optional: lets `do` check a final `<- e` belongs to the dictionary (a non-Bool is the fault `type`) |
 | `sequence` | `(ms) -> m` of a list | optional: replaces the derived one, for every list including the empty one |
 
+An operation field that is `null` counts as absent; one that is not a function is the fault `context`.
+
 The derivations of `map`, `product` and `apply` (from `flat_map`) are written in Lisse (`lisse/prelude.lisse`);
 `apply` from `product` + `map` and the derived `sequence` are native, so a dictionary whose `product` doesn't give
 pairs is the fault `context`. The derived `sequence` is linear: it accumulates a chain (`null`, then `[previous, x]`
@@ -39,7 +41,9 @@ Prelude helpers (Lisse): `flatten_m(mm, ctx?)`, `lift2(f, a, b, ctx?)`, `map_m(x
 ## 3. `do`
 
 `do { x <- m; ...; e }` takes its dictionary from the first bound computation; `do C { ... }` names it (needed for
-a user's dictionary; `C` must be a dictionary: a record or a constructor carrying one, else the fault `type`). Each `x <- m` is `C.flat_map(m, x => rest)`; the final expression `e` is `C.pure(e)`; a final
+a user's dictionary; `C` must be a dictionary: a record or a constructor carrying one, else the fault `type`; the
+check is the library function `as_dictionary`). A do block holds at most 250 statements, nested blocks included
+(each statement nests the rest of the block): split longer ones into functions. Each `x <- m` is `C.flat_map(m, x => rest)`; the final expression `e` is `C.pure(e)`; a final
 `<- e` is `e` itself (checked with `C.has` when the dictionary has one). The dictionary is held in a hygienic
 variable, so user names can't capture it.
 
