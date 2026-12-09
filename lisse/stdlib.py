@@ -287,26 +287,30 @@ def b_bind(fn, values):
             raise Fault("arg", f"{fn_name(fn)} has no parameter {quote(k)} (parameters: {have})")
     bound.update(values)
     if isinstance(base, Closure):
-        for p, t, env, deps in resolvable_types(base, bound):
-            # newly bound, or bound earlier with a type that depended on something bound only now
-            if p.name in bound and (p.name in values or deps & set(values)):
-                bound[p.name] = yield Call(CHECK, [bound[p.name], (yield Eval(t, env)), f"parameter {p.name}"])
+        # In parameter order, so a type's dependencies are seen with their checked values. A parameter is settled
+        # once bound and checked (or untyped); a type is evaluated only when its dependencies are all settled.
+        from .core import free_vars
+        names = {p.name for p in base.params if p.name != "_"}
+        settled = set()
+        for p in base.params:
+            if p.name not in bound:
+                continue
+            if p.type is ABSENT:
+                settled.add(p.name)
+                continue
+            deps = free_vars(p.type) & names
+            if not deps <= settled:
+                continue
+            if p.name in values or deps & set(values):
+                t = yield Eval(p.type, Env({d: bound[d] for d in deps}, base.env))
+                bound[p.name] = yield Call(CHECK, [bound[p.name], t, f"parameter {p.name}"])
+            settled.add(p.name)
+    elif isinstance(base, T.Contracted):
+        names = [n for n, _ in base.params_of()]
+        for k in sorted(values, key=names.index):
+            bound[k] = yield Call(CHECK, [bound[k], base.type.args[0][names.index(k)],
+                                          f"{base.label}: parameter {k}"])
     return Partial(base, dict(sorted(bound.items())))
-
-
-def resolvable_types(f, known):
-    """(param, type expression, env) for each parameter of closure f whose type can be evaluated given the values
-    `known` (name -> value): its dependencies on f's parameters are all known."""
-    from .core import free_vars
-    names = {p.name for p in f.params if p.name != "_"}
-    out = []
-    for p in f.params:
-        if p.type is ABSENT:
-            continue
-        deps = free_vars(p.type) & names
-        if deps <= set(known):
-            out.append((p, p.type, Env({d: known[d] for d in deps}, f.env), deps))
-    return out
 
 
 @native("id", "x")

@@ -5,34 +5,45 @@ callable (`List(Int)`), usable where a type is expected as their default instant
 the computational ones carry their dictionary as members (`Option.pure`). `as_type` turns what may stand for a type
 into a descriptor: a record of types is a closed record type, a list of types a tuple type, `null` the Null type.
 
-Contracts: `check(value, T)` returns the value (a function or plan wrapped by a higher-order contract) or faults
-`contract`. Types without refinements, lazy parts or function types are checked by an iterative Python loop; the
-rest by a generator native that delegates every sub-check to the machine (so recursive types over deep data never
-use the host stack). A contract mismatch is a Fault marked `mismatch`; a fault raised *by* a refinement predicate is
-not, so `conforms` (and union alternatives) tell "doesn't conform" from "the predicate failed".
+Contracts: `check(value, T)` returns the value (a function wrapped by a higher-order contract) or faults `contract`.
+"Plain" types (no refinement, lazy part or function type; unions only of union-free alternatives) are checked by an
+iterative Python loop. The rest by a generator native (`%check`) that delegates every sub-check to the machine, so
+recursive types over deep data never use the host stack. One top-level check shares a `Ctx`: (value, type) results
+are memoised (unions of recursive types stay linear) and a (value, type) pair met again while it is being checked is
+a recursive type that makes no progress (fault `type`). Paths ("xs[2].a") are linked tuples, made text only for a
+failure message. A mismatch is a Fault marked `mismatch`; any other fault (one raised by a refinement predicate or a
+Lazy thunk, even a contract failing inside it) is not, so `conforms` and union alternatives never swallow it.
+
+Every helper here is iterative: type descriptors and values may be nested to any depth.
 """
 
-from .values import Fault, Tagged, NOPAY, Closure, Native, Partial, describe, is_num, is_int, kind, quote
+from .values import Fault, Tagged, NOPAY, Native, describe, is_int, kind, quote, equal
 from .machine import Call, TailCall
 
 PRIMS = ("Any", "Null", "Bool", "Num", "Int", "Str", "Type")
+NO_EQ = "a type with a refinement or a lazy part has no equality (it holds a function)"
 
 
 class Type:
     KIND = "type"
-    __slots__ = ("ctor", "args", "plain")
+    __slots__ = ("ctor", "args", "plain", "has_fn", "has_union")
 
     def __init__(self, ctor, args=()):
         self.ctor, self.args = ctor, tuple(args)
-        self.plain = ctor not in ("Refine", "Lazy", "Fn") and all(
-            a.plain for a in _subtypes(self))
+        subs = _subtypes(self)
+        self.has_fn = ctor in ("Refine", "Lazy") or any(a.has_fn for a in subs)
+        self.has_union = ctor == "Union" or any(a.has_union for a in subs)
+        self.plain = ctor not in ("Refine", "Lazy", "Fn") and all(a.plain for a in subs) and \
+            (ctor != "Union" or not any(a.has_union for a in subs))
 
     def equal_parts(self, other):
-        if not isinstance(other, Type):
-            return False
-        if self.ctor in ("Refine", "Lazy") or other.ctor in ("Refine", "Lazy"):
-            raise Fault("no_equality", "a type with a refinement or a lazy part has no equality (it holds a function)")
-        if self.ctor != other.ctor:
+        if self.has_fn or getattr(other, "has_fn", False):
+            raise Fault("no_equality", NO_EQ)
+        if isinstance(other, TypeCtor):
+            if other.min > 0:
+                return False
+            other = other.default()
+        if not isinstance(other, Type) or self.ctor != other.ctor:
             return False
         if self.ctor == "Record":
             (fa, oa, pa), (fb, ob, pb) = self.args, other.args
@@ -70,20 +81,40 @@ class NominalType(Type):
         return [("value", True)]
 
 
-class Branded:
-    """A value of a nominal type: the identity and the checked representation. Branding grants no authority."""
-    KIND = "branded"
-    __slots__ = ("id", "value")
+def same_nominal(a, b):
+    """Is a brand of nominal type `a` a value of nominal type `b`? Same identity and representation. A representation
+    without equality (a refinement) is the same only as the very same type value."""
+    if a is b:
+        return True
+    if a.args[0] != b.args[0]:
+        return False
+    try:
+        return equal(a.args[1], b.args[1])
+    except Fault as f:
+        if f.code == "no_equality":
+            return False
+        raise
 
-    def __init__(self, id_, value):
-        self.id, self.value = id_, value
+
+class Branded:
+    """A value of a nominal type: its type and the checked representation. Branding grants no authority."""
+    KIND = "branded"
+    __slots__ = ("type", "value")
+
+    def __init__(self, type_, value):
+        self.type, self.value = type_, value
+
+    @property
+    def id(self):
+        return self.type.args[0]
 
     def equal_parts(self, other):
-        return [(self.value, other.value)] if self.id == other.id else False
+        return [(self.value, other.value)] if same_nominal(self.type, other.type) else False
 
 
 class Contracted:
     """A function wrapped by an Fn contract: checks its arguments when called and its result when it returns."""
+    KIND = "function"
     __slots__ = ("fn", "type", "label")
 
     def __init__(self, fn, type_, label):
@@ -109,8 +140,10 @@ def _subtypes(t):
         return [t.args[1]]
     if c == "Fn":
         return list(t.args[0]) + [t.args[1]]
-    if c in ("Refine", "Lazy"):
+    if c == "Lazy":
         return []
+    if c == "Refine":
+        return [t.args[0]]
     return [a for a in t.args if isinstance(a, Type)]
 
 
@@ -135,6 +168,8 @@ class TypeCtor:
         return self.build(list(args))
 
     def default(self):
+        if self.min > 0:
+            raise Fault("type", f"{self.name} needs arguments to be a type")
         return self.build([])
 
     def member(self, name):
@@ -152,68 +187,125 @@ class TypeCtor:
         return [(p, False) for p in self.pnames]
 
     def equal_parts(self, other):
-        return [] if isinstance(other, TypeCtor) and other.name == self.name else False
+        if isinstance(other, TypeCtor):
+            return [] if other.name == self.name else False
+        if self.min > 0 or not isinstance(other, Type):
+            return False
+        return [(self.default(), other)]
 
     def __repr__(self):
         return self.name
 
 
-def as_type(v, what="a type"):
-    """What may stand for a type -> a descriptor (fault `type` otherwise)."""
+def _leaf_type(v, what):
     if isinstance(v, Type):
         return v
     if isinstance(v, TypeCtor):
         return v.default()
     if v is None:
         return PRIM["Null"]
-    if type(v) is dict:
-        return Type("Record", ({k: as_type(x, what) for k, x in sorted(v.items())}, frozenset(), False))
-    if type(v) is list:
-        return Type("Tuple", [as_type(x, what) for x in v])
     raise Fault("type", f"expected {what}, got {describe(v)}")
 
 
+def as_type(v, what="a type"):
+    """What may stand for a type -> a descriptor (fault `type` otherwise). Iterative over nested records/lists."""
+    if type(v) is not dict and type(v) is not list:
+        return _leaf_type(v, what)
+    done = {}                                    # id(container) -> descriptor; values are immutable, never cyclic
+    stack = [v]
+    while stack:
+        x = stack[-1]
+        if id(x) in done:
+            stack.pop()
+            continue
+        kids = x.values() if type(x) is dict else x
+        todo = [c for c in kids if (type(c) is dict or type(c) is list) and id(c) not in done]
+        if todo:
+            stack.extend(todo)
+            continue
+        stack.pop()
+        conv = (lambda c: done[id(c)] if type(c) is dict or type(c) is list else _leaf_type(c, what))
+        if type(x) is dict:
+            done[id(x)] = Type("Record", ({k: conv(c) for k, c in sorted(x.items())}, frozenset(), False))
+        else:
+            done[id(x)] = Type("Tuple", [conv(c) for c in x])
+    return done[id(v)]
+
+
 def is_type_like(v):
-    if isinstance(v, (Type, TypeCtor)) or v is None:
-        return True
-    if type(v) is dict:
-        return all(is_type_like(x) for x in v.values())
-    if type(v) is list:
-        return all(is_type_like(x) for x in v)
-    return False
+    stack = [v]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, (Type, TypeCtor)):
+            if isinstance(x, TypeCtor) and x.min > 0:
+                return False
+            continue
+        if x is None:
+            continue
+        if type(x) is dict:
+            stack.extend(x.values())
+        elif type(x) is list:
+            stack.extend(x)
+        else:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------------------------- type text
 
-def type_str(t):
+def _pieces(t):
+    """The text of t as strings and sub-types, in order (sub-types expanded by type_str)."""
     c, a = t.ctor, t.args
     if c in PRIMS:
-        return c
+        return [c]
     if c in ("List", "Map", "Option", "Known", "Plan"):
-        return f"{c}<{type_str(a[0])}>"
+        return [c + "<", a[0], ">"]
     if c == "Result":
-        return f"Result<{type_str(a[0])}, {type_str(a[1])}>"
+        return ["Result<", a[0], ", ", a[1], ">"]
+    if c == "Nominal":
+        return [a[0]]
+    if c == "Lazy":
+        return ["lazy"]
+    if c == "Refine":
+        return ["refine(", a[0], ")"]
+    if c == "Tag":
+        return ["#" + a[0]] if a[1] is None else ["#" + a[0] + "(", a[1], ")"]
+
+    def joined(items, sep):
+        out = []
+        for i, x in enumerate(items):
+            if i:
+                out.append(sep)
+            out.extend(x if type(x) is list else [x])
+        return out
     if c == "Tuple":
-        return "[" + ", ".join(type_str(x) for x in a) + "]"
+        return ["["] + joined(list(a), ", ") + ["]"]
+    if c == "Union":
+        return joined(list(a), " | ")
+    if c == "Fn":
+        return ["("] + joined(list(a[0]), ", ") + [") -> ", a[1]]
     if c == "Record":
         fields, opt, open_ = a
-        parts = [f"{_key(k)}{'?' if k in opt else ''}: {type_str(fields[k])}" for k in sorted(fields)]
+        items = [[f"{_key(k)}{'?' if k in opt else ''}: ", fields[k]] for k in sorted(fields)]
         if open_:
-            parts.append("...")
-        return "{" + ", ".join(parts) + "}"
-    if c == "Union":
-        return " | ".join(type_str(x) for x in a)
-    if c == "Tag":
-        return "#" + a[0] + ("" if a[1] is None else f"({type_str(a[1])})")
-    if c == "Fn":
-        return "(" + ", ".join(type_str(x) for x in a[0]) + ") -> " + type_str(a[1])
-    if c == "Nominal":
-        return a[0]
-    if c == "Refine":
-        return f"refine({type_str(a[0])})"
-    if c == "Lazy":
-        return "lazy"
-    return c
+            items.append(["..."])
+        return ["{"] + joined(items, ", ") + ["}"]
+    return [c]
+
+
+def type_str(t, limit=None):
+    """The text of a type; with `limit`, cut after about that many characters (for messages)."""
+    out, stack, n = [], [t], 0
+    while stack:
+        x = stack.pop()
+        if type(x) is str:
+            out.append(x)
+            n += len(x)
+            if limit is not None and n > limit:
+                return "".join(out)[:limit] + "…"
+        else:
+            stack.extend(reversed(_pieces(x)))
+    return "".join(out)
 
 
 def _key(k):
@@ -223,19 +315,54 @@ def _key(k):
 
 # ------------------------------------------------------------------------------------------------ contracts
 
-def mismatch(label, t, v, path=""):
-    f = Fault("contract", f"{label}{path}: expected {type_str(t)}, got {describe(v)}")
-    f.mismatch = True
-    return f
+def path_str(path):
+    segs = []
+    while path is not None:
+        path, seg = path
+        segs.append(seg)
+    return "".join(reversed(segs))
+
+
+class Mismatch(Fault):
+    """A contract mismatch. Its message is made only when read: union alternatives and conforms make and drop many."""
+    mismatch = True
+
+    def __init__(self, label, t, v, path):
+        Exception.__init__(self, "contract")
+        self.code, self._parts, self._message = "contract", (label, t, v, path), None
+
+    @property
+    def message(self):
+        if self._message is None:
+            label, t, v, path = self._parts
+            self._message = f"{label}{path_str(path)}: expected {type_str(t, 200)}, got {describe(v)}"
+        return self._message
+
+    def __str__(self):
+        return f"contract: {self.message}"
+
+
+def mismatch(label, t, v, path=None):
+    return Mismatch(label, t, v, path)
+
+
+def unmark(f):
+    """A fault raised by user code inside a check (predicate, thunk): never a mismatch of the enclosing check."""
+    return Fault(f.code, f.message) if getattr(f, "mismatch", False) else f
 
 
 TAGS = {"Option": ("some", "none"), "Result": ("ok", "err"), "Known": ("known", "unknown")}
 
 
-def plain_check(v, t):
-    """Check a plain type (no refinement, lazy or function part) iteratively. -> None, or (type, value, path) of
-    the first mismatch (depth first, left to right)."""
-    work = [(v, t, "")]
+def _tag_ok(v, c):
+    yes, no = TAGS[c]
+    return (v.tag == yes and v.has_value) or (v.tag == no and v.has_value == (c != "Option"))
+
+
+def plain_check(v, t, path=None):
+    """Check a plain type iteratively. -> None, or (type, value, path) of the first mismatch (depth first, left to
+    right). A union's alternatives are union-free, so the recursion for them is one level deep."""
+    work = [(v, t, path)]
     while work:
         v, t, path = work.pop()
         c, a = t.ctor, t.args
@@ -256,41 +383,52 @@ def plain_check(v, t):
             ok = is_type_like(v)
         elif c == "List":
             ok = k == "list"
-            if ok:
-                work.extend((x, a[0], f"{path}[{i}]") for i, x in reversed(list(enumerate(v))))
+            if ok and a[0].ctor != "Any":
+                work.extend((v[i], a[0], (path, f"[{i}]")) for i in range(len(v) - 1, -1, -1))
         elif c == "Map":
             ok = k == "record"
-            if ok:
-                work.extend((v[x], a[0], f"{path}.{x}") for x in sorted(v, reverse=True))
+            if ok and a[0].ctor != "Any":
+                work.extend((v[x], a[0], (path, f".{x}")) for x in sorted(v, reverse=True))
         elif c == "Tuple":
             ok = k == "list" and len(v) == len(a)
             if ok:
-                work.extend((x, a[i], f"{path}[{i}]") for i, x in reversed(list(enumerate(v))))
+                work.extend((v[i], a[i], (path, f"[{i}]")) for i in range(len(v) - 1, -1, -1))
         elif c == "Record":
             fields, opt, open_ = a
             ok = k == "record" and all(f in v or f in opt for f in fields) and (open_ or all(f in fields for f in v))
             if ok:
-                work.extend((v[f], fields[f], f"{path}.{f}") for f in sorted(fields, reverse=True) if f in v)
+                work.extend((v[f], fields[f], (path, f".{f}")) for f in sorted(fields, reverse=True) if f in v)
         elif c in TAGS:
-            yes, no = TAGS[c]
-            ok = k == "tagged" and ((v.tag == yes and v.has_value) or (v.tag == no and v.has_value == (c != "Option")))
-            if ok and v.tag == yes:
-                work.append((v.value, a[0], f"{path}.value"))
+            ok = k == "tagged" and _tag_ok(v, c)
+            if ok and v.tag == TAGS[c][0]:
+                work.append((v.value, a[0], (path, ".value")))
             elif ok and c == "Result":
-                work.append((v.value, a[1], f"{path}.error"))
+                work.append((v.value, a[1], (path, ".error")))
         elif c == "Tag":
             ok = k == "tagged" and v.tag == a[0] and (v.has_value == (a[1] is not None))
             if ok and a[1] is not None:
-                work.append((v.value, a[1], f"{path}.value"))
+                work.append((v.value, a[1], (path, ".value")))
         elif c == "Union":
             ok = any(plain_check(v, alt) is None for alt in a)
         elif c == "Nominal":
-            ok = k == "branded" and v.id == a[0]
+            ok = k == "branded" and same_nominal(v.type, t)
         else:
             raise Fault("internal", f"plain_check on {c}")
         if not ok:
             return (t, v, path)
     return None
+
+
+class Ctx:
+    """One top-level check: its label, memoised (value, type) results, forced Lazy types."""
+    __slots__ = ("label", "memo", "forced")
+    KIND = "internal"
+
+    def __init__(self, label):
+        self.label, self.memo, self.forced = label, {}, {}
+
+
+BUSY, DONE, BAD = 0, 1, 2
 
 
 def check_gen(value, type_, label):
@@ -301,104 +439,144 @@ def check_gen(value, type_, label):
     if t.plain:
         err = plain_check(value, t)
         if err:
-            raise mismatch(label, err[0], err[1], err[2])
+            raise mismatch(label, *err)
         return value
+    return TailCall(CHECK_IN, [value, t, Ctx(label), None])
+    yield                                         # a generator native (registered gen=True)
+
+
+def check_in_gen(value, t, ctx, path):
+    if t.plain:
+        err = plain_check(value, t, path)
+        if err:
+            raise mismatch(ctx.label, *err)
+        return value
+    key = (id(value), id(t))
+    e = ctx.memo.get(key)
+    if e is not None:
+        if e[2] == BUSY:
+            raise Fault("type", f"the recursive type {type_str(t)} makes no progress (it needs itself to check "
+                        f"{describe(value)})")
+        if e[2] == BAD:
+            raise mismatch(ctx.label, t, value, path)
+        return e[3]
+    e = ctx.memo[key] = [value, t, BUSY, None]        # holds value and t: their ids stay theirs
+    try:
+        r = yield from _check_body(value, t, ctx, path)
+    except Fault as f:
+        if getattr(f, "mismatch", False):
+            e[2] = BAD
+        else:
+            del ctx.memo[key]
+        raise
+    e[2], e[3] = DONE, r
+    return r
+
+
+def _sub(value, t, ctx, path):
+    return Call(CHECK_IN, [value, t, ctx, path])
+
+
+def _check_body(value, t, ctx, path):
     c, a = t.ctor, t.args
     k = kind(value)
     if c == "Refine":
-        v = yield Call(CHECK, [value, a[0], label])
+        v = yield _sub(value, a[0], ctx, path)
         try:
             r = yield Call(a[1], [v])
         except Fault as f:
-            if getattr(f, "mismatch", False):      # a contract inside the predicate failed: not *this* mismatch
-                raise Fault(f.code, f.message)
-            raise
+            raise unmark(f)
         if r is not True and r is not False:
             raise Fault("type", f"a refinement predicate must give a Bool, got {describe(r)}")
         if not r:
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         return v
     if c == "Lazy":
-        t2 = yield Call(a[0], [])
-        return TailCall(CHECK, [value, as_type(t2), label])
+        ft = ctx.forced.get(id(t))
+        if ft is None:
+            try:
+                ft = yield Call(a[0], [])
+            except Fault as f:
+                raise unmark(f)
+            ft = as_type(ft)
+            ctx.forced[id(t)] = ft      # t is held by the memo entry for as long as ctx lives
+        return (yield _sub(value, ft, ctx, path))
     if c == "Fn":
         from .stdlib import is_fn, params_of
         if not is_fn(value):
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         ps = params_of(value)
         n = len(a[0])
         required = sum(1 for _, r in ps if r)
         rest = getattr(value, "rest", False)
         if not (required <= n and (rest or n <= len(ps))):
-            f = Fault("contract", f"{label}: expected a function of {n} parameter{'s' if n != 1 else ''}, got one "
-                      f"of {required}" + ("" if required == len(ps) else f" to {len(ps)}"))
+            f = Fault("contract", f"{ctx.label}{path_str(path)}: expected a function of {n} parameter"
+                      f"{'s' if n != 1 else ''}, got one of {required}" +
+                      ("" if required == len(ps) else f" to {len(ps)}"))
             f.mismatch = True
             raise f
-        return Contracted(value, t, label)
+        return Contracted(value, t, ctx.label + path_str(path))
     if c == "List":
         if k != "list":
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         out = []
         for i, x in enumerate(value):
-            out.append((yield Call(CHECK, [x, a[0], f"{label}[{i}]"])))
+            out.append((yield _sub(x, a[0], ctx, (path, f"[{i}]"))))
         return out
     if c == "Map":
         if k != "record":
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         out = {}
         for key in value:
-            out[key] = yield Call(CHECK, [value[key], a[0], f"{label}.{key}"])
+            out[key] = yield _sub(value[key], a[0], ctx, (path, f".{key}"))
         return out
     if c == "Tuple":
         if k != "list" or len(value) != len(a):
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         out = []
         for i, x in enumerate(value):
-            out.append((yield Call(CHECK, [x, a[i], f"{label}[{i}]"])))
+            out.append((yield _sub(x, a[i], ctx, (path, f"[{i}]"))))
         return out
     if c == "Record":
         fields, opt, open_ = a
         if k != "record" or not all(f in value or f in opt for f in fields) or \
                 (not open_ and not all(f in fields for f in value)):
-            raise mismatch(label, t, value)
+            raise mismatch(ctx.label, t, value, path)
         out = {}
         for key in value:
-            out[key] = (yield Call(CHECK, [value[key], fields[key], f"{label}.{key}"])) if key in fields else value[key]
+            out[key] = (yield _sub(value[key], fields[key], ctx, (path, f".{key}"))) if key in fields \
+                else value[key]
         return out
     if c in TAGS:
+        if k != "tagged" or not _tag_ok(value, c):
+            raise mismatch(ctx.label, t, value, path)
         yes, no = TAGS[c]
-        if k != "tagged" or v_tag_bad(value, c, yes, no):
-            raise mismatch(label, t, value)
         if value.tag == yes:
-            return Tagged(yes, (yield Call(CHECK, [value.value, a[0], f"{label}.value"])))
+            return Tagged(yes, (yield _sub(value.value, a[0], ctx, (path, ".value"))))
         if c == "Result":
-            return Tagged(no, (yield Call(CHECK, [value.value, a[1], f"{label}.error"])))
+            return Tagged(no, (yield _sub(value.value, a[1], ctx, (path, ".error"))))
         return value
     if c == "Tag":
         if k != "tagged" or value.tag != a[0] or value.has_value != (a[1] is not None):
-            raise mismatch(label, t, value)
-        return Tagged(value.tag, (yield Call(CHECK, [value.value, a[1], f"{label}.value"])))
+            raise mismatch(ctx.label, t, value, path)
+        return Tagged(value.tag, (yield _sub(value.value, a[1], ctx, (path, ".value"))))
     if c == "Union":
-        for alt in a:              # the first alternative that checks, in one pass (not "conforms, then check")
+        for alt in a:              # the first alternative that checks, each tried once
             if alt.plain:
                 if plain_check(value, alt) is None:
                     return value
                 continue
             try:
-                return (yield Call(CHECK, [value, alt, label]))
+                return (yield _sub(value, alt, ctx, path))
             except Fault as f:
                 if not getattr(f, "mismatch", False):
                     raise
-        raise mismatch(label, t, value)
+        raise mismatch(ctx.label, t, value, path)
     if c == "Nominal":
-        if k != "branded" or value.id != a[0]:
-            raise mismatch(label, t, value)
+        if k != "branded" or not same_nominal(value.type, t):
+            raise mismatch(ctx.label, t, value, path)
         return value
     raise Fault("internal", f"check on {c}")
-
-
-def v_tag_bad(v, c, yes, no):
-    return not ((v.tag == yes and v.has_value) or (v.tag == no and v.has_value == (c != "Option")))
 
 
 def conforms_gen(value, type_):
@@ -406,7 +584,7 @@ def conforms_gen(value, type_):
     if t.plain:
         return plain_check(value, t) is None
     try:
-        yield Call(CHECK, [value, t, "value"])
+        yield Call(CHECK_IN, [value, t, Ctx("value"), None])
     except Fault as f:
         if getattr(f, "mismatch", False):
             return False
@@ -442,10 +620,11 @@ def call_contracted_gen(c, args, named):
 
 def brand_gen(t, value):
     v = yield Call(CHECK, [value, t.args[1], t.args[0]])
-    return Branded(t.args[0], v)
+    return Branded(t, v)
 
 
 CHECK = Native("check", [("value", True), ("type", True), ("label", False)], check_gen, True)
+CHECK_IN = Native("%check", [("value", True), ("type", True), ("ctx", True), ("path", True)], check_in_gen, True)
 CONFORMS = Native("conforms", [("value", True), ("type", True)], conforms_gen, True)
 CALL_CONTRACTED = Native("call_contracted", [("fn", True), ("args", True), ("named", True)], call_contracted_gen,
                          True)

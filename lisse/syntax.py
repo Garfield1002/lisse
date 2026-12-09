@@ -665,7 +665,13 @@ class Parser:
             nxt = self.peek()
             if (t.value in TYPE_NAMES or t.value[:1].isupper()) and nxt.kind == "op" and nxt.value == "<" \
                     and not nxt.space:
-                return ["type", self.type_atom()]                    # List<Int>, Tree<T> as values
+                # List<Int>, Tree<T> as values, if a type application parses; otherwise `N<M` is a comparison
+                saved = (self.i, len(self.frames), [set(x) for x in self.scopes], self.tmp, self.depth)
+                try:
+                    return ["type", self.type_atom()]
+                except ParseError:
+                    self.i, nframes, self.scopes, self.tmp, self.depth = saved
+                    del self.frames[nframes:]
             if t.value == "if":
                 self.i += 1
                 c = self.pipe()

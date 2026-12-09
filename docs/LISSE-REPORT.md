@@ -191,6 +191,10 @@ The spec lists these as open (§56) and says to document a choice rather than st
 * **Two evaluators** double every semantic change; the conformance suite and the differential test are what keeps
   them aligned, so they move first.
 
+* **CPython's cyclic GC on deep continuations** (found in stage 2): a check or recursion 100k levels deep keeps
+  ~100k generator frames alive, and full collections make it ~3× slower than linear (6.3s vs 1.9s with GC off).
+  Not specific to types. A host can tune `gc` around long runs; the library doesn't touch global GC settings.
+
 ## 8. Implementation order
 
 | stage | content | done when |

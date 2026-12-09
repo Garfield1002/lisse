@@ -216,6 +216,8 @@ def equal(a, b):
         for k in (ka, kb):
             if k in NO_EQUALITY:
                 raise Fault("no_equality", f"{k}s have no equality")
+        if (ka == "type" and getattr(a, "has_fn", False)) or (kb == "type" and getattr(b, "has_fn", False)):
+            raise Fault("no_equality", "a type with a refinement or a lazy part has no equality (it holds a function)")
         if ka != kb:
             return False
         if ka in ("null",):

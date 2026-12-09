@@ -40,7 +40,11 @@ the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` i
 * `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total); it is returned
   **wrapped**: each call checks the arguments against `params` and the result against `R` (a higher-order
   contract). A function's conformance to a function type is never "proved", only enforced at each call.
-* `Lazy(thunk)`: the thunk is called and its result checked against.
+* `Lazy(thunk)`: the thunk is called (once per top-level check) and its result checked against. A fault raised
+  by the thunk propagates like a predicate's. A recursive type that needs itself to check the same value (e.g.
+  `Lazy(() => Union(T, Int))`) makes no progress: fault `type`.
+* One top-level check memoises (value, type) results, so a union of recursive types checks each part once.
+* `@` on a function wrapped by an `Fn` contract checks the bound values against the contract's parameter types.
 * `nominal(id, T)`: only values made by calling the type conform. `N(v)` checks `v` against `T` and brands it;
   `unbrand(n)` returns `v`. Identity is the string `id`. Branding grants no authority.
 
@@ -78,10 +82,15 @@ Dependency order can't be forward or cyclic: a parameter's type or default may r
 
 ## 5. Equality of types
 
-Structural over descriptors (`{x: Int} == {x: Int}`; two nominal types are equal when their identities and
-representations are). A descriptor containing a function (a refinement predicate, a `Lazy` thunk) has **no
-equality** (fault `no_equality`), like functions: Lisse never compares functions semantically. Conformance, not
-type equality, is the enforcement mechanism.
+Structural over descriptors (two nominal types are equal when their identities and representations are; a type
+constructor equals its default instantiation, `List == List<Any>`). A descriptor containing a function anywhere (a
+refinement predicate, a `Lazy` thunk) has **no equality**: comparing it with anything is the fault `no_equality`,
+like functions. Lisse never compares functions semantically. Conformance, not type equality, is the enforcement
+mechanism. A record or list of types compared with `==` is an ordinary record or list: value equality applies (it
+stops at the first difference), `{x: Int} == {x: Int}` is `true` as records.
+
+A nominal value conforms to a nominal type with the same identity **and** an equal representation; a
+representation without equality matches only the very same type value.
 
 ## 6. Not yet
 
