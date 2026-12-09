@@ -57,27 +57,30 @@ class Tagged:
 NONE = Tagged("none")
 
 
+ABSENT = object()   # a parameter part (type, default, return type) that was not written: null is an expression
+
+
 class Param:
     """A function parameter: a name ("_" binds nothing), and optional type and default *expressions* (canonical
     ASTs), evaluated lazily in the closure's scope extended with the earlier parameters."""
     __slots__ = ("name", "type", "default")
 
-    def __init__(self, name, type_=None, default=None):
+    def __init__(self, name, type_=ABSENT, default=ABSENT):
         self.name, self.type, self.default = name, type_, default
 
     @property
     def simple(self):
-        return self.type is None and self.default is None
+        return self.type is ABSENT and self.default is ABSENT
 
 
 class Closure:
-    """A lexical closure over a canonical body. ret: a return-type expression or None. node: the ["fn", ...] AST it
+    """A lexical closure over a canonical body. ret: a return-type expression or ABSENT. node: the ["fn", ...] AST it
     was made from (for encoding)."""
     __slots__ = ("params", "body", "ret", "env", "node", "simple")
 
     def __init__(self, params, body, ret, env, node):
         self.params, self.body, self.ret, self.env, self.node = params, body, ret, env, node
-        self.simple = ret is None and all(p.simple for p in params)
+        self.simple = ret is ABSENT and all(p.simple for p in params)
 
 
 class Native:
@@ -251,16 +254,41 @@ def equal(a, b):
 # ----------------------------------------------------------------------------------------------- canonical text
 
 def dumps(j):
-    """Canonical JSON text: keys sorted by code point, no spaces, numbers as JS writes them."""
-    if j is None or isinstance(j, bool):
-        return json.dumps(j)
-    if isinstance(j, (int, float)):
-        return numstr(norm(j))
-    if isinstance(j, str):
-        return json.dumps(j, ensure_ascii=False)
-    if isinstance(j, list):
-        return "[" + ",".join(dumps(x) for x in j) + "]"
-    return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + dumps(j[k]) for k in sorted(j)) + "}"
+    """Canonical JSON text: keys sorted by code point, no spaces, numbers as JS writes them. Iterative."""
+    out, work = [], [j]
+    while work:
+        x = work.pop()
+        if type(x) is _Lit:
+            out.append(x.s)
+        elif x is None or isinstance(x, bool):
+            out.append(json.dumps(x))
+        elif isinstance(x, (int, float)):
+            out.append(numstr(norm(x)))
+        elif isinstance(x, str):
+            out.append(json.dumps(x, ensure_ascii=False))
+        elif isinstance(x, list):
+            parts = [_Lit("[")]
+            for i, y in enumerate(x):
+                if i:
+                    parts.append(_Lit(","))
+                parts.append(y)
+            parts.append(_Lit("]"))
+            work.extend(reversed(parts))
+        else:
+            parts = [_Lit("{")]
+            for i, k in enumerate(sorted(x)):
+                parts.append(_Lit(("," if i else "") + json.dumps(k, ensure_ascii=False) + ":"))
+                parts.append(x[k])
+            parts.append(_Lit("}"))
+            work.extend(reversed(parts))
+    return "".join(out)
+
+
+class _Lit:
+    __slots__ = ("s",)
+
+    def __init__(self, s):
+        self.s = s
 
 
 class DuplicateKey(ValueError):
@@ -280,4 +308,7 @@ def loads(text):
     """JSON text -> Python JSON, refusing duplicate keys (JSON parsers disagree on them) and non-finite numbers."""
     def bad_const(c):
         raise ValueError(f"not JSON: {c}")
-    return json.loads(text, object_pairs_hook=_pairs, parse_constant=bad_const)
+    try:
+        return json.loads(text, object_pairs_hook=_pairs, parse_constant=bad_const)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply for this reader")

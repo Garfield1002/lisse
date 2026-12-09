@@ -23,7 +23,7 @@ def standard_env(host_values=None):
         clash = sorted(k for k in host_values if k in lib)
         if clash:
             raise Fault("arg", f"a host can't redefine standard names: {', '.join(clash[:5])}")
-        env = Env(dict(host_values), env)
+        env = Env(dict(host_values), env, top=True)
     return env
 
 
@@ -42,7 +42,12 @@ def evaluate(ast, values=None, host_values=None, poll=None):
     except CoreError as ex:
         raise Fault("bad_core", str(ex))
     m = machine(host_values, poll)
-    env = Env(dict(values), m.globals) if values else m.globals
+    if values:
+        clash = sorted(k for k in values if k in m.globals.vars or k.startswith("lisse:")
+                       or (m.globals.parent and k in m.globals.parent.vars))
+        if clash:
+            raise Fault("arg", f"values can't redefine standard names: {', '.join(clash[:5])}")
+    env = Env(dict(values), m.globals, top=True) if values else m.globals
     return m.run(e, env)
 
 

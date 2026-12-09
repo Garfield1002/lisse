@@ -13,17 +13,21 @@ There is no fuel: termination is not guaranteed. An embedder may pass `poll`, a 
 steps, which may raise Fault("cancelled", ...) (fatal: nothing catches it) to stop an evaluation.
 """
 
-from .values import Fault, Tagged, Closure, Native, Partial, Param, NOPAY, describe, quote
+from .values import Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote
 from .core import Global
 
 POLL_EVERY = 1024
 
 
 class Env:
-    __slots__ = ("vars", "parent")
+    """A scope frame. top: the frame where Global identifiers (names no local binder binds) are looked up: a frame
+    made with top=True (the host's and the run's environments) is its own; a local frame inherits its parent's, so
+    a closure resolves globals in the environment it was made in, lexically."""
+    __slots__ = ("vars", "parent", "top")
 
-    def __init__(self, vars_, parent):
+    def __init__(self, vars_, parent, top=False):
         self.vars, self.parent = vars_, parent
+        self.top = self if (top or parent is None) else parent.top
 
 
 UNINIT = object()     # a letrec name before its initializer has returned
@@ -125,8 +129,8 @@ def make_closure(e, env):
         if isinstance(p, str):
             params.append(Param(p))
         else:
-            params.append(Param(p["name"], p.get("type"), p.get("default")))
-    ret = e[3].get("returns") if len(e) == 4 else None
+            params.append(Param(p["name"], p.get("type", ABSENT), p.get("default", ABSENT)))
+    ret = e[3].get("returns", ABSENT) if len(e) == 4 else ABSENT
     return Closure(params, e[2], ret, env, e)
 
 
@@ -177,15 +181,15 @@ class Machine:
         self.poll = poll
         self.check = None
         self.conforms = None
-        self.top = globals_env      # where Global identifiers are looked up
 
     # ------------------------------------------------------------------------------------------- the main loop
 
     def run(self, expr, env=None):
         """Evaluate a prepared expression. Raises Fault."""
-        self.top = env or self.globals
+        # the run's own top frame: free names resolve here (then in env and above), never in another run's scope
+        top = Env({}, env or self.globals, top=True)
         try:
-            return self._run(EVAL, expr, self.top, None, None)
+            return self._run(EVAL, expr, top, None, None)
         except Fault:
             raise
         except RecursionError:
@@ -208,7 +212,6 @@ class Machine:
         args, named = argpack if argpack else (None, None)
         steps = 0
         poll = self.poll
-        top = self.top
         while True:
             try:
                 while True:
@@ -218,7 +221,7 @@ class Machine:
                     if mode == EVAL:
                         t = type(e)
                         if t is Global:
-                            val = lookup(top, e)
+                            val = lookup(env.top, e)
                             mode = RET
                         elif t is str:
                             val = lookup(env, e)
@@ -258,7 +261,7 @@ class Machine:
                                 for x in e:
                                     tx = type(x)
                                     if tx is Global:
-                                        vals.append(lookup(top, x))
+                                        vals.append(lookup(env.top, x))
                                     elif tx is str:
                                         vals.append(lookup(env, x))
                                     elif tx is list or tx is dict:
@@ -456,16 +459,16 @@ class Machine:
             elif i < len(pos):
                 v = pos[i]
                 i += 1
-            elif p.default is not None:
+            elif p.default is not ABSENT:
                 v = yield Eval(p.default, env)
             else:
                 raise Fault("arity", f"missing argument {p.name}")
-            if p.type is not None:
+            if p.type is not ABSENT:
                 t = yield Eval(p.type, env)
                 v = yield Call(self.check, [v, t, f"parameter {p.name}"])
             if p.name != "_":
                 env.vars[p.name] = v
-        if f.ret is None:
+        if f.ret is ABSENT:
             return TailEval(f.body, env)
         r = yield Eval(f.body, env)
         t = yield Eval(f.ret, env)

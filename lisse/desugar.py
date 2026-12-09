@@ -148,16 +148,20 @@ class Desugar:
             if ret is not None:
                 out.append({"returns": self.type(ret, scope, u)})
             return out
+        # Types and defaults read only earlier parameters, but a library name used by an operator in them must not
+        # resolve to *any* parameter of this function (the core refuses reading a later one), so for hygiene the
+        # whole parameter list counts as shadowing.
+        all_names = frozenset(scope | {p[0] for p in params if isinstance(p[0], str) and p[0] != "_"})
         out_params, inner, matches = [], set(scope), []
         for pat, ty, default in params:
             if isinstance(pat, str):
                 name = pat if pat == "_" else self.bindable(pat)
-                out_params.append(self.param(name, ty, default, frozenset(inner), under))
+                out_params.append(self.param(name, ty, default, all_names, under))
                 if name != "_":
                     inner.add(name)
             else:
                 tmp = self.fresh("p")
-                out_params.append(self.param(tmp, ty, default, frozenset(inner), under))
+                out_params.append(self.param(tmp, ty, default, all_names, under))
                 matches.append((tmp, pat))
         inner = frozenset(inner)
         # destructuring parameters: the body matches each one, left to right
@@ -257,7 +261,7 @@ class Desugar:
             if isinstance(pat, str):
                 name = pat if pat == "_" else self.bindable(pat)
                 inner = scope | ({name} if name != "_" else set())
-                k = ["fn", [self.param(name, ty, None, scope, under)], self.stmts(rest, c, inner, under, True)]
+                k = ["fn", [self.param(name, ty, None, inner, under)], self.stmts(rest, c, inner, under, True)]
             else:
                 tmp = self.fresh("p")
                 p, names = self.pattern(pat, scope, under)

@@ -7,7 +7,7 @@ generator yielding Call requests to the machine (see machine.py), so it never re
 import inspect
 import math
 
-from .values import (Fault, Tagged, NONE, NOPAY, Closure, Native, Partial, FUNCTIONS, describe, is_num, is_int,
+from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, FUNCTIONS, describe, is_num, is_int,
                      norm, equal, numstr, quote, SAFE)
 from .machine import Call, TailCall, Env, fn_name
 from .core import prepare
@@ -269,7 +269,7 @@ def b_method(receiver, name, args):
 def params_of(f):
     """[(name, required)] of a function's still-unbound named parameters."""
     if isinstance(f, Closure):
-        return [(p.name, p.default is None) for p in f.params if p.name != "_"]
+        return [(p.name, p.default is ABSENT) for p in f.params if p.name != "_"]
     if isinstance(f, Native):
         return list(f.params)
     if isinstance(f, Partial):
@@ -548,10 +548,29 @@ def b_apply(mf, mx, ctx):
     if "apply" in d:
         return TailCall(d["apply"], [mf, mx])
     pair = yield Call(_op(d, "product", "apply"), [mf, mx])
-    return TailCall(_op(d, "map", "apply"), [pair, LIB["%apply_pair"]])
+    return TailCall(_op(d, "map", "apply"), [pair, _APPLY_PAIR])
 
 
-native("%apply_pair", "pair")(lambda pair: TailCall(pair[0], [pair[1]]))
+def _pair(what, v):
+    if type(v) is not list or len(v) != 2:
+        raise Fault("context", f"{what}: the dictionary's product must give pairs [a, b], got {describe(v)}")
+    return v
+
+
+def _apply_pair(pair):
+    f, x = _pair("apply", pair)
+    return TailCall(f, [x])
+
+
+def _snoc(pair):
+    xs, x = _pair("sequence", pair)
+    if type(xs) is not list:
+        raise Fault("context", f"sequence: the dictionary must accumulate a list, got {describe(xs)}")
+    return xs + [x]
+
+
+_APPLY_PAIR = Native("apply_pair", [("pair", True)], _apply_pair, False)
+_SNOC = Native("snoc", [("pair", True)], _snoc, False)
 
 
 @native("sequence", "ms ?ctx")
@@ -584,11 +603,8 @@ def b_sequence(ms, ctx):
     acc = yield Call(_op(d, "pure", "sequence"), [[]])
     for m in ms:
         pair = yield Call(_op(d, "product", "sequence"), [acc, m])
-        acc = yield Call(_op(d, "map", "sequence"), [pair, LIB["%snoc"]])
+        acc = yield Call(_op(d, "map", "sequence"), [pair, _SNOC])
     return acc
-
-
-native("%snoc", "pair")(lambda pair: pair[0] + [pair[1]])
 
 
 @native("traverse", "xs f ?ctx")

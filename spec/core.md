@@ -35,7 +35,8 @@ The special forms, whose names are **reserved** (they can't be bound or used as 
 | `match` | `["match", expr, [pattern, body], ...]` (at least one arm) |
 
 A parameter is `"name"` or `{"name": "name", "type": T, "default": D}` (`type`, `default` optional). `"_"` as a
-parameter binds nothing. Parameter names are distinct (`_` excepted). (D6)
+parameter binds nothing. Parameter names are distinct (`_` excepted). (D6) A part is absent only when its key is
+omitted: `{"name": "x", "default": null}` has the default `null`.
 
 Identifiers of the form `lisse:NAME` always mean the standard library's `NAME`: they can't be bound. Desugaring
 uses them where a program has shadowed a library name it relies on (§7).
@@ -62,7 +63,8 @@ Lexical scope; bindings are immutable; inner bindings shadow outer ones.
   names only when called. (D4)
 * **Name resolution**: local bindings, then the host's environment (modules, host namespaces and constants: hosts
   may add names but not redefine the standard library's), then the standard library. An unbound identifier is the
-  fault `unbound`.
+  fault `unbound`. Resolution is lexical: a closure resolves free names in the environment it was made in, even
+  when it is called from another evaluation.
 
 ## 5. Functions
 

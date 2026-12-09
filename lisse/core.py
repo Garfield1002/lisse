@@ -82,9 +82,7 @@ def prepare(expr, bound=()):
             box[slot] = _pat(e, tasks)
         else:
             raise CoreError(f"internal: role {role}")
-    root = out[0]
-    _check_scopes(root)
-    return _mark_globals(root, frozenset(bound))
+    return _mark_globals(out[0], frozenset(bound))
 
 
 def _data(e, tasks):
@@ -103,17 +101,23 @@ def _data(e, tasks):
         return new
     if isinstance(e, dict):
         new = {}
-        for k in sorted(e):
-            new[_key(k)] = None
+        for k in _sorted_keys(e):
+            new[k] = None
             tasks.append(("data", e[k], new, k))
         return new
     raise CoreError(f"not JSON: {type(e).__name__}")
 
 
+def _sorted_keys(e):
+    for k in e:
+        _key(k)
+    return sorted(e)
+
+
 def _record(e, tasks, role="expr"):
     new = {}
-    for k in sorted(e):
-        new[_key(k)] = None
+    for k in _sorted_keys(e):
+        new[k] = None
         tasks.append((role, e[k], new, k))
     return new
 
@@ -218,7 +222,7 @@ def _pat(p, tasks):
         return _ident(p, "a pattern name")
     if isinstance(p, dict):
         return _record(p, tasks, "pat")
-    _need(isinstance(p, list) and p and p[0] in PATTERN_HEADS,
+    _need(isinstance(p, list) and p and isinstance(p[0], str) and p[0] in PATTERN_HEADS,
           "a pattern is a name, _, a literal, [\"quote\", d], [\"list\", p...], {k: p}, [\"tag\", name, p?], "
           "[\"check\", T, p] or [\"as\", name, p]")
     h = p[0]
@@ -284,161 +288,110 @@ def param_name(p):
     return p if isinstance(p, str) else p["name"]
 
 
-# ------------------------------------------------------------------------------------------------- free variables
+# ------------------------------------------------------------------------------------------- scope walking
+
+FORBIDDEN = object()    # a binder marking a parameter that a type/default may not read (itself or a later one)
+
+
+def _walk(root, bound, on_ident):
+    """Visit every identifier of a prepared expression with its innermost binder: on_ident(holder, slot, name,
+    binder) where binder is None (free), True (bound) or FORBIDDEN. Linear in the size of the AST: scopes are a
+    counter of live binders per name, entered and left through markers on the work stack."""
+    live = {}
+    for n in bound:
+        live.setdefault(n, []).append(True)
+    box = [root]
+    work = [("node", box, 0)]
+
+    def enter(names, tag=True):
+        for n in names:
+            live.setdefault(n, []).append(tag)
+
+    def leave(names):
+        for n in names:
+            live[n].pop()
+    while work:
+        task = work.pop()
+        kind = task[0]
+        if kind == "enter":
+            enter(task[1], task[2])
+            continue
+        if kind == "leave":
+            leave(task[1])
+            continue
+        _, holder, slot = task
+        e = holder[slot]
+        if isinstance(e, str):
+            stack = live.get(e)
+            on_ident(holder, slot, e, stack[-1] if stack else None)
+        elif isinstance(e, dict):
+            work.extend(("node", e, k) for k in reversed(list(e)))
+        elif isinstance(e, list):
+            h = e[0]
+            if h == "quote":
+                continue
+            if h == "if":
+                work.extend(("node", e, i) for i in (3, 2, 1))
+            elif h == "let":
+                names = list(e[1])
+                work += [("leave", names), ("node", e, 2), ("enter", names, True)]
+                work.extend(("node", e[1], k) for k in reversed(names))
+            elif h == "letrec":
+                names = list(e[1])
+                work += [("leave", names), ("node", e, 2)]
+                work.extend(("node", e[1], k) for k in reversed(names))
+                work.append(("enter", names, True))
+            elif h == "fn":
+                names = [param_name(p) for p in e[1]]
+                real = [n for n in names if n != "_"]
+                seq = []      # in execution order, reversed onto the stack at the end
+                for i, p in enumerate(e[1]):
+                    if isinstance(p, dict) and ("type" in p or "default" in p):
+                        later = [n for n in names[i:] if n != "_"]
+                        seq.append(("enter", later, FORBIDDEN))
+                        for k in ("default", "type"):
+                            if k in p:
+                                seq.append(("node", p, k))
+                        seq.append(("leave", later))
+                    if names[i] != "_":
+                        seq.append(("enter", [names[i]], True))
+                seq.append(("node", e, 2))
+                if len(e) == 4 and "returns" in e[3]:
+                    seq.append(("node", e[3], "returns"))
+                seq.append(("leave", real))
+                work.extend(reversed(seq))
+            elif h == "match":
+                seq = [("node", e, 1)]
+                for arm in e[2:]:
+                    names = pattern_names(arm[0])
+                    seq.extend(("node", hd, sl) for hd, sl in _pattern_slots(arm[0]))
+                    seq += [("enter", names, True), ("node", arm, 1), ("leave", names)]
+                work.extend(reversed(seq))
+            else:
+                work.extend(("node", e, i) for i in reversed(range(len(e))))
+    return box[0]
+
 
 def free_vars(e, bound=frozenset()):
     """The identifiers a prepared expression reads that are not bound inside it (or in `bound`)."""
     out = set()
-    work = [(e, frozenset(bound))]
-    while work:
-        e, b = work.pop()
-        if isinstance(e, str):
-            if e not in b:
-                out.add(e)
-        elif isinstance(e, dict):
-            work.extend((x, b) for x in e.values())
-        elif isinstance(e, list):
-            h = e[0]
-            if h == "quote":
-                continue
-            if h == "if":
-                work.extend((x, b) for x in e[1:])
-            elif h == "let":
-                work.extend((x, b) for x in e[1].values())
-                work.append((e[2], b | set(e[1])))
-            elif h == "letrec":
-                inner = b | set(e[1])
-                work.extend((x, inner) for x in e[1].values())
-                work.append((e[2], inner))
-            elif h == "fn":
-                inner = set(b)
-                for p in e[1]:
-                    if isinstance(p, dict):
-                        for k in ("type", "default"):
-                            if k in p:
-                                work.append((p[k], frozenset(inner)))
-                    inner.add(param_name(p))
-                inner = frozenset(inner)
-                work.append((e[2], inner))
-                if len(e) == 4 and "returns" in e[3]:
-                    work.append((e[3]["returns"], inner))
-            elif h == "match":
-                work.append((e[1], b))
-                for pat, body in e[2:]:
-                    work.extend((x, b) for x in _pattern_exprs(pat))
-                    work.append((body, b | set(pattern_names(pat))))
-            else:
-                work.extend((x, b) for x in e)
-    out.discard("_")
+
+    def on(holder, slot, name, binder):
+        if binder is None and name != "_":
+            out.add(name)
+    _walk(e, bound, on)
     return out
-
-
-def _pattern_exprs(p):
-    """The type expressions inside a pattern's check sub-patterns (evaluated in the scope outside the arm)."""
-    out, work = [], [p]
-    while work:
-        q = work.pop()
-        if isinstance(q, dict):
-            work.extend(q.values())
-        elif isinstance(q, list):
-            h = q[0]
-            if h == "list":
-                work.extend(q[1:])
-            elif h == "tag" and len(q) == 3:
-                work.append(q[2])
-            elif h == "check":
-                out.append(q[1])
-                work.append(q[2])
-            elif h == "as":
-                work.append(q[2])
-    return out
-
-
-def _check_scopes(root):
-    """Per-function rules: a parameter's type or default may read only earlier parameters (not itself or later ones,
-    so evaluation order is always parameter order); patterns bind each name once."""
-    work = [root]
-    while work:
-        e = work.pop()
-        if isinstance(e, dict):
-            work.extend(e.values())
-        elif isinstance(e, list):
-            h = e[0]
-            if h == "quote":
-                continue
-            if h == "fn":
-                names = [param_name(p) for p in e[1]]
-                for i, p in enumerate(e[1]):
-                    if isinstance(p, dict):
-                        later = {n for n in names[i:] if n != "_"}
-                        for k in ("type", "default"):
-                            if k in p:
-                                bad = free_vars(p[k]) & later
-                                _need(not bad, f"the {k} of parameter {p['name']} reads {', '.join(sorted(bad))}, "
-                                      "which is not an earlier parameter")
-                                work.append(p[k])
-                work.append(e[2])
-                if len(e) == 4:
-                    work.extend(e[3].values())
-            elif h == "match":
-                work.append(e[1])
-                for pat, body in e[2:]:
-                    pattern_names(pat)
-                    work.extend(_pattern_exprs(pat))
-                    work.append(body)
-            elif h in ("let", "letrec"):
-                work.extend(e[1].values())
-                work.append(e[2])
-            else:
-                work.extend(e[1:] if h == "if" else e)
 
 
 def _mark_globals(root, bound):
-    """Replace, in place, every identifier that no enclosing binder binds by a Global."""
-    box = [root]
-    work = [(box, 0, bound)]
-    while work:
-        holder, slot, b = work.pop()
-        e = holder[slot]
-        if type(e) is str:
-            if e not in b:
-                holder[slot] = Global(e)
-        elif isinstance(e, dict):
-            work.extend((e, k, b) for k in e)
-        elif isinstance(e, list):
-            h = e[0]
-            if h == "quote":
-                continue
-            if h == "if":
-                work.extend((e, i, b) for i in (1, 2, 3))
-            elif h == "let":
-                work.extend((e[1], k, b) for k in e[1])
-                work.append((e, 2, b | set(e[1])))
-            elif h == "letrec":
-                inner = b | set(e[1])
-                work.extend((e[1], k, inner) for k in e[1])
-                work.append((e, 2, inner))
-            elif h == "fn":
-                inner = set(b)
-                for p in e[1]:
-                    if isinstance(p, dict):
-                        for k in ("type", "default"):
-                            if k in p:
-                                work.append((p, k, frozenset(inner)))
-                    inner.add(param_name(p))
-                inner = frozenset(inner)
-                work.append((e, 2, inner))
-                if len(e) == 4 and "returns" in e[3]:
-                    work.append((e[3], "returns", inner))
-            elif h == "match":
-                work.append((e, 1, b))
-                for arm in e[2:]:
-                    for holder2, slot2 in _pattern_slots(arm[0]):
-                        work.append((holder2, slot2, b))
-                    work.append((arm, 1, b | set(pattern_names(arm[0]))))
-            else:
-                work.extend((e, i, b) for i in range(len(e)))
-    return box[0]
+    """Replace, in place, every identifier no enclosing binder binds by a Global; refuse a parameter type or
+    default that reads its own parameter or a later one."""
+    def on(holder, slot, name, binder):
+        if binder is None:
+            holder[slot] = Global(name)
+        elif binder is FORBIDDEN:
+            raise CoreError(f"a parameter's type or default reads {name}, which is not an earlier parameter")
+    return _walk(root, bound, on)
 
 
 def _pattern_slots(p):
@@ -459,12 +412,13 @@ def _pattern_slots(p):
                 work.append(q[2])
             elif h == "as":
                 work.append(q[2])
+    out.reverse()
     return out
 
 
 def load_program(j):
     """A program envelope {"lisse": 1, "expr": E} -> the prepared expression. Raises CoreError."""
     _need(isinstance(j, dict) and "lisse" in j, "a program is {\"lisse\": version, \"expr\": expression}")
-    _need(j["lisse"] == VERSION, f"unsupported canonical version {j['lisse']!r} (this evaluator reads {VERSION})")
+    _need(type(j["lisse"]) is int and j["lisse"] == VERSION, f"unsupported canonical version {j['lisse']!r} (this evaluator reads {VERSION})")
     _need(set(j) == {"lisse", "expr"}, "a program is {\"lisse\": version, \"expr\": expression}")
     return prepare(j["expr"])
