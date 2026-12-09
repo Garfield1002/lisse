@@ -1,0 +1,41 @@
+{
+ "about": "Resource accounting (SPEC §14). `fuel` sets the budget. Fatal faults (fuel, limit, depth, effects) pass through attempt and ??.",
+ "cases": [
+  {
+   "src": "range(10000) |> (xs => xs.flat_map(x => xs.map(y => [x, y])))",
+   "fault": "fuel"
+  },
+  {
+   "src": "range(100).map(x => x)",
+   "fuel": 50,
+   "fault": "fuel"
+  },
+  {
+   "src": "(x => x(x))(x => x(x))",
+   "fault": "depth"
+  },
+  {
+   "src": "attempt(() => range(100000).map(x => x))",
+   "fuel": 1000,
+   "fault": "fuel",
+   "note": "fatal faults aren't catchable"
+  },
+  {
+   "src": "let a = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]; let b = [a, a, a, a, a, a, a, a, a, a]; let c = [b, b, b, b, b, b, b, b, b, b]; let d = [c, c, c, c, c, c, c, c, c, c]; let e = [d, d, d, d, d, d, d, d, d, d]; let f = [e, e, e, e, e, e, e, e, e, e]; [f, f]",
+   "fault": "limit",
+   "note": "size counts shared parts each time"
+  },
+  {
+   "src": "\"ab\".replace(\"a\", range(0).join(\"\"))",
+   "expect": "b"
+  },
+  {
+   "src": "do { x <- range(1000); y <- range(1000); x + y }",
+   "fault": "fuel"
+  },
+  {
+   "src": "sequence(range(30).map(i => [1, 2]))",
+   "fault": "limit"
+  }
+ ]
+}

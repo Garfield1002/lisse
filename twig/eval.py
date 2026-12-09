@@ -437,7 +437,7 @@ def f_let(cx, e, env):
     v = ev(cx, e[3], env)
     v = cx.conform(e[2], v, f"let {pattern_label(e[1])}")
     env2 = bind(cx, e[1], v, env)
-    if env2 is None:
+    if env2 is NO_MATCH:
         raise Fault("no_match", f"let: the value doesn't match the pattern ({describe(v)})")
     return ev(cx, e[4], env2)
 
@@ -446,7 +446,7 @@ def f_match(cx, e, env):
     v = ev(cx, e[1], env)
     for pat, body in e[2:]:
         env2 = bind(cx, pat, v, env)
-        if env2 is not None:
+        if env2 is not NO_MATCH:
             return ev(cx, body, env2)
     raise Fault("no_match", f"no arm matches {describe(v)}")
 
@@ -482,7 +482,7 @@ def run_stmts(cx, ctx, s, env):
         if h == "let":
             v = cx.conform(s[2], ev(cx, s[3], env), f"let {pattern_label(s[1])}")
             env2 = bind(cx, s[1], v, env)
-            if env2 is None:
+            if env2 is NO_MATCH:
                 raise Fault("no_match", f"let: the value doesn't match the pattern ({describe(v)})")
             env, s = env2, s[4]
             continue
@@ -525,43 +525,46 @@ def pattern_label(p):
     return p if isinstance(p, str) else "pattern"
 
 
+NO_MATCH = object()   # (None is the empty environment)
+
+
 def bind(cx, p, v, env):
-    """Bind a pattern; the extended environment, or None if v doesn't match."""
+    """Bind a pattern; the extended environment, or NO_MATCH if v doesn't match."""
     if isinstance(p, str):
         return env if p == "_" else (p, v, env)
     h = p[0]
     if h == "tuple":
         if not isinstance(v, list) or len(v) != len(p) - 1:
-            return None
+            return NO_MATCH
         for q, x in zip(p[1:], v):
             env = bind(cx, q, x, env)
-            if env is None:
-                return None
+            if env is NO_MATCH:
+                return NO_MATCH
         return env
     if h == "fields":
         if not isinstance(v, dict):
-            return None
+            return NO_MATCH
         for k, q in p[1:]:
             if k not in v:
-                return None
+                return NO_MATCH
             env = bind(cx, q, v[k], env)
-            if env is None:
-                return None
+            if env is NO_MATCH:
+                return NO_MATCH
         return env
     if h == "tag":
         if not isinstance(v, Tagged) or v.tag != p[1]:
-            return None
+            return NO_MATCH
         if len(p) == 3:
             if not v.has_value:
-                return None
+                return NO_MATCH
             return bind(cx, p[2], v.value, env)
         return env
     if h == "lit":
         from .values import decode_json
         lit = decode_json(p[1])
         if kind(lit) != kind(v):
-            return None
-        return env if equal(lit, v, cx.charge) else None
+            return NO_MATCH
+        return env if equal(lit, v, cx.charge) else NO_MATCH
     raise Fault("bad_core", f"unknown pattern {h}")
 
 
@@ -606,7 +609,7 @@ def call_closure(cx, f, pos, named):
         v = cx.conform(ty, v, f"parameter {name or i + 1}")
         # a function's `_` parameter is the placeholder's: it is bound (elsewhere `_` is a wildcard)
         env2 = ("_", v, env) if pat == "_" else bind(cx, pat, v, env)
-        if env2 is None:
+        if env2 is NO_MATCH:
             raise Fault("no_match", f"argument {i + 1} doesn't match its pattern ({describe(v)})")
         env = env2
     r = ev(cx, f.body, env)

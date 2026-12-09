@@ -1,0 +1,53 @@
+{"about": "Plans and the host boundary (SPEC §11-§13). `host` describes a mock host as data (so both evaluators build the same one): commands {name: {input, output, returns | fails: [code, message] | responses: [[args, result]...]}}, grants {caller: [pattern...]} (fnmatch on the name, optional (field=value)). With `execute`, the result of src must be a plan, run as `caller`; `trace` lists [cmd, \"ok\" | fault code] in order.",
+ "hosts": {
+  "demo": {
+   "commands": {
+    "content.get": {"input": "{of: Str}", "output": "{content: Str}",
+                    "responses": [[{"of": "a"}, {"content": "hello"}], [{"of": "b"}, {"content": "world"}]],
+                    "fails": ["not_found", "no such content"]},
+    "content.new": {"input": "{of: Str, from: Str}", "output": "{version: Str}", "returns": {"version": "1"}},
+    "content.list": {"input": "{}", "output": "List<Str>", "returns": ["a", "b"]},
+    "session.send": {"input": "{session: Str, text: Str}", "output": "{queued: Bool}", "returns": {"queued": true}},
+    "push.notify": {"input": "{title: Str, text?: Str}", "returns": null},
+    "bad.output": {"input": "{}", "output": "Int", "returns": "not an int"}
+   },
+   "grants": {"user": ["*"], "agent": ["content.get", "session.send(session=t2)"], "nobody": []},
+   "domain": {"types": {"doc:document": {"implements": ["grovy:content"]}, "grovy:session": {"implements": []}}}
+  }
+ },
+ "cases": [
+  {"host": "demo", "src": "content.get({of: \"a\"})", "expect": {"$plan": ["invoke", "content.get", {"of": "a"}]}, "note": "constructing performs nothing"},
+  {"host": "demo", "src": "content.get({of: \"a\"})", "execute": true, "caller": "user", "expect": {"content": "hello"}, "trace": [["content.get", "ok"]]},
+  {"host": "demo", "src": "content.get({of: 1})", "fault": "contract", "note": "input contracts are checked when the plan is built"},
+  {"host": "demo", "src": "content.get({of: \"a\", extra: 1})", "fault": "contract"},
+  {"host": "demo", "src": "content.get({of: \"a\"}, 2)", "fault": "arity"},
+  {"host": "demo", "src": "content.nope", "fault": "no_field"},
+  {"host": "demo", "src": "content", "expect": {"$namespace": "content"}},
+  {"host": "demo", "src": "let copy = (s, d) => do { r <- content.get({of: s}); <- content.new({of: d, from: r.content}) }; copy(\"a\", \"c\")", "execute": true, "caller": "user", "expect": {"version": "1"}, "trace": [["content.get", "ok"], ["content.new", "ok"]]},
+  {"host": "demo", "src": "let copy = (s, d) => do { r <- content.get({of: s}); <- content.new({of: d, from: r.content}) }; effects(copy(\"a\", \"c\"))", "expect": {"known": [{"cmd": "content.get", "args": {"of": "a"}}], "dynamic": true}},
+  {"host": "demo", "src": "effects(traverse([\"a\", \"b\"], p => content.get({of: p})))", "expect": {"known": [{"cmd": "content.get", "args": {"of": "a"}}, {"cmd": "content.get", "args": {"of": "b"}}], "dynamic": false}},
+  {"host": "demo", "src": "traverse([\"a\", \"b\"], p => content.get({of: p}).map(_.content))", "execute": true, "caller": "user", "expect": ["hello", "world"], "trace": [["content.get", "ok"], ["content.get", "ok"]]},
+  {"host": "demo", "src": "do { names <- content.list(); <- traverse(names, n => content.get({of: n}), Plan) }", "execute": true, "caller": "user", "expect": [{"content": "hello"}, {"content": "world"}], "trace": [["content.list", "ok"], ["content.get", "ok"], ["content.get", "ok"]], "note": "a traversal over a list produced by an effect"},
+  {"host": "demo", "src": "do { x <- Plan.pure(2); <- Plan.pure(x * 3) }", "execute": true, "caller": "nobody", "expect": 6, "trace": []},
+  {"host": "demo", "src": "do Plan { 7 }", "execute": true, "caller": "nobody", "expect": 7, "trace": []},
+  {"host": "demo", "src": "(session.send @ {session: \"t1\"})({text: \"hi\"})", "execute": true, "caller": "agent", "fault": "denied", "trace": [["session.send", "denied"]], "note": "binding grants nothing"},
+  {"host": "demo", "src": "(session.send @ {session: \"t2\"})({text: \"hi\"})", "execute": true, "caller": "agent", "expect": {"queued": true}, "trace": [["session.send", "ok"]]},
+  {"host": "demo", "src": "sig(session.send @ {session: \"t1\"})", "expect": {"params": [{"name": "text", "type": "Str", "required": true}], "returns": "Plan<{queued: Bool}>"}},
+  {"host": "demo", "src": "session.send @ {sesion: \"t1\"}", "fault": "arg"},
+  {"host": "demo", "src": "session.send @ {session: 1}", "fault": "contract"},
+  {"host": "demo", "src": "(session.send @ {session: \"t1\"})({session: \"t2\", text: \"x\"})", "fault": "rebind"},
+  {"host": "demo", "src": "(session.send @ {session: \"t1\", text: \"hi\"})()", "expect": {"$plan": ["invoke", "session.send", {"session": "t1", "text": "hi"}]}, "note": "a Callable record {cmd, args} is a fully bound command"},
+  {"host": "demo", "src": "encode(session.send @ {session: \"t1\"})", "expect": {"$record": {"$partial": {"bound": {"session": "t1"}, "fn": {"$record": {"$cmd": "session.send"}}}}}},
+  {"host": "demo", "src": "do { a <- content.get({of: \"a\"}); b <- content.get({of: \"zzz\"}); <- content.new({of: \"c\", from: a.content}) }", "execute": true, "caller": "user", "fault": "not_found", "trace": [["content.get", "ok"], ["content.get", "not_found"]], "note": "a failure stops the plan; no rollback, no later effect"},
+  {"host": "demo", "src": "attempt(content.get({of: \"zzz\"}))", "execute": true, "caller": "user", "expect": {"$tag": "err", "value": {"code": "not_found", "message": "no such content"}}, "trace": [["content.get", "not_found"]]},
+  {"host": "demo", "src": "do { r <- attempt(content.get({of: \"zzz\"})); <- match r { ok(v) => Plan.pure(v.content), err(e) => content.get({of: \"a\"}).map(_.content) } }", "execute": true, "caller": "user", "expect": "hello", "trace": [["content.get", "not_found"], ["content.get", "ok"]]},
+  {"host": "demo", "src": "content.get({of: \"a\"}).map(r => r.content.missing)", "execute": true, "caller": "user", "fault": "type", "trace": [["content.get", "ok"]]},
+  {"host": "demo", "src": "content.get({of: \"a\"}).flat_map(r => 5)", "execute": true, "caller": "user", "fault": "context", "trace": [["content.get", "ok"]]},
+  {"host": "demo", "src": "bad.output()", "execute": true, "caller": "user", "fault": "contract", "trace": [["bad.output", "ok"]], "note": "the host's output contract is checked"},
+  {"host": "demo", "src": "let p = (x: Plan<Int>) => x; p(content.get({of: \"a\"}))", "execute": true, "caller": "user", "fault": "contract", "trace": [["content.get", "ok"]], "note": "a Plan<T> contract checks the result when executed"},
+  {"host": "demo", "src": "product(content.get({of: \"a\"}), content.get({of: \"b\"}))", "execute": true, "caller": "user", "expect": [{"content": "hello"}, {"content": "world"}], "trace": [["content.get", "ok"], ["content.get", "ok"]]},
+  {"host": "demo", "src": "traverse(range(5), i => push.notify({title: str(i)}))", "execute": true, "caller": "user", "effects": 3, "fault": "effects", "trace": [["push.notify", "ok"], ["push.notify", "ok"], ["push.notify", "ok"]], "note": "the effect budget"},
+  {"host": "demo", "src": "let f = (r: Ref<grovy:content>) => r; f(ref(\"doc:document\", \"t1/a.md\"))", "expect": {"$ref": {"type": "doc:document", "ref": "t1/a.md"}}},
+  {"host": "demo", "src": "let f = (r: Ref<grovy:content>) => r; f(ref(\"grovy:session\", \"t1\"))", "fault": "contract", "note": "conformance comes from the host's explicit metadata"},
+  {"host": "demo", "src": "let f = (r: Ref) => r.type; f(ref(\"grovy:session\", \"t1\"))", "expect": "grovy:session"}
+ ]}

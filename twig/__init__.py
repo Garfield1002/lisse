@@ -30,23 +30,22 @@ def compile(src_or_core):  # noqa: A001
     return core
 
 
-def evaluate(src_or_core, env=None, host=None, budget=None, ctx=None):
-    """Evaluate to a value (raises Fault, or ParseError for bad source). env: constants (plain JSON or values)."""
+def evaluate(src_or_core, env=None, host=None, budget=None, ctx=None, values=None):
+    """Evaluate to a value (raises Fault, or ParseError for bad source).
+    env: free variables as encoded JSON (decoded here); values: free variables as Twig values, used as they are."""
     from .eval import ev
     from .values import decode_json
     core = compile(src_or_core)
     cx = ctx or Ctx(host, budget)
     env_chain = None
     for k, v in (env or {}).items():
-        env_chain = (k, decode(v, cx.host) if _is_json(v) else v, env_chain)
+        env_chain = (k, decode(v, cx.host), env_chain)
+    for k, v in (values or {}).items():
+        env_chain = (k, v, env_chain)
     try:
         return ev(cx, core[2], env_chain)
     except RecursionError:
         raise Fault("depth", "evaluation nested too deeply")
-
-
-def _is_json(v):
-    return v is None or isinstance(v, (bool, int, float, str, list, dict))
 
 
 def run(src_or_core, env=None, host=None, budget=None):

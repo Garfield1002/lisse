@@ -26,7 +26,7 @@ BUILTINS = {
 }
 # a built-in's function parameters, by position (the receiver / piped value is 0): `_` expands there
 FN_PARAMS = {"map": (1,), "filter": (1,), "flat_map": (1,), "sort_by": (1,), "any": (1,), "all": (1,),
-             "count": (1,), "group_by": (1,), "find": (1,), "reduce": (2,), "traverse": (1,)}
+             "count": (1,), "group_by": (1,), "find": (1,), "reduce": (2,), "traverse": (1,), "compose": (0, 1)}
 TAG_HELPERS = {"some", "ok", "err", "known", "unknown"}   # name(p) in a pattern is a tag pattern; `none` too
 TYPE_NAMES = {"Any", "Null", "Bool", "Num", "Int", "Str", "List", "Map", "Option", "Result", "Known", "Fn",
               "Callable", "Plan", "Ref", "Watch", "Promise", "Stream"}
@@ -238,6 +238,12 @@ class Parser:
         self.scopes = [set()]
         self.tmp = 0
         self.depth = 0
+        self.pos = {}      # id(core node) -> (line, col), for the checker's messages
+
+    def mark(self, node, tok):
+        if isinstance(node, list):
+            self.pos.setdefault(id(node), (tok.line, tok.col))
+        return node
 
     # -- tokens
     @property
@@ -405,6 +411,8 @@ class Parser:
         if not self.at("=>"):
             self.i = save
             return None
+        if any(p[0] == "_" for p in params) and len(params) > 1:
+            self.err("`_` is the placeholder's parameter: name the parameters", self.toks[save])
         self.i += 1
         return self.lambda_body(params, ret)
 
@@ -427,8 +435,6 @@ class Parser:
                 break
         self.expect(")")
         ret = self.type_ann()
-        if any(p[0] == "_" for p in params) and len(params) > 1:
-            self.err("`_` is the placeholder's parameter: name the parameters")
         return params, ret
 
     def lambda_body(self, params, ret):
@@ -456,12 +462,12 @@ class Parser:
             if lam is not None:
                 left = ["call", lam, left]
                 continue
-            start = self.i
-            rhs = self.postfix(self.primary())
-            if isinstance(rhs, list) and rhs[0] == "call" and isinstance(rhs[1], str) and self.is_builtin(rhs[1]):
-                left = ["call", rhs[1], left] + rhs[2:]
+            t, nxt = self.tok, self.peek()
+            if (t.kind == "name" and self.is_builtin(t.value) and nxt.kind == "op" and nxt.value == "("):
+                # xs |> take(5): the piped value is the built-in's first argument
+                self.i += 1
+                left = self.postfix(["call", t.value, left] + self.args(t.value, offset=1))
             else:
-                self.i = start
                 rhs = self.boundary(lambda: self.postfix(self.primary()))
                 left = ["call", rhs, left]
         return left
@@ -501,7 +507,7 @@ class Parser:
                 right = self.binary(p)
             else:
                 right = self.binary(p + 1)
-            left = [head, left, right]
+            left = self.mark([head, left, right], t)
         return left
 
     def tag_name(self):
@@ -515,6 +521,10 @@ class Parser:
         self.err("expected a tag after `is` (#name, some, none, ok, err, known, unknown)")
 
     def unary(self):
+        t = self.tok
+        return self.mark(self._unary(), t)
+
+    def _unary(self):
         if self.eat("!"):
             return ["not", self.unary()]
         if self.at("-"):
@@ -547,6 +557,8 @@ class Parser:
     def postfix(self, e):
         while True:
             t = self.tok
+            if isinstance(e, list):
+                self.mark(e, t)
             if t.kind != "op":
                 return e
             if t.value == "." and self.peek().kind in ("name", "num", "under"):
@@ -1004,6 +1016,13 @@ def pattern_names(p):
 def parse(src):
     """Source -> core ["twig", 2, expr]. Raises ParseError(message, line, col)."""
     return Parser(src).program()
+
+
+def parse_positions(src):
+    """(core, positions): positions maps id(node) -> (line, col) for the nodes of that core."""
+    p = Parser(src)
+    core = p.program()
+    return core, p.pos
 
 
 def parse_type(src):

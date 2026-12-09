@@ -81,3 +81,31 @@ def demo_host(grants=None):
     h = MockHost(cmds, grants if grants is not None else {"user": ["*"]})
     h.store, h.sent = store, sent
     return h
+
+
+def fixture_host(spec):
+    """A MockHost from a JSON description (conformance/plans.json "hosts"): each command answers from
+    `responses` ([[args, result]...], matched by equality), else `returns`, else fails with `fails` [code, message]."""
+    from .values import dumps
+
+    def handler(c):
+        table = {dumps(a): r for a, r in c.get("responses", [])}
+
+        def run(args):
+            key = dumps(_plain(args))
+            if key in table:
+                return table[key]
+            if "returns" in c:
+                return c["returns"]
+            code, msg = c.get("fails", ["failed", "no response"])
+            raise Fault(code, msg)
+        return run
+
+    cmds = {n: {"input": c.get("input", "Any"), "output": c.get("output", "Any"), "run": handler(c)}
+            for n, c in spec.get("commands", {}).items()}
+    return MockHost(cmds, spec.get("grants", {}), spec.get("constants"), spec.get("domain"))
+
+
+def _plain(v):
+    from .encoding import encode
+    return encode(v)
