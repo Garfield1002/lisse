@@ -1,5 +1,21 @@
 # Decisions and open questions
 
+## Lisse (2026-12-09)
+
+Twig 2 is now **Lisse** (the user's "Lisse — Language Design and Implementation Specification"). Its provisional
+decisions on the spec's open questions (§56) are numbered D1–D15 in [`LISSE-REPORT.md`](LISSE-REPORT.md) §5, and
+the questions put to the user are in §6 there. Superseded below: decision 8 (phase order) and everything about fuel;
+the **Recursion** item (Lisse has `letrec`). The Twig decisions 1–7 carry over to Lisse unchanged.
+
+Found while implementing stage 1 (taken, can be revisited):
+
+* **Desugaring hygiene for library names.** Operators desugar to library calls (`x + 1` is `["add", "x", 1]`), so a
+  user's local `add` would capture `+`. The desugarer tracks scope and writes `lisse:add` (an unbindable alias of the
+  standard library) where `add` is shadowed. Hosts and modules may add names but not redefine library names.
+* **Record methods are gone** with D7: `{a: 1}.keys()` reads the field `keys`. Write `keys(r)` or `r |> keys`.
+
+## Twig 2
+
 ## Decided (2026-12-09)
 
 | # | question | decision |
