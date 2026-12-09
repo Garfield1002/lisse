@@ -154,6 +154,7 @@ ANY = PRIM["Any"]
 class TypeCtor:
     """A type constructor value: callable, a type by its default instantiation, maybe a dictionary."""
     KIND = "type"
+    DESCRIBE = "type constructor"
     __slots__ = ("name", "min", "max", "build", "dict", "pnames")
 
     def __init__(self, name, min_, max_, build, pnames, dictionary=None):
@@ -233,9 +234,13 @@ def as_type(v, what="a type"):
 
 
 def is_type_like(v):
-    stack = [v]
+    stack, seen = [v], set()
     while stack:
         x = stack.pop()
+        if type(x) is dict or type(x) is list:
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
         if isinstance(x, (Type, TypeCtor)):
             if isinstance(x, TypeCtor) and x.min > 0:
                 return False
@@ -363,12 +368,18 @@ def plain_check(v, t, path=None):
     """Check a plain type iteratively. -> None, or (type, value, path) of the first mismatch (depth first, left to
     right). A union's alternatives are union-free, so the recursion for them is one level deep."""
     work = [(v, t, path)]
+    seen = set()                    # (id(value), id(type)) of containers already checked: shared parts once
     while work:
         v, t, path = work.pop()
         c, a = t.ctor, t.args
         k = kind(v)
         if c == "Any":
             continue
+        if k in ("list", "record", "tagged"):
+            key = (id(v), id(t))    # both stay alive (parts of the checked value and type): ids are stable
+            if key in seen:
+                continue
+            seen.add(key)
         if c == "Null":
             ok = v is None
         elif c == "Bool":
@@ -455,22 +466,38 @@ def check_in_gen(value, t, ctx, path):
     e = ctx.memo.get(key)
     if e is not None:
         if e[2] == BUSY:
-            raise Fault("type", f"the recursive type {type_str(t)} makes no progress (it needs itself to check "
+            raise Fault("type", f"the recursive type {type_str(t, 200)} makes no progress (it needs itself to check "
                         f"{describe(value)})")
         if e[2] == BAD:
-            raise mismatch(ctx.label, t, value, path)
-        return e[3]
+            f = e[3]
+            raise mismatch(ctx.label, t, value, path) if isinstance(f, Mismatch) else f
+        if e[3] is value:
+            return value
+        # a wrapped result (a function under an Fn contract) names its position: check again for this one
+        del ctx.memo[key]
     e = ctx.memo[key] = [value, t, BUSY, None]        # holds value and t: their ids stay theirs
     try:
         r = yield from _check_body(value, t, ctx, path)
     except Fault as f:
         if getattr(f, "mismatch", False):
-            e[2] = BAD
+            e[2], e[3] = BAD, f
         else:
             del ctx.memo[key]
         raise
     e[2], e[3] = DONE, r
     return r
+
+
+def _same_list(value, out):
+    return value if all(x is y for x, y in zip(value, out)) else out
+
+
+def _same_record(value, out):
+    return value if all(out[k] is value[k] for k in value) else out
+
+
+def _same_tagged(value, v):
+    return value if v is value.value else Tagged(value.tag, v)
 
 
 def _sub(value, t, ctx, path):
@@ -522,21 +549,21 @@ def _check_body(value, t, ctx, path):
         out = []
         for i, x in enumerate(value):
             out.append((yield _sub(x, a[0], ctx, (path, f"[{i}]"))))
-        return out
+        return _same_list(value, out)
     if c == "Map":
         if k != "record":
             raise mismatch(ctx.label, t, value, path)
         out = {}
         for key in value:
             out[key] = yield _sub(value[key], a[0], ctx, (path, f".{key}"))
-        return out
+        return _same_record(value, out)
     if c == "Tuple":
         if k != "list" or len(value) != len(a):
             raise mismatch(ctx.label, t, value, path)
         out = []
         for i, x in enumerate(value):
             out.append((yield _sub(x, a[i], ctx, (path, f"[{i}]"))))
-        return out
+        return _same_list(value, out)
     if c == "Record":
         fields, opt, open_ = a
         if k != "record" or not all(f in value or f in opt for f in fields) or \
@@ -546,20 +573,20 @@ def _check_body(value, t, ctx, path):
         for key in value:
             out[key] = (yield _sub(value[key], fields[key], ctx, (path, f".{key}"))) if key in fields \
                 else value[key]
-        return out
+        return _same_record(value, out)
     if c in TAGS:
         if k != "tagged" or not _tag_ok(value, c):
             raise mismatch(ctx.label, t, value, path)
         yes, no = TAGS[c]
         if value.tag == yes:
-            return Tagged(yes, (yield _sub(value.value, a[0], ctx, (path, ".value"))))
+            return _same_tagged(value, (yield _sub(value.value, a[0], ctx, (path, ".value"))))
         if c == "Result":
-            return Tagged(no, (yield _sub(value.value, a[1], ctx, (path, ".error"))))
+            return _same_tagged(value, (yield _sub(value.value, a[1], ctx, (path, ".error"))))
         return value
     if c == "Tag":
         if k != "tagged" or value.tag != a[0] or value.has_value != (a[1] is not None):
             raise mismatch(ctx.label, t, value, path)
-        return Tagged(value.tag, (yield _sub(value.value, a[1], ctx, (path, ".value"))))
+        return _same_tagged(value, (yield _sub(value.value, a[1], ctx, (path, ".value"))))
     if c == "Union":
         for alt in a:              # the first alternative that checks, each tried once
             if alt.plain:

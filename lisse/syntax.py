@@ -298,6 +298,47 @@ class Parser:
     def is_builtin(self, name):
         return name in BUILTINS and not any(name in s for s in self.scopes)
 
+    def builtin_type(self, name):
+        return name in TYPE_NAMES and not any(name in sc for sc in self.scopes)
+
+    ANGLE_OPS = {",", "<", ">", ">=", "(", ")", "[", "]", "{", "}", ":", "?", "|", "->", "...", "."}
+
+    def angle_closes(self, i):
+        """Does the '<' at token i close with a matching '>' (or '>='), with only tokens a type may contain between?"""
+        toks, angle, nest = self.toks, 0, 0
+        while i < len(toks):
+            t = toks[i]
+            if nest > 0 and t.kind != "eof":          # inside brackets anything goes (refine(Int, x => x > 0))
+                if t.kind == "op" and t.value in ("(", "[", "{"):
+                    nest += 1
+                elif t.kind == "op" and t.value in (")", "]", "}"):
+                    nest -= 1
+                i += 1
+                continue
+            if t.kind == "op":
+                v = t.value
+                if v not in self.ANGLE_OPS:
+                    return False
+                if v == "<":
+                    angle += 1
+                elif v in (">", ">="):
+                    if nest == 0:
+                        angle -= 1
+                        if angle == 0:
+                            return True
+                elif v in ("(", "[", "{"):
+                    nest += 1
+                elif v in (")", "]", "}"):
+                    nest -= 1
+                    if nest < 0:
+                        return False
+            elif t.kind not in ("name", "str", "num", "tag"):
+                return False
+            elif t.kind == "name" and t.value in KEYWORDS and t.value != "null":
+                return False
+            i += 1
+        return False
+
     def push_scope(self, names):
         self.scopes.append(set(names))
 
@@ -664,14 +705,10 @@ class Parser:
                 return self.match()
             nxt = self.peek()
             if (t.value in TYPE_NAMES or t.value[:1].isupper()) and nxt.kind == "op" and nxt.value == "<" \
-                    and not nxt.space:
-                # List<Int>, Tree<T> as values, if a type application parses; otherwise `N<M` is a comparison
-                saved = (self.i, len(self.frames), [set(x) for x in self.scopes], self.tmp, self.depth)
-                try:
-                    return ["type", self.type_atom()]
-                except ParseError:
-                    self.i, nframes, self.scopes, self.tmp, self.depth = saved
-                    del self.frames[nframes:]
+                    and not nxt.space and (self.builtin_type(t.value) or self.angle_closes(self.i + 1)):
+                # List<Int> (a built-in type name: always a type), Tree<T> (a matching '>' with only type tokens
+                # between); otherwise `N<M` is a comparison. Decided by looking ahead: nothing is parsed twice.
+                return ["type", self.type_atom()]
             if t.value == "if":
                 self.i += 1
                 c = self.pipe()

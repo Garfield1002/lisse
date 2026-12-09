@@ -19,7 +19,9 @@ There is no static checker yet (D14): nothing here claims a guarantee establishe
 | `Lazy(() => T)` | a deferred type, evaluated when a value is checked against it (recursive types) |
 
 Type constructors are values too. Used where a type is expected, a constructor means its **default instantiation**
-(`List` = `List(Any)`, `Fn` = `Fn([Any], Any)`). `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) also
+(`List` = `List(Any)`, `Fn` = `Fn([Any], Any)`). A constructor that needs arguments (`Union`, `Tag`, `Lazy`) has
+none, so it is not a type by itself: it does not conform to `Type` (messages call it a "type constructor"). A
+parameter that takes a constructor to apply is typed `Fn` (or left untyped), not `Type`. `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) also
 carry their computational dictionary as members (`Option.pure`, `List.flat_map`): one name, one value, two uses
 (D9).
 
@@ -43,7 +45,9 @@ the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` i
 * `Lazy(thunk)`: the thunk is called (once per top-level check) and its result checked against. A fault raised
   by the thunk propagates like a predicate's. A recursive type that needs itself to check the same value (e.g.
   `Lazy(() => Union(T, Int))`) makes no progress: fault `type`.
-* One top-level check memoises (value, type) results, so a union of recursive types checks each part once.
+* One top-level check memoises (value, type) results, so a union of recursive types checks each part once (a
+  result that wraps a function is checked again at each position, so its blame label names that position).
+  Shared parts of a value or type (a DAG) are checked and compared once, so sharing never costs exponential time.
 * `@` on a function wrapped by an `Fn` contract checks the bound values against the contract's parameter types.
 * `nominal(id, T)`: only values made by calling the type conform. `N(v)` checks `v` against `T` and brands it;
   `unbrand(n)` returns `v`. Identity is the string `id`. Branding grants no authority.
@@ -69,7 +73,8 @@ is never rejected because a dependent contract can't be evaluated yet.
 
 `sig(f)` gives `{params: [{name, type, required}], returns}` for the still-unbound parameters, in order, with
 **type values**. A type whose dependencies are not all bound is `#unresolved({needs: [names]})`; binding them
-resolves it:
+resolves it. Binding a value checks, in parameter order, every bound parameter whose type depends (directly or
+through other parameters checked in the same `@`) on what was just bound:
 
 ```lisse
 let Destination = replace => if replace then {new: Int, set: Int} else {new: Int};

@@ -291,7 +291,7 @@ def b_bind(fn, values):
         # once bound and checked (or untyped); a type is evaluated only when its dependencies are all settled.
         from .core import free_vars
         names = {p.name for p in base.params if p.name != "_"}
-        settled = set()
+        settled, checked = set(), set(values)       # checked: bound in, or checked during, this call
         for p in base.params:
             if p.name not in bound:
                 continue
@@ -301,9 +301,10 @@ def b_bind(fn, values):
             deps = free_vars(p.type) & names
             if not deps <= settled:
                 continue
-            if p.name in values or deps & set(values):
+            if p.name in values or deps & checked:
                 t = yield Eval(p.type, Env({d: bound[d] for d in deps}, base.env))
                 bound[p.name] = yield Call(CHECK, [bound[p.name], t, f"parameter {p.name}"])
+                checked.add(p.name)
             settled.add(p.name)
     elif isinstance(base, T.Contracted):
         names = [n for n, _ in base.params_of()]
@@ -967,7 +968,11 @@ def b_brand_id(value):
 
 @native("type_name", "type")
 def b_type_name(type):
-    return T.type_str(T.as_type(type))
+    """The text of a type, cut (with …) past TYPE_NAME_MAX characters: a shared type can be exponentially long."""
+    return T.type_str(T.as_type(type), TYPE_NAME_MAX)
+
+
+TYPE_NAME_MAX = 1_000_000
 
 
 @native("sig", "fn")

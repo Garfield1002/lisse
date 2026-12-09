@@ -138,6 +138,9 @@ def describe(v):
         return "Int" if is_int(v) else "Num"
     if k == "tagged":
         return "#" + v.tag
+    d = getattr(v, "DESCRIBE", None)
+    if d:
+        return d
     return {"null": "Null", "bool": "Bool", "str": "Str", "list": "List", "record": "Record"}.get(k, k)
 
 
@@ -203,6 +206,7 @@ def well_formed(s):
 # -------------------------------------------------------------------------------------------------------- equality
 
 NO_EQUALITY = ("function", "plan")
+SHARED = ("list", "record", "tagged", "type", "branded")
 
 
 def equal(a, b):
@@ -210,9 +214,15 @@ def equal(a, b):
     side is the fault no_equality. Comparison goes left to right, depth first, and stops at the first difference.
     Iterative: any nesting depth."""
     work = [(a, b)]
+    seen = set()            # container pairs already compared: shared parts (DAGs) once
     while work:
         a, b = work.pop()
         ka, kb = kind(a), kind(b)
+        if ka in SHARED and kb in SHARED:
+            key = (id(a), id(b))        # both stay alive (parts of the compared values): ids are stable
+            if key in seen:
+                continue                # its outcome is already decided by its first occurrence
+            seen.add(key)
         for k in (ka, kb):
             if k in NO_EQUALITY:
                 raise Fault("no_equality", f"{k}s have no equality")

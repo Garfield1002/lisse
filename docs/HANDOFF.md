@@ -11,7 +11,7 @@ staged plan.
   publish nothing**). Independent of Grovy: don't modify `~/dev/grovy`.
 * `lisse/`: the new implementation. **Stage 1 done** (commits `6be22e5`..; two review rounds fixed): canonical core (`spec/core.md`),
   explicit-stack evaluator (`machine.py`: tail calls, deep recursion, no fuel, generator natives), library
-  (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` is Twig's, unchanged).
+  (`stdlib.py`), desugaring of the Twig parser's output (`desugar.py`; the parser `syntax.py` started as Twig's: no library methods, types in expressions, `if/then/else`, `letrec`). **Stage 2 done**: types.
 * `twig/`, `js/twig.js`, `conformance/`, `docs/SPEC.md`, `docs/PORTABILITY.md`: Twig 2, frozen as reference. They are
   removed once `lisse/` covers them (stage 5).
 * Tests: `python3 -m unittest discover -s tests -t .` (Twig's 66 + Lisse's). `tests/test_lisse_fixtures.py` runs
@@ -20,12 +20,12 @@ staged plan.
 ## Next
 
 1. (Done) The user answered LISSE-REPORT.md §6: no library methods (`x.f(a)` reads field `f`; `x |> f(a)` is `f(x, a)`), fault messages not normative, directory renamed. Recorded in OPEN-QUESTIONS.md.
-2. Stage 2: type descriptors as values (`Int`, `List(T)`, record-shaped types, `Record`, `Union`, `Tag`, `Fn`,
-   `nominal`, `refine`, `Lazy`), `check`/`conforms` natives (the machine already calls them for parameter and return
-   contracts and `check` patterns), higher-order contracts, `sig` with dependent residual signatures, contracts at
-   `bind` time. The parser must accept type expressions in expression position (`List<Int>`, `Vector(n, T)` as an
-   annotation) and `if c then a else b`, `letrec ... and ...`.
-3. Then stages 3–7 as in the report.
+2. (Done) Stage 2, types as values (`spec/types.md`; `lisse/types.py`): commits `70bd0f6`, review fixes `9a76290`
+   and the second-pass fixes after it. Known and accepted: `@` on an `Fn`-wrapped function checks the bound value,
+   and each call checks it again (an `Fn`-typed one is wrapped twice); CPython GC slows ~100k-deep checks ~3×.
+3. Stage 3: dictionaries as ordinary values written in Lisse where possible (a prelude), `do` over any dictionary,
+   a user-defined State monad example, law tests (functor/monad laws over Option/Result/Known/List).
+4. Then stages 4–7 as in the report.
 
 ## Conventions the user asked for
 
