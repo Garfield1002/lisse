@@ -3,6 +3,7 @@
 import asyncio
 import os
 import posixpath
+import time
 import unittest
 
 import lisse
@@ -383,7 +384,7 @@ class Streams(World):
 
     def test_native_copy_and_lifetime(self):
         sink = []
-        src_end = ListReader([b"ab", b"cd"])
+        ends = []
 
         class Sink(Writer):
             def write(self, item):
@@ -395,7 +396,8 @@ class Streams(World):
 
         @p.effect(output="Any")
         def source(ctx):
-            return src_end
+            ends.append(ListReader([b"ab", b"cd"]))
+            return ends[-1]
 
         @p.effect(output="Any")
         def target(ctx):
@@ -403,9 +405,11 @@ class Streams(World):
         self.rt.register(p)
         n = self.go('do Extension { a <- pipe.source({}); b <- pipe.target({}); <- stream.copy(a, b) }')
         self.assertEqual((n, sink), (2, [b"ab", b"cd", "closed"]))      # raw bytes, never Lisse values
-        # a stream left open is closed when the execution ends; using it afterwards is refused
+        # a stream left open is closed when the execution ends (a fresh one: copy closed the first); using it
+        # afterwards is refused
         r = self.go('pipe.source({})')
-        self.assertTrue(src_end.closed)
+        self.assertEqual(len(ends), 2)
+        self.assertTrue(ends[1].closed)
         with self.assertRaises(Fault) as cm:
             self.rt.execute(self.rt.call(r["read"]), context=self.ctx)
         self.assertEqual(cm.exception.code, "closed")
@@ -509,10 +513,18 @@ class Async(World):
         self.assertNotIn("/public/late", self.tree)
 
     def test_tasks_end_with_the_execution(self):
-        self.arun('do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(0.05), _ => files.write({of: '
-                  'ref("File", "/public/late"), text: "x"}))); <- Extension.pure(1) }')
-        asyncio.run(asyncio.sleep(0.1))
-        self.assertNotIn("/public/late", self.tree)
+        late = []
+        p = Provider("org.example.logp", namespace="logp")
+        p.effect("write", input="{text: Str}", output="Null")(lambda ctx, text: late.append(text))
+        self.rt.register(p)
+        # an allowed write: only the end of the execution stops it, at once (not after the task's sleep)
+        t = time.time()
+        self.arun('do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(5), _ => logp.write({text: '
+                  '"late"}))); _ <- async.sleep(0.01); <- Extension.pure(1) }')
+        self.assertLess(time.time() - t, 2)
+        self.assertEqual(late, [])
+        self.arun('do Extension { t <- async.spawn(logp.write({text: "awaited"})); <- async.await(t.promise) }')
+        self.assertEqual(late, ["awaited"])
 
     def test_sync_execution_refuses_async(self):
         self.assertEqual(self.fault('async.spawn(Extension.pure(1))').code, "unsupported")
@@ -803,6 +815,76 @@ class Review2(World):
         v = self.go('do Extension { a <- sw.source({}); b <- sw.sink({}); <- attempt(stream.copy(a, b)) }')
         self.assertEqual(v.value["code"], "failed")
         self.assertIn("sink.close", events)
+
+
+class Review3(World):
+    """The review of the JavaScript port: scenarios no test covered (in both runtimes, tests/test_js_extension.py)."""
+
+    WRITE_LATER = ('async.spawn(Extension.flat_map(async.sleep(0.05), _ => files.write({of: ref("File", "/public/x"), '
+                   'text: "1"})))')
+
+    def arun(self, src, ctx=None):
+        return asyncio.run(self.rt.execute_async(self.rt.run(src), context=ctx or self.ctx))
+
+    def test_spawned_tasks_keep_the_restrictions(self):
+        v = self.arun('do Extension { t <- extension.restrict(auth.deny_all, async.spawn(files.read({of: ref("File", '
+                      '"/public/a.md")}))); <- attempt(async.await(t.promise)) }')
+        self.assertEqual((v.tag, v.value["code"]), ("err", "denied"))
+        self.assertEqual(self.log, [])
+
+    def test_a_scope_ends_when_a_fault_leaves_it(self):
+        v = self.arun('do Extension { r <- attempt(extension.sudo(do Extension { t <- ' + self.WRITE_LATER + '; '
+                      '_ <- files.read({of: ref("File", "/private/c.md")}); <- Extension.pure(t) })); '
+                      '_ <- async.sleep(0.15); <- Extension.pure(match r { ok(_) => "ok", err(e) => e.code }) }')
+        self.assertEqual(v, "denied")
+        self.assertNotIn("/public/x", self.tree)            # the task outlived the scope: not elevated
+
+    def test_a_scope_ends_when_its_computation_is_cancelled(self):
+        v = self.arun('do Extension { r <- async.race([extension.sudo(do Extension { t <- ' + self.WRITE_LATER + '; '
+                      '<- async.sleep(5) }), Extension.pure(2)]); _ <- async.sleep(0.15); <- Extension.pure(r) }')
+        self.assertEqual(v, 2)
+        self.assertNotIn("/public/x", self.tree)
+
+    def test_a_domain_operation_never_counts_ask_as_allowed(self):
+        ctx = self.rt.create_context("agent", 'r => if r.action == "content.read" && any(r.resources, x => '
+                                     'starts_with(x.ref, "/private/")) then auth.ask else auth.allow',
+                                     approve=lambda r: True)
+        v = self.rt.execute(self.rt.run('files.search({query: "research"})'), context=ctx)
+        self.assertEqual([r["title"] for r in v], ["/public/a.md"])
+        self.assertNotIn(("files.search.open", "/private/c.md"), self.log)
+        v = self.rt.execute(self.rt.run('extension.sudo(files.search({query: "research"}))'), context=ctx)
+        self.assertEqual([r["title"] for r in v], ["/private/c.md", "/public/a.md"])
+
+    def test_copy_is_decided_again_between_read_and_write(self):
+        got = []
+        rt, ctx = self.rt, self.ctx
+
+        class Src(Reader):
+            def __init__(self):
+                self.items = [b"a", b"b", b"c"]
+
+            def read(self):
+                x = self.items.pop(0) if self.items else END
+                if x == b"b":
+                    ctx.set_policy(rt.run("auth.deny_all"))      # revoked while the item is in flight
+                return x
+
+        class Sink(Writer):
+            def write(self, item):
+                got.append(item)
+        p = Provider("org.example.mid", namespace="mid")
+        p.effect("source", output="Any")(lambda c: Src())
+        p.effect("sink", output="Any")(lambda c: Sink())
+        rt.register(p)
+        src = 'do Extension { a <- mid.source({}); b <- mid.sink({}); <- stream.copy(a, b) }'
+        self.assertEqual(self.fault(src).code, "denied")
+        self.assertEqual(got, [b"a"])
+        got.clear()
+        ctx.set_policy(rt.run(POLICY))
+        with self.assertRaises(Fault) as cm:                     # the asynchronous copy too
+            self.arun(src)
+        self.assertEqual(cm.exception.code, "denied")
+        self.assertEqual(got, [b"a"])
 
 
 if __name__ == "__main__":

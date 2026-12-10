@@ -77,6 +77,7 @@
     try {
       if (typeof policy === "function") {                     // the administrator's JavaScript policy
         out = policy(request);
+        if (H.is_thenable(out)) out.then(undefined, () => {});    // a promise is no Decision: deny, never unhandled
         if (typeof out === "string" && Object.prototype.hasOwnProperty.call(RANK, out)) out = new Tagged(out);
       } else out = machine.call(policy, [request]);
     } catch (f) {
@@ -210,7 +211,7 @@
      #gap({from, to}), never skipped silently. A following reader waits for appended data instead of ending. */
   class RetainedLog {
     constructor(retain = 1 << 20) {
-      if (!Number.isInteger(retain) || retain < 1) throw new RangeError("retain is a positive integer (bytes)");
+      if (!Number.isSafeInteger(retain) || retain < 1) throw new RangeError("retain is a positive integer (bytes)");
       this.retain = retain;
       this.buf = new Uint8Array(0);
       this.start = 0;
@@ -275,7 +276,7 @@
   class _RetainedReader extends Reader {
     constructor(log, pos, follow, chunk) {
       super();
-      if (!Number.isInteger(pos) || pos < 0) throw new Fault("arg", "a retained stream's offset is a non-negative Int");
+      if (!Number.isSafeInteger(pos) || pos < 0) throw new Fault("arg", "a retained stream's offset is a non-negative Int");
       this.log = log;
       this.pos = pos;
       this.follow = follow;

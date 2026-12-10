@@ -80,8 +80,11 @@ whether `impl` is a generator function.
 Promise (Python: an awaitable), `execute` refuses one exactly where Python refuses an awaitable, and
 `execute_async` runs `async.spawn` tasks as Promise-driven loops (`hosting.js` `Task`). Cancelling a task rejects
 its current wait with `Cancelled` (Python's `CancelledError`) and calls the awaited value's `cancel()` if it has
-one, so anything that waits (sleep, cells, retained logs, joins) gives one. Python's `inspect.isawaitable` is
-`is_thenable`.
+one, so anything that waits (sleep, cells, retained logs, joins, copies) gives one; a task checks it was cancelled
+after every wait. Python's `inspect.isawaitable` is `is_thenable`. A promise a synchronous caller refuses (a
+policy's, a canonicalizer's, a pure native's) always gets a rejection handler: none may end the process. The
+embedder cancels `execute_async` with an `AbortSignal` (`{signal}`, the fourth argument); `poll` is never called
+while an execution waits (docs/PORTABILITY.md).
 
 **Faults.** `class Fault extends Error` with `code` and `message` (and the same subclasses/marks as Python:
 `Mismatch`, `lisse_own`). Only Faults leave the evaluator; a JS exception inside it is `internal`, like Python.

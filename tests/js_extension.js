@@ -296,18 +296,18 @@ S.streams = async () => {
   w.rt.register(simple("nums", "count", ctx => new ListReader(naturals(), log)));
   r.push(w.out("incremental"), log.length, w.out("concat"), w.out("state_ops"));
   const sink = [];
-  const src_end = new ListReader([enc("ab"), enc("cd")]);
+  const ends = [];
   class Sink extends Writer {
     write(item) { sink.push(item); }
 
     close() { sink.push("closed"); }
   }
-  const p = simple("pipe", "source", ctx => src_end);
+  const p = simple("pipe", "source", ctx => (ends.push(new ListReader([enc("ab"), enc("cd")])), ends[ends.length - 1]));
   p.effect("target", { output: ty("Any") }, ctx => new Sink());
   w.rt.register(p);
   r.push(w.out("copy"), show(sink));
   const rd = w.rt.execute(w.ev("pipe_source"), w.ctx);
-  r.push(src_end.closed, outcome(() => w.rt.execute(w.rt.call(rd.get("read")), w.ctx)));
+  r.push(ends.length, ends[ends.length - 1].closed, outcome(() => w.rt.execute(w.rt.call(rd.get("read")), w.ctx)));
   w.rt.register(simple("admin", "revoke", c => { w.ctx.set_policy(w.ev("revoke_reads")); return null; }, { output: "Null" }));
   r.push(w.out("revoke_stream"));
   w.ctx.set_policy(w.ev("policy"));
@@ -350,9 +350,11 @@ S.async_ops = async () => {
   for (const k of ["spawn_await", "all12", "race", "timeout", "spawn_fail", "spawn_cancel", "expired_task"])
     r.push(await w.aout(k));
   r.push("/public/late" in w.tree);
+  const late = [];
+  w.rt.register(simple("logp", "write", (ctx, a) => { late.push(a.get("text")); return null; }, { output: "Null", input: "{text: Str}" }));
+  const t = Date.now();
   r.push(await w.aout("orphan_task"));
-  await sleep(100);
-  r.push("/public/late" in w.tree, w.out("spawn_sync"));
+  r.push(Date.now() - t < 2000, late, w.out("spawn_sync"));
   return r;
 };
 
@@ -510,9 +512,162 @@ S.sdk_extras = async () => {
     outcome(() => w.ev("pure_bad")), show(w.ev("bytes_ops")), await w.aout("state_ops")];
 };
 
+S.review3_scopes = async () => {
+  const w = new W();
+  const r = [await w.aout("restrict_task"), w.logs(), await w.aout("fault_scope"), "/public/x" in w.tree,
+    await w.aout("cancel_scope"), "/public/x" in w.tree];
+  const ctx = w.rt.create_context("agent", w.ev("ask_private"), req => true);
+  w.log.length = 0;
+  r.push(w.out("search_direct", ctx), w.logs());
+  w.log.length = 0;
+  r.push(w.out("sudo_search_direct", ctx), w.logs());
+  return r;
+};
+
+S.review3_copy_midway = async () => {
+  const w = new W();
+  const got = [];
+  class Src extends Reader {
+    constructor() {
+      super();
+      this.items = ["a", "b", "c"];
+    }
+
+    read() {
+      const x = this.items.length ? this.items.shift() : END;
+      if (x === "b") w.ctx.set_policy(w.ev("deny_all"));
+      return x === END ? END : enc(x);
+    }
+  }
+  class Sink extends Writer {
+    write(item) { got.push(item); }
+  }
+  const p = simple("mid", "source", c => new Src());
+  p.effect("sink", { output: ty("Any") }, c => new Sink());
+  w.rt.register(p);
+  const r = [w.out("copy_mid"), show(got)];
+  got.length = 0;
+  w.ctx.set_policy(w.ev("policy"));
+  return r.concat([await w.aout("copy_mid"), show(got)]);
+};
+
+S.jsfix_close_both = async () => {
+  const w = new W();
+  const log = [];
+  class BSrc extends Reader {
+    read() { return END; }
+
+    async close() { await sleep(20); log.push("src.close done"); return null; }
+  }
+  class BSink extends Writer {
+    write() { return null; }
+
+    async close() { log.push("sink.close"); throw new Error("sink close"); }
+  }
+  const p = simple("bad", "source", ctx => new BSrc());
+  p.effect("sink", { output: ty("Any") }, ctx => new BSink());
+  w.rt.register(p);
+  const r = await w.aout("close_both");
+  await sleep(50);
+  return [r, log.sort()];
+};
+
+S.jsfix_async_callbacks = async () => {
+  const out = [];
+  for (const which of ["policy", "canon", "pure"]) {
+    const rt = new Runtime();
+    const p = new Provider("org.example.files", { namespace: "files" });
+    p.resource_type("File", { canonicalize: which === "canon" ? (async s => { throw new Error("canon backend down"); }) : (s => s) });
+    p.effect("read", { input: ty("{of: Ref<File>}"), output: ty("Str"), authorization: { action: "content.read", target: "of" } },
+      (ctx, a) => "data");
+    rt.register(p);
+    const u = new Provider("org.example.util", { namespace: "util" });
+    u.pure("count", { input: ty("{text: Str}"), output: ty("Int") }, async a => { throw new Error("pure failed"); });
+    rt.register(u);
+    const ctx = rt.create_context("agent", which === "policy" ? (async req => { throw new Error("policy db down"); }) : (req => "allow"));
+    if (which === "pure") out.push(outcome(() => rt.evaluate(AST.count_ab)));
+    else out.push(outcome(() => rt.execute(rt.evaluate(AST.read_a), ctx)));
+    await sleep(10);                  // an unhandled rejection would end the process here
+  }
+  return out;
+};
+
+S.jsfix_cancelled_tasks_stop = async () => {
+  const w = new W();
+  const r = [await w.aout("window_sudo"), w.logs()];
+  const w2 = new W();
+  const v = await w2.aout("window_sudo_order2");
+  r.push((v.value.$tag === "cancelled") === (w2.logs().length === 0));
+  const rt = new W().rt;
+  const writes = [];
+  class Src extends Reader {
+    async read() { await sleep(10); return enc("x"); }
+  }
+  class Sink extends Writer {
+    write(item) { writes.push(item); return null; }
+  }
+  const s = new Provider("org.example.slow", { namespace: "slow" });
+  s.effect("source", { output: ty("Any") }, ctx => new Src());
+  s.effect("sink", { output: ty("Any") }, ctx => new Sink());
+  s.effect("count", { output: ty("Int") }, ctx => writes.length);
+  rt.register(s);
+  const ctx = rt.create_context("agent", rt.evaluate(AST.allow_all));
+  r.push(await aoutcome(() => rt.execute_async(rt.evaluate(AST.pipe_timeout), ctx)));
+  return r;
+};
+
+S.jsfix_all_is_linear = async () => {
+  const w = new W();
+  const t = Date.now();
+  return [await w.aout("all_large"), Date.now() - t < 6000];
+};
+
+S.jsfix_late_results_closed = async () => {
+  const w = new W();
+  const log = [];
+  class Rd extends Reader {
+    read() { return END; }
+
+    close() { log.push("reader.close"); return null; }
+  }
+  w.rt.register(simple("slowopen", "open", async ctx => { await sleep(50); log.push("opened"); return new Rd(); }));
+  const v = await w.aout("late_open");
+  await sleep(200);
+  const count = x => log.filter(y => y === x).length;
+  return [v.value.$tag, count("opened") === count("reader.close")];
+};
+
+S.jsfix_offsets = async () => {
+  const w = new W();
+  const log = new RetainedLog(8);
+  log.append(enc("abc"));
+  w.rt.register(simple("logs", "tail", (ctx, a) => log.reader(a.get("offset"), false), { input: "{offset: Num}" }));
+  return ["offset_big", "offset_unsafe", "offset_neg", "offset_ok"].map(k => w.out(k));
+};
+
+S.jsfix_abort = async () => {
+  const w = new W();
+  const log = [];
+  w.rt.register(simple("logp", "write", (ctx, a) => { log.push(a.get("text")); return null; }, { output: "Null", input: "{text: Str}" }));
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 50);
+  let r;
+  try {
+    await w.rt.execute_async(w.ev("abortable"), w.ctx, null, { signal: ac.signal });
+    r = "finished";
+  } catch (e) {
+    if (!(e instanceof Fault)) throw e;
+    r = e.code;
+  }
+  await sleep(300);
+  return [r, log];
+};
+
 (async () => {
   const out = {};
+  const only = process.argv.slice(2);
   for (const [name, f] of Object.entries(S)) {
+    if (only.length && !only.includes(name)) continue;
     try {
       out[name] = await f();
     } catch (e) {

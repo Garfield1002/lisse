@@ -4,6 +4,7 @@ same providers (written in both: here and in tests/js_extension.js). Each scenar
 (values, fault codes, the providers' access logs) that must be identical. Skipped when node is missing."""
 
 import asyncio
+import gc
 import json
 import os
 import posixpath
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 import unittest
+import warnings
 
 import lisse
 from lisse import Fault
@@ -113,8 +115,8 @@ SOURCES = {
           r <- attempt(async.await(t.promise));
           <- Extension.pure(r)
         }''',
-    "orphan_task": 'do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(0.05), _ => files.write({of: '
-                   'ref("File", "/public/late"), text: "x"}))); <- Extension.pure(1) }',
+    "orphan_task": 'do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(5), _ => logp.write({text: '
+                   '"late"}))); _ <- async.sleep(0.01); <- Extension.pure(1) }',
     "spawn_sync": "async.spawn(Extension.pure(1))",
     "snap_map": 'do Extension { w <- sessions.state({of: ref("Session", "s")}); '
                 '<- watch.snapshot(watch.map(w, s => s == "running")) }',
@@ -153,13 +155,54 @@ SOURCES = {
                  'bytes.from_text("b")])), bytes.from_text("x") == bytes.from_text("x")]',
     "state_ops": "do Extension { r <- stream.of_list([1]); a <- r.read(); b <- r.read(); <- Extension.pure([a, b]) }",
 }
+WRITE_LATER = ('async.spawn(Extension.flat_map(async.sleep(0.05), _ => files.write({of: ref("File", "/public/x"), '
+               'text: "1"})))')
+SOURCES.update({
+    "ask_private": 'r => if r.action == "content.read" && any(r.resources, x => starts_with(x.ref, "/private/")) '
+                   'then auth.ask else auth.allow',
+    "search_direct": 'files.search({query: "research"})',
+    "sudo_search_direct": 'extension.sudo(files.search({query: "research"}))',
+    "restrict_task": 'do Extension { t <- extension.restrict(auth.deny_all, async.spawn(files.read({of: ref("File", '
+                     '"/public/a.md")}))); <- attempt(async.await(t.promise)) }',
+    "fault_scope": 'do Extension { r <- attempt(extension.sudo(do Extension { t <- ' + WRITE_LATER + '; '
+                   '_ <- files.read({of: ref("File", "/private/c.md")}); <- Extension.pure(t) })); '
+                   '_ <- async.sleep(0.15); <- Extension.pure(match r { ok(_) => "ok", err(e) => e.code }) }',
+    "cancel_scope": 'do Extension { r <- async.race([extension.sudo(do Extension { t <- ' + WRITE_LATER + '; '
+                    '<- async.sleep(5) }), Extension.pure(2)]); _ <- async.sleep(0.15); <- Extension.pure(r) }',
+    "copy_mid": "do Extension { a <- mid.source({}); b <- mid.sink({}); <- stream.copy(a, b) }",
+    "close_both": "do Extension { a <- bad.source({}); b <- bad.sink({}); <- attempt(stream.copy(a, b)) }",
+    "read_a": 'files.read({of: ref("File", "/a")})',
+    "count_ab": 'util.count("ab")',
+    "window_sudo": 'do Extension { c <- async.spawn(Extension.flat_map(async.sleep(0.05), _ => Extension.pure(1))); '
+                   'a <- async.spawn(extension.sudo(Extension.flat_map(async.sleep(0.01), _ => Extension.flat_map('
+                   'async.await(c.promise), _ => files.write({of: ref("File", "/public/x"), text: "1"}))))); '
+                   'm <- async.spawn(Extension.flat_map(async.await(c.promise), _ => a.cancel())); '
+                   '_ <- async.sleep(0.2); <- async.poll(a.promise) }',
+    "window_sudo_order2": 'do Extension { c <- async.spawn(Extension.flat_map(async.sleep(0.05), _ => '
+                          'Extension.pure(1))); m0 <- async.spawn(Extension.pure(0)); a <- async.spawn(extension.sudo('
+                          'Extension.flat_map(async.await(c.promise), _ => files.write({of: ref("File", "/public/x"), '
+                          'text: "1"})))); m <- async.spawn(Extension.flat_map(async.sleep(0.01), _ => '
+                          'Extension.flat_map(async.await(c.promise), _ => a.cancel()))); _ <- async.sleep(0.2); '
+                          '<- async.poll(a.promise) }',
+    "pipe_timeout": "do Extension { a <- slow.source({}); b <- slow.sink({}); r <- attempt(async.timeout("
+                    "stream.copy(a, b), 0.05)); n0 <- slow.count({}); _ <- async.sleep(0.3); n1 <- slow.count({}); "
+                    "<- Extension.pure([match r { ok(_) => \"ok\", err(e) => e.code }, n0 == n1]) }",
+    "all_large": "Extension.map(async.all(map(range(4000), i => async.sleep(i * 0.0001))), xs => len(xs))",
+    "late_open": "attempt(async.timeout(slowopen.open({}), 0.01))",
+    "offset_big": "do Extension { r <- logs.tail({offset: 1e300}); <- stream.collect(r) }",
+    "offset_unsafe": "do Extension { r <- logs.tail({offset: 9007199254740994}); <- stream.collect(r) }",
+    "offset_neg": "do Extension { r <- logs.tail({offset: 0 - 1}); <- stream.collect(r) }",
+    "offset_ok": "do Extension { r <- logs.tail({offset: 1}); <- stream.collect(r) }",
+    "abortable": 'do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(0.1), _ => logp.write({text: '
+                 '"task"}))); _ <- async.sleep(0.2); <- logp.write({text: "main"}) }',
+})
 for a in ("allow", "ask", "deny"):
     for b in ("allow", "ask", "deny"):
         SOURCES[f"x_{a}_{b}"] = f"auth.intersect(auth.{a}, auth.{b})"
 
 TYPE_SOURCES = ["{of: Ref<File>}", "Str", "{of: Ref<File>, text: Str}", "Null", "{query: Str}",
                 "List<{ref: Any, title: Str}>", "Any", "List<Any>", "{offset: Int, follow: Bool}", "{of: Ref<Session>}",
-                "{to: Any}", "{}", "{text: Str}", "Int"]
+                "{to: Any}", "{}", "{text: Str}", "Int", "{offset: Num}"]
 
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
 
@@ -366,7 +409,7 @@ def scenarios():
         w.rt.register(simple("nums", "count", lambda ctx: ListReader(range(10**9), log)))
         r += [w.out("incremental"), len(log), w.out("concat"), w.out("state_ops")]
         sink = []
-        src_end = ListReader([b"ab", b"cd"])
+        ends = []
 
         class Sink(Writer):
             def write(self, item):
@@ -374,12 +417,12 @@ def scenarios():
 
             def close(self):
                 sink.append("closed")
-        p = simple("pipe", "source", lambda ctx: src_end)
+        p = simple("pipe", "source", lambda ctx: ends.append(ListReader([b"ab", b"cd"])) or ends[-1])
         p.effect("target", output="Any")(lambda ctx: Sink())
         w.rt.register(p)
         r += [w.out("copy"), show(sink)]
         rd = w.rt.execute(w.ev("pipe_source"), context=w.ctx)
-        r += [src_end.closed, outcome(lambda: w.rt.execute(w.rt.call(rd["read"]), context=w.ctx))]
+        r += [len(ends), ends[-1].closed, outcome(lambda: w.rt.execute(w.rt.call(rd["read"]), context=w.ctx))]
 
         def revoke(c):
             w.ctx.set_policy(w.ev("revoke_reads"))
@@ -426,9 +469,11 @@ def scenarios():
         r = [w.aout(k) for k in ("spawn_await", "all12", "race", "timeout", "spawn_fail", "spawn_cancel",
                                  "expired_task")]
         r.append("/public/late" in w.tree)
+        late = []
+        w.rt.register(simple("logp", "write", lambda ctx, text: late.append(text), output="Null", input_="{text: Str}"))
+        t = time.time()
         r.append(w.aout("orphan_task"))
-        asyncio.run(asyncio.sleep(0.1))
-        return r + ["/public/late" in w.tree, w.out("spawn_sync")]
+        return r + [time.time() - t < 2, late, w.out("spawn_sync")]
 
     def watch_world(w, cell):
         p = Provider("org.example.sessions", namespace="sessions")
@@ -605,6 +650,184 @@ def scenarios():
         return [w.out("async_handler"), w.aout("async_handler"), outcome(lambda: w.ev("pure_count")),
                 outcome(lambda: w.ev("pure_bad")), show(w.ev("bytes_ops")), w.aout("state_ops")]
 
+    @sc
+    def review3_scopes():
+        w = W()
+        r = [w.aout("restrict_task"), w.logs(), w.aout("fault_scope"), "/public/x" in w.tree, w.aout("cancel_scope"),
+             "/public/x" in w.tree]
+        ctx = w.rt.create_context("agent", w.ev("ask_private"), approve=lambda req: True)
+        w.log.clear()
+        r += [w.out("search_direct", ctx), w.logs()]
+        w.log.clear()
+        return r + [w.out("sudo_search_direct", ctx), w.logs()]
+
+    @sc
+    def review3_copy_midway():
+        w = W()
+        got = []
+
+        class Src(Reader):
+            def __init__(self):
+                self.items = [b"a", b"b", b"c"]
+
+            def read(self):
+                x = self.items.pop(0) if self.items else END
+                if x == b"b":
+                    w.ctx.set_policy(w.ev("deny_all"))
+                return x
+
+        class Sink(Writer):
+            def write(self, item):
+                got.append(item)
+        p = simple("mid", "source", lambda c: Src())
+        p.effect("sink", output="Any")(lambda c: Sink())
+        w.rt.register(p)
+        r = [w.out("copy_mid"), show(got)]
+        got.clear()
+        w.ctx.set_policy(w.ev("policy"))
+        return r + [w.aout("copy_mid"), show(got)]                 # the asynchronous copy too
+
+    @sc
+    def jsfix_close_both():
+        w = W()
+        log = []
+
+        class BSrc(Reader):
+            def read(self):
+                return END
+
+            async def close(self):
+                await asyncio.sleep(0.02)
+                log.append("src.close done")
+
+        class BSink(Writer):
+            def write(self, item):
+                pass
+
+            async def close(self):
+                log.append("sink.close")
+                raise OSError("sink close")
+        p = simple("bad", "source", lambda ctx: BSrc())
+        p.effect("sink", output="Any")(lambda ctx: BSink())
+        w.rt.register(p)
+        r = w.aout("close_both")
+        return [r, sorted(log)]
+
+    @sc
+    def jsfix_async_callbacks():
+        out = []
+        for which in ("policy", "canon", "pure"):
+            rt = lisse.Runtime()
+
+            async def bad_canon(s):
+                raise OSError("canon backend down")
+            p = Provider("org.example.files", namespace="files")
+            p.resource_type("File", canonicalize=bad_canon if which == "canon" else (lambda s: s))
+            p.effect("read", input="{of: Ref<File>}", output="Str",
+                     authorization={"action": "content.read", "target": "of"})(lambda ctx, of: "data")
+            rt.register(p)
+            u = Provider("org.example.util", namespace="util")
+
+            async def cnt(text):
+                raise OSError("pure failed")
+            u.pure("count", input="{text: Str}", output="Int")(cnt)
+            rt.register(u)
+
+            async def pol(req):
+                raise OSError("policy db down")
+            ctx = rt.create_context("agent", pol if which == "policy" else (lambda r: "allow"))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)        # Python: the coroutines are never awaited
+                if which == "pure":
+                    out.append(outcome(lambda: rt.evaluate(ASTS["count_ab"])))
+                else:
+                    out.append(outcome(lambda: rt.execute(rt.evaluate(ASTS["read_a"]), context=ctx)))
+                gc.collect()
+        return out
+
+    @sc
+    def jsfix_cancelled_tasks_stop():
+        w = W()
+        r = [w.aout("window_sudo"), w.logs()]
+        w2 = W()
+        v = w2.aout("window_sudo_order2")
+        # two tasks woken by one event: either order is right, but a cancelled task never writes afterwards
+        r.append((v["value"]["$tag"] == "cancelled") == (w2.logs() == []))
+        rt = W().rt
+        writes = []
+
+        class Src(Reader):
+            async def read(self):
+                await asyncio.sleep(0.01)
+                return b"x"
+
+        class Sink(Writer):
+            def write(self, item):
+                writes.append(item)
+        s = Provider("org.example.slow", namespace="slow")
+        s.effect("source", output="Any")(lambda ctx: Src())
+        s.effect("sink", output="Any")(lambda ctx: Sink())
+        s.effect("count", output="Int")(lambda ctx: len(writes))
+        rt.register(s)
+        ctx = rt.create_context("agent", rt.evaluate(ASTS["allow_all"]))
+        r.append(asyncio.run(aoutcome(lambda: rt.execute_async(rt.evaluate(ASTS["pipe_timeout"]), context=ctx))))
+        return r
+
+    @sc
+    def jsfix_all_is_linear():
+        w = W()
+        t = time.time()
+        return [w.aout("all_large"), time.time() - t < 6]
+
+    @sc
+    def jsfix_late_results_closed():
+        w = W()
+        log = []
+
+        class Rd(Reader):
+            def read(self):
+                return END
+
+            def close(self):
+                log.append("reader.close")
+
+        async def op(ctx):
+            await asyncio.sleep(0.05)
+            log.append("opened")
+            return Rd()
+        w.rt.register(simple("slowopen", "open", op))
+
+        async def go():
+            v = await aoutcome(lambda: w.rt.execute_async(w.ev("late_open"), context=w.ctx))
+            await asyncio.sleep(0.2)
+            return v
+        v = asyncio.run(go())
+        return [v["value"]["$tag"], log.count("opened") == log.count("reader.close")]
+
+    @sc
+    def jsfix_offsets():
+        w = W()
+        log = lisse.RetainedLog(8)
+        log.append(b"abc")
+        w.rt.register(simple("logs", "tail", lambda ctx, offset: log.reader(offset, False), input_="{offset: Num}"))
+        return [w.out(k) for k in ("offset_big", "offset_unsafe", "offset_neg", "offset_ok")]
+
+    @sc
+    def jsfix_abort():
+        w = W()
+        log = []
+        w.rt.register(simple("logp", "write", lambda ctx, text: log.append(text), output="Null", input_="{text: Str}"))
+
+        async def go():
+            try:
+                await asyncio.wait_for(w.rt.execute_async(w.ev("abortable"), context=w.ctx), 0.05)
+                r = "finished"
+            except asyncio.TimeoutError:
+                r = "cancelled"
+            await asyncio.sleep(0.3)
+            return r
+        return [asyncio.run(go()), log]
+
     return S
 
 
@@ -626,9 +849,9 @@ def run_python():
     return strip_messages({name: json.loads(json.dumps(f())) for name, f in scenarios().items()})
 
 
-def run_js():
+def run_js(names=()):
     data = {"sources": ASTS, "types": encoded_types()}
-    p = subprocess.run([NODE, SCRIPT], input=lisse.dumps(data), capture_output=True, text=True, timeout=300,
+    p = subprocess.run([NODE, SCRIPT] + list(names), input=lisse.dumps(data), capture_output=True, text=True, timeout=300,
                        cwd=ROOT)
     if p.returncode != 0:
         raise AssertionError(p.stdout[-3000:] + p.stderr[-3000:])

@@ -45,7 +45,21 @@
       this.cancelled = false;
       this.finished = false;
       this._on_cancel = null;
+      this._on_finish = [];
       this.done = null;
+    }
+
+    /* f() once the task has finished (at once if it has). */
+    on_finish(f) {
+      if (this.finished) f();
+      else this._on_finish.push(f);
+    }
+
+    _finish() {
+      this.finished = true;
+      const fs = this._on_finish;
+      this._on_finish = [];
+      for (const f of fs) f();
     }
 
     cancel() {
@@ -70,6 +84,15 @@
         r.close();
       } catch (e) { /* abandoned */ }
     } else if (is_thenable(r)) r.then(undefined, () => {});
+  }
+
+  /* A promise a synchronous caller refuses (it can't wait): never leave its rejection unhandled. */
+  function _refuse(r) {
+    if (is_thenable(r)) {
+      try {
+        r.then(undefined, () => {});
+      } catch (e) { /* refused anyway */ }
+    }
   }
 
   /* await r inside task (or anywhere, task null): a cancellation of the task abandons the wait at once. */
@@ -426,7 +449,10 @@
       return n;
     };
 
-    let pending = null;
+    let pending = null, stopped = false;
+    const awake = () => {             // after every wait: a cancelled copy stops (nothing more is read or written)
+      if (stopped) throw new Cancelled();
+    };
     const step_async = async () => {
       let n = 0;
       while (true) {
@@ -437,6 +463,7 @@
           pending = x;
           x = await _provider_await("copy", x);
           pending = null;
+          awake();
         }
         if (x === END) break;
         check();
@@ -446,14 +473,24 @@
           pending = w;
           await _provider_await("copy", w);
           pending = null;
+          awake();
         }
         n += 1;
         await yield_loop();                     // let other tasks run between items
+        awake();
       }
-      for (const r of close_both()) if (is_thenable(r)) await _provider_await("close", r);
+      // both closes run at once: wait for both, so a failure of either is caught (never left unhandled), and give
+      // the first in order, as Python does
+      const settled = await Promise.allSettled(close_both().map(r => (is_thenable(r) ? _provider_await("close", r) : r)));
+      const bad = settled.find(x => x.status === "rejected");
+      if (bad !== undefined) throw bad.reason;
       return n;
     };
-    return ex.is_async ? cancellable(step_async(), () => _abandon(pending)) : step_sync();
+    if (!ex.is_async) return step_sync();
+    return cancellable(step_async(), () => {
+      stopped = true;
+      _abandon(pending);
+    });
   });
 
   // watches -----------------------------------------------------------------------------------------------------
@@ -554,10 +591,17 @@
     if (!ps.length) throw new Fault("arg", "async.race: no computations");
     _need_async(ex, "async.race");
     return cancellable((async () => {
-      while (!ps.some(p => p.outcome !== null)) await Promise.race(ps.map(p => p.task.done));
+      if (!ps.some(p => p.outcome !== null)) await _first_finish(ps);
       return ps.findIndex(p => p.outcome !== null);
     })(), () => _cancel_all(ps));
   });
+
+  /* A promise resolved when the first of ps's tasks finishes (one listener per task: linear). */
+  function _first_finish(ps) {
+    return new Promise(resolve => {
+      for (const p of ps) p.task.on_finish(resolve);
+    });
+  }
 
   function _cancel_all(ps) {
     for (const p of ps) {
@@ -574,11 +618,18 @@
     _need_async(ex, "async.all");
     const failed = () => ps.find(p => p.outcome !== null && p.outcome[0] !== "ok");
     return cancellable((async () => {        // cancelled itself (a timeout, a race): its tasks end with it
-      let pending = ps.filter(p => p.outcome === null);
-      while (pending.length) {
-        if (failed() !== undefined) break;
-        await Promise.race(pending.map(p => p.task.done));
-        pending = ps.filter(p => p.outcome === null);
+      const pending = ps.filter(p => p.outcome === null);
+      if (pending.length && failed() === undefined) {
+        // wake once all have finished, or at the first that didn't succeed (one listener per task: linear)
+        await new Promise(resolve => {
+          let left = pending.length;
+          for (const p of pending) {
+            p.task.on_finish(() => {
+              left -= 1;
+              if (left === 0 || p.outcome === null || p.outcome[0] !== "ok") resolve();
+            });
+          }
+        });
       }
       const f = failed();
       if (f !== undefined) {
@@ -895,6 +946,7 @@
       let out;
       try {
         out = canon(ref.ref);
+        _refuse(out);                 // a promise is no canonical id (refused below), and never left unhandled
       } catch (e) {
         throw new Fault("denied", `the reference ${quote(ref.ref)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
       }
@@ -956,11 +1008,25 @@
 
     /* execute, awaiting asynchronous handlers and operations (tasks spawned by the computation run concurrently;
        all of them end with the execution). */
-    async execute_async(plan, context = null, max_effects = null) {
+    async execute_async(plan, context = null, max_effects = null, { signal = null } = {}) {
       const ex = this._execution(context, max_effects, true);
+      // the embedder's cancellation (Python: cancelling the coroutine): signal.abort() stops the execution where it
+      // waits, and ends it with its tasks and handles; the promise rejects with the fault cancelled
+      let main = null, on_abort = null;
+      if (signal !== null && signal !== undefined) {
+        main = new Task();
+        on_abort = () => main.cancel();
+        if (signal.aborted) main.cancel();
+        else signal.addEventListener("abort", on_abort, { once: true });
+      }
       try {
-        return to_host(await this._drive_async(steps(this.machine, plan), ex), this.poll);
+        if (main !== null && main.cancelled) throw new Cancelled();
+        return to_host(await this._drive_async(steps(this.machine, plan), ex, main), this.poll);
+      } catch (e) {
+        if (e instanceof Cancelled) throw new Fault("cancelled", "the execution was aborted by the embedder");
+        throw e;
       } finally {
+        if (on_abort !== null) signal.removeEventListener("abort", on_abort);
         this._end(ex);
         const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
         if (pending.length) await Promise.allSettled(pending);
@@ -1001,14 +1067,14 @@
         await null;                     // started on a later turn, as asyncio's create_task does
         try {
           if (task.cancelled) throw new Cancelled();
-          const v = await this._drive_async(steps(this.machine, m, state), ex, task);
-          p.settle(["ok", v]);
+          // settled in the step that finishes it (as an asyncio task is): a cancel can't come in between
+          await this._drive_async(steps(this.machine, m, state), ex, task, v => p.settle(["ok", v]));
         } catch (f) {
           if (f instanceof Fault) p.settle(["err", f]);
           else if (f instanceof Cancelled) p.settle(["cancelled"]);
           else p.settle(["err", L.runtime._internal(f)]);
         } finally {
-          task.finished = true;
+          task._finish();
         }
       })();
       return p;
@@ -1039,18 +1105,24 @@
       }
     }
 
-    async _drive_async(gen, ex, task = null) {
+    async _drive_async(gen, ex, task = null, settle = null) {
       const { _advance, _Done, _internal } = L.runtime;
       let send = null, thr = null;
       try {
         while (true) {
           const req = _advance(gen, send, thr);
-          if (req instanceof _Done) return req.value;
+          if (req instanceof _Done) {
+            if (settle !== null) settle(req.value);
+            return req.value;
+          }
           send = thr = null;
           try {
             try {
               let r = req instanceof Approval ? this._approve(req, ex) : this._request(req, ex);
-              if (is_thenable(r)) r = await _wait(task, r);
+              if (is_thenable(r)) {
+                r = await _wait(task, r);
+                if (task !== null && task.cancelled) throw new Cancelled();    // cancelled while it resumed
+              }
               send = r;
             } catch (e) {
               if (e instanceof Fault || e instanceof Cancelled) throw e;
@@ -1166,6 +1238,10 @@
             if (e instanceof Fault) throw host_fault(e);
             throw new Fault("failed", `${name} failed: ${_exname(e)}: ${_exmsg(e)}`);
           }
+          if (ex.done) {             // the execution ended while the provider worked: nothing adopts the result
+            _discard(v);
+            throw new Fault("cancelled", "the execution has ended");
+          }
           return this._result(cmd, v, live);
         })(), () => _abandon(r));
       }
@@ -1190,6 +1266,15 @@
     }
   }
 
+  /* Close a provider's live result nobody will own (a stream end), whatever its close does. */
+  function _discard(v) {
+    if (v instanceof Reader || v instanceof Writer) {
+      try {
+        _refuse(v.close());
+      } catch (e) { /* discarded anyway */ }
+    }
+  }
+
   function _never(call) {
     throw new Fault("internal", "a provider's operation is run by the runtime, not through the Host");
   }
@@ -1210,6 +1295,7 @@
       let out;
       try {
         out = fn(host_args);
+        _refuse(out);                 // a promise isn't data (the fault contract below), never left unhandled
       } catch (ex) {
         if (ex instanceof Fault) throw ex;
         throw new Fault("failed", `${name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
