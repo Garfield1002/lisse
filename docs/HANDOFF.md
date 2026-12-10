@@ -1,4 +1,4 @@
-# Handoff (2026-12-10, Lisse)
+# Handoff (2026-12-10, Lisse; this copy is the `extension` branch's)
 
 Twig 2 has been renamed **Lisse** and is being rebuilt against the user's "Lisse — Language Design and
 Implementation Specification" (not stored in the repo; its section numbers are §n in the docs). Start with
@@ -47,6 +47,9 @@ staged plan.
    All eight steps built: spec/extension.md (with its deviations, §10), docs/PROTOCOL.md, docs/GROVY-PROPOSAL.md,
    tests/test_extension.py, test_providers.py (needs cargo), test_demo.py. Decisions E1–E9 in OPEN-QUESTIONS.md.
    Not done: the extension library in JavaScript; protocol cancellation; Stream/Watch type constructors.
+   Reviewed twice by fresh agents (`73682b4`: ten fixes; `009f854`: seven more, mostly the provider protocol's
+   callbacks), each fix with a regression test that fails on the code before it. Stage 5 had two review rounds too
+   (`0f288d3`, `eae6f4b`, `55cad63`, then `77f95d7`), merged into main.
 
 ## Conventions the user asked for
 
