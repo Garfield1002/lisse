@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The extension environment — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html" class=here>Extensions</a><a href="example.html">Example</a><a href="python.html">Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<main>
+<h1 id="the-extension-environment">The extension environment</h1>
+<p>The <a href="quickstart.html">quickstart</a> covered the language: pure computation. This page is about what a program can <em>do</em>: call your application's operations, under rules you set.</p>
+<p>There are four roles:</p>
+<ul><li><strong>Providers</strong> expose operations: a notes app, a git plugin, a mail client. A provider is ordinary code in Python, JavaScript or Rust that registers operations with Lisse types.</li><li><strong>Programs</strong> compose those operations. Calling an operation in Lisse doesn't run it; it builds an <strong>Extension</strong>, a description of work to do.</li><li><strong>The host</strong> (your application) registers providers, creates a <strong>context</strong> for each user or client, and executes programs in a context.</li><li><strong>Policies</strong> decide each actual call: allow, ask or deny.</li></ul>
+<h2 id="a-first-provider">A first provider</h2>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+notes = {<span class="s">&quot;a&quot;</span>: <span class="s">&quot;Q3 budget&quot;</span>, <span class="s">&quot;b&quot;</span>: <span class="s">&quot;Pizza dough&quot;</span>}
+
+app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
+app.resource_type(<span class="s">&quot;Note&quot;</span>)
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> read(ctx, of):
+    <span class="k">return</span> notes[of.ref]
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;, text: Str}&quot;</span>, output=<span class="s">&quot;Null&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;write&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> write(ctx, of, text):
+    notes[of.ref] = text
+
+rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)
+alice = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&#x27;r =&gt; if r.action == &quot;read&quot; then auth.allow else auth.deny&#x27;</span>)
+
+m = rt.run(<span class="s">&#x27;notes.read({of: ref(&quot;Note&quot;, &quot;a&quot;)}) |&gt; extension.map(upper)&#x27;</span>)     <span class="c"># builds; runs nothing</span>
+print(lisse.show(rt.execute(m, context=alice)))                              <span class="c"># -&gt; &quot;Q3 BUDGET&quot;</span>
+
+<span class="k">try</span>:
+    rt.execute(rt.run(<span class="s">&#x27;notes.write({of: ref(&quot;Note&quot;, &quot;a&quot;), text: &quot;gone&quot;})&#x27;</span>), context=alice)
+<span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
+    print(f.code, <span class="s">&quot;/&quot;</span>, notes[<span class="s">&quot;a&quot;</span>])                                           <span class="c"># -&gt; denied / Q3 budget</span></code></pre>
+<p>What happened:</p>
+<ul><li><code>rt.run(...)</code> evaluated the program. The result <code>m</code> is an Extension; nothing has been read yet.</li><li><code>rt.execute(m, context=alice)</code> ran it. Before calling <code>read</code>, the runtime built a <strong>request</strong> and asked alice's policy, which allowed it.</li><li>The write was denied by the policy, so <code>write</code> never ran: the note is unchanged.</li></ul>
+<p>The policy is a Lisse function, given as source text or as a function value. It can also be a Python function of the request returning <code>&quot;allow&quot;</code>, <code>&quot;ask&quot;</code> or <code>&quot;deny&quot;</code> (anything else is deny).</p>
+<h2 id="composing-operations">Composing operations</h2>
+<p>Extensions compose like other computations. <code>do Extension { ... }</code> runs steps in order, each one able to use the previous results:</p>
+<pre class="code lisse"><code><span class="k">do</span> <span class="y">Extension</span> {
+  text &lt;- notes.read({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;a&quot;</span>)});
+  _ &lt;- notes.write({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;b&quot;</span>), text: upper(text)});
+  &lt;- <span class="y">Extension</span>.pure(len(text))
+}</code></pre>
+<p>The <code>extension</code> module has the usual operations: <code>extension.pure(x)</code>, <code>extension.map(m, f)</code>, <code>extension.flat_map(m, f)</code>, <code>extension.sequence(ms)</code>, and <code>traverse(xs, f, Extension)</code> runs <code>f</code> on every item. <code>attempt(m)</code> turns a failure into a value (<code>ok(x)</code> or <code>err({code, message})</code>) instead of stopping.</p>
+<p>Building an Extension does nothing, so a host can look at one before running it: <code>rt.inspect(m)</code> lists the operations it will call first, and says whether later steps depend on results (<code>dynamic</code>). A program can also be encoded as JSON (<code>rt.encode(m)</code>) and sent elsewhere; the encoding contains no authority, so whoever runs it decides again.</p>
+<h2 id="policies">Policies</h2>
+<p>For every actual call the runtime builds a request:</p>
+<pre class="code lisse"><code>{principal, operation, provider, action, args, resources: [<span class="y">Ref</span>...], elevated: <span class="y">Bool</span>}</code></pre>
+<p><code>action</code> and <code>resources</code> come from the operation's declaration (<code>authorization={&quot;action&quot;: &quot;read&quot;, &quot;target&quot;: &quot;of&quot;}</code>). <code>resources</code> are <strong>canonical</strong>: the provider of the resource type normalizes them first, so <code>ref(&quot;File&quot;, &quot;/public/../private&quot;)</code> reaches the policy as <code>/private</code>.</p>
+<p>A policy returns <code>auth.allow</code>, <code>auth.ask</code> or <code>auth.deny</code>. Anything else, or a failure inside the policy, counts as deny. The <code>auth</code> module has helpers: <code>auth.allow_all</code>, <code>auth.deny_all</code>, <code>auth.both(p, q)</code>, <code>auth.all_of([p, ...])</code>, <code>auth.when(pred, d)</code>, <code>auth.rules([[pred, d], ...])</code>, <code>auth.on_resources(pred)</code>.</p>
+<pre class="code lisse"><code><span class="k">let</span> client = auth.rules([
+  [r =&gt; r.action == <span class="s">&quot;notes.delete&quot;</span>, auth.deny],
+  [r =&gt; r.action == <span class="s">&quot;notes.tag&quot;</span>, auth.ask],
+  [_ =&gt; <span class="k">true</span>, auth.allow]
+]);</code></pre>
+<p>Revoking is <code>context.set_policy(new_policy)</code>: it applies from the next call, including calls a running program hasn't made yet.</p>
+<h3 id="restrict">Restrict</h3>
+<p>A program can narrow its own authority: <code>extension.restrict(policy, m)</code> runs <code>m</code> with <code>policy</code> added. Decisions combine by <strong>intersection</strong>: deny wins over ask, ask over allow. Restriction can only remove authority, never add it.</p>
+<pre class="code lisse"><code><span class="c">// run a plugin&#x27;s computation read-only, whatever the context allows</span>
+extension.restrict(r =&gt; <span class="k">if</span> r.action == <span class="s">&quot;read&quot;</span> <span class="k">then</span> auth.allow <span class="k">else</span> auth.deny, plugin_task)</code></pre>
+<h3 id="ask-and-sudo">Ask and sudo</h3>
+<p><code>ask</code> means "allowed, with the user's approval". Outside an approved scope it is refused. <code>extension.sudo(m)</code> asks the context's <code>approve</code> hook once, showing what <code>m</code> will do; if approved, every <code>ask</code> inside <code>m</code> is allowed, including calls built later from results. <code>deny</code> stays denied. The scope ends when <code>m</code> ends, succeeds or fails; nothing started inside (a task, a stream, a function returned) keeps it.</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+notes = {<span class="s">&quot;a&quot;</span>: <span class="s">&quot;Q3 budget&quot;</span>, <span class="s">&quot;b&quot;</span>: <span class="s">&quot;Pizza dough&quot;</span>}
+app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
+app.resource_type(<span class="s">&quot;Note&quot;</span>)
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;, text: Str}&quot;</span>, output=<span class="s">&quot;Null&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;write&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> write(ctx, of, text):
+    notes[of.ref] = text
+
+<span class="k">def</span> approve(request):              <span class="c"># your UI: show the user request[&quot;effects&quot;] and ask</span>
+    print(<span class="s">&quot;approve?&quot;</span>, [e[<span class="s">&quot;cmd&quot;</span>] <span class="k">for</span> e <span class="k">in</span> request[<span class="s">&quot;effects&quot;</span>][<span class="s">&quot;known&quot;</span>]])
+    <span class="k">return</span> <span class="k">True</span>
+
+rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)
+alice = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&#x27;r =&gt; if r.action == &quot;write&quot; then auth.ask else auth.allow&#x27;</span>, approve=approve)
+
+both = <span class="s">&#x27;&#x27;</span>&#x27;extension.sudo(do <span class="y">Extension</span> {
+  _ &lt;- notes.write({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;a&quot;</span>), text: <span class="s">&quot;Q4 budget&quot;</span>});
+  &lt;- notes.write({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;b&quot;</span>), text: <span class="s">&quot;Pizza&quot;</span>})
+})<span class="s">&#x27;&#x27;</span>&#x27;
+rt.execute(rt.run(both), context=alice)          <span class="c"># -&gt; approve? [&#x27;notes.write&#x27;]</span>
+print(notes)                                     <span class="c"># -&gt; {&#x27;a&#x27;: &#x27;Q4 budget&#x27;, &#x27;b&#x27;: &#x27;Pizza&#x27;}</span></code></pre>
+<p>The approval lists the first write only: the second depends on the first one's result, so it isn't known before running (<code>request[&quot;effects&quot;][&quot;dynamic&quot;]</code> is true). One approval covers both.</p>
+<h2 id="resources">Resources</h2>
+<p><code>ref(type, id)</code> names a resource: <code>ref(&quot;Note&quot;, &quot;a&quot;)</code>, <code>ref(&quot;File&quot;, &quot;/home/report.pdf&quot;)</code>. A reference is data and proves nothing: anyone can write one. The provider that declares a resource type canonicalizes its references (<code>provider.resource_type(&quot;File&quot;, canonicalize=f)</code>), and the policy decides on the canonical form. Canonicalizing comes first, even for a call the policy then refuses, so it must be cheap and change nothing.</p>
+<p>An operation either <strong>targets</strong> resources (<code>authorization={&quot;target&quot;: &quot;of&quot;}</code>: the request carries them, the policy decides on them) or works over a <strong>domain</strong> (<code>domain=True</code>, like a search). A domain operation must only touch what the caller may see: it asks <code>ctx.allows(action, ref)</code> for each resource <em>before</em> opening it, so nothing forbidden is read, counted or ranked.</p>
+<pre class="code python"><code>@app.effect(input=<span class="s">&quot;{query: Str}&quot;</span>, output=<span class="s">&quot;List&lt;Ref&lt;Note&gt;&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>}, domain=<span class="k">True</span>)
+<span class="k">def</span> search(ctx, query):
+    <span class="k">return</span> [lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i) <span class="k">for</span> i <span class="k">in</span> notes
+            <span class="k">if</span> ctx.allows(<span class="s">&quot;read&quot;</span>, lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i)) <span class="k">and</span> query <span class="k">in</span> notes[i]]</code></pre>
+<h2 id="interfaces-write-it-once">Interfaces: write it once</h2>
+<p>An <strong>interface</strong> is a named set of operations, like <code>tags:Taggable</code> with <code>find({tag})</code>, <code>tags({of})</code> and <code>add({of, tag})</code>. Any provider can implement any interface for any resource type, its own or someone else's:</p>
+<pre class="code python"><code>notes_app.implements(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;tags:Taggable&quot;</span>, {<span class="s">&quot;find&quot;</span>: <span class="s">&quot;find&quot;</span>, <span class="s">&quot;tags&quot;</span>: <span class="s">&quot;tags&quot;</span>, <span class="s">&quot;add&quot;</span>: <span class="s">&quot;tag&quot;</span>})
+git_plugin.implements(<span class="s">&quot;Commit&quot;</span>, <span class="s">&quot;tags:Taggable&quot;</span>, {<span class="s">&quot;find&quot;</span>: <span class="s">&quot;find&quot;</span>, <span class="s">&quot;tags&quot;</span>: <span class="s">&quot;tags&quot;</span>, <span class="s">&quot;add&quot;</span>: <span class="s">&quot;add&quot;</span>})</code></pre>
+<p>Generic code then works with every implementation, without naming any:</p>
+<pre class="code lisse"><code><span class="k">let</span> search_tags = tag =&gt; <span class="k">do</span> <span class="y">Extension</span> {
+  taggables &lt;- interfaces.discover(<span class="s">&quot;tags:Taggable&quot;</span>, {tag: tag});
+  found &lt;- traverse(taggables, t =&gt; t.find({tag: tag}), <span class="y">Extension</span>);
+  &lt;- <span class="y">Extension</span>.pure(flat_map(found, refs =&gt; refs))
+};</code></pre>
+<ul><li><code>interfaces.discover(I, args)</code> gives the implementations whose operations that take <code>args</code> the context allows (here <code>find</code>; <code>tags</code> and <code>add</code> need a target, so they aren't judged). It never asks for elevation, and each call is still decided again.</li><li><code>interfaces.resolve(I, ref)</code> gives the one implementation for a reference's type, with the reference already filled in: <code>d &lt;- interfaces.resolve(&quot;std.content:Readable&quot;, r); text &lt;- d.get()</code>. If two providers implement it, the host picks one with <code>rt.prefer(...)</code>; registration order never decides.</li></ul>
+<h3 id="the-tags-story">The tags story</h3>
+<p>[<code>examples/notes</code>](../examples/notes/run.py) runs this, with the providers instrumented:</p>
+<ol><li>A notes app implements <code>tags:Taggable</code>. <code>search_tags(&quot;finance&quot;)</code> finds two notes.</li><li>A git plugin is registered, written by someone else, implementing the same interface with git's own tags. Nothing else changes: the same <code>search_tags(&quot;finance&quot;)</code> now also returns the tagged commit.</li><li>Under a policy that allows only the notes app, <code>search_tags</code> returns only notes, and the git plugin's log shows that git never ran: discovery skipped it, it wasn't called and filtered.</li></ol>
+<pre class="code sh"><code><span class="k">python3</span> examples/notes/run.py</code></pre>
+<h2 id="time-streams-and-live-values">Time, streams and live values</h2>
+<p>These need <code>await rt.execute_async(m, context=...)</code>:</p>
+<ul><li><code>async.spawn(m)</code> starts a task; <code>async.await(p)</code>, <code>async.poll(p)</code>, <code>async.cancel(task)</code>, <code>async.all(ms)</code>, <code>async.race(ms)</code>, <code>async.timeout(m, seconds)</code>, <code>async.sleep(s)</code>. Tasks end with the execution and keep its restrictions: a task can't outlive a <code>sudo</code>.</li><li><strong>Streams</strong>: a provider returns a reader or writer; <code>stream.map</code>, <code>filter</code>, <code>take</code>, <code>concat</code>, <code>collect</code> and <code>copy</code> work item by item, so a large file is never loaded whole. Interfaces <code>stream.Replayable</code>, <code>stream.Seekable</code> and <code>stream.Retained</code> (logs with offsets and reported gaps) say what else a stream can do.</li><li><strong>Watches</strong>: a provider publishes a changing value (a <code>Cell</code>); a program reads <code>watch.snapshot(w)</code> and waits with <code>watch.next(w, revision)</code>. <code>Known</code> values (<code>unknown(reason)</code>) say when information is unavailable.</li></ul>
+<p>Every read, write and delivery is decided again, so revoking a policy stops a stream or a watch at once.</p>
+<h2 id="where-this-is-specified">Where this is specified</h2>
+<p><a href="https://github.com/Garfield1002/lisse/blob/main/spec/extension.md">spec/extension.md</a> has the exact rules, including what is not done yet (§10), and <a href="https://github.com/Garfield1002/lisse/blob/main/docs/PROTOCOL.md">docs/PROTOCOL.md</a> the protocol for providers in other processes.</p>
+</main>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

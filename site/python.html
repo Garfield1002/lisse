@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html" class=here>Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<main>
+<h1 id="lisse-in-python">Lisse in Python</h1>
+<p>Standard library only; tested with Python 3.13.</p>
+<pre class="code sh"><code><span class="k">pip</span> install <span class="k">git</span>+https://github.com/<span class="y">Garfield1002</span>/lisse</code></pre>
+<p>Or copy the <code>lisse/</code> folder into your project.</p>
+<h2 id="evaluate">Evaluate</h2>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+total = rt.run(<span class="s">&quot;items =&gt; items |&gt; map(_.price * _.qty) |&gt; sum&quot;</span>)      <span class="c"># a Lisse function, as a value</span>
+print(rt.call(total, [{<span class="s">&quot;price&quot;</span>: <span class="n">2.5</span>, <span class="s">&quot;qty&quot;</span>: <span class="n">4</span>}, {<span class="s">&quot;price&quot;</span>: <span class="n">1</span>, <span class="s">&quot;qty&quot;</span>: <span class="n">3</span>}]))   <span class="c"># -&gt; 13</span>
+print(rt.run(<span class="s">&quot;rate * 100&quot;</span>, values={<span class="s">&quot;rate&quot;</span>: <span class="n">0.2</span>}))                       <span class="c"># -&gt; 20</span>
+print(lisse.show(rt.run(<span class="s">&quot;{a: [1, some(2)], b: #done}&quot;</span>)))               <span class="c"># -&gt; {a: [1, some(2)], b: #done}</span></code></pre>
+<ul><li><code>rt.run(source, values=None)</code> parses and evaluates. <code>values</code> adds names the program can use.</li><li><code>rt.parse(source)</code> gives the canonical AST (plain JSON data); <code>rt.evaluate(ast, values=None)</code> evaluates one.</li><li><code>rt.call(fn, *args)</code> calls a Lisse function value.</li><li><code>lisse.show(value)</code> writes a value as Lisse source.</li></ul>
+<h3 id="values">Values</h3>
+<table><thead><tr><th>Lisse</th><th>Python</th></tr></thead><tbody><tr><td><code>null</code>, <code>true</code>, numbers, strings</td><td><code>None</code>, <code>True</code>, <code>int</code> / <code>float</code>, <code>str</code></td></tr><tr><td>lists, records</td><td><code>list</code>, <code>dict</code></td></tr><tr><td><code>#t</code>, <code>#t(v)</code>, <code>some(v)</code>, <code>none</code>, <code>ok(v)</code>, ...</td><td><code>lisse.values.Tagged</code> (<code>.tag</code>, <code>.value</code>)</td></tr><tr><td><code>ref(type, id)</code></td><td><code>lisse.RefValue</code> (<code>.type</code>, <code>.ref</code>)</td></tr><tr><td>bytes</td><td><code>lisse.Bytes</code></td></tr><tr><td>functions, types, extensions</td><td>opaque values: pass them back to <code>rt.call</code>, <code>rt.execute</code>, ...</td></tr></tbody></table>
+<p>Values you pass in are checked and copied; values you get out are yours.</p>
+<h3 id="errors">Errors</h3>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+<span class="k">try</span>:
+    rt.run(<span class="s">&quot;1 +&quot;</span>)
+<span class="k">except</span> lisse.<span class="y">ParseError</span> <span class="k">as</span> e:
+    print(e.line, e.col, e.message)            <span class="c"># -&gt; 1 4 unexpected end of input</span>
+<span class="k">try</span>:
+    rt.run(<span class="s">&quot;check(-1, refine(Int, n =&gt; n &gt;= 0))&quot;</span>)
+<span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
+    print(f.code)                              <span class="c"># -&gt; contract</span></code></pre>
+<p>A <code>lisse.Fault</code> has a <code>code</code> (<code>div_zero</code>, <code>contract</code>, <code>denied</code>, <code>cancelled</code>, ...) and a <code>message</code>.</p>
+<h3 id="limits">Limits</h3>
+<p>Lisse has no built-in step limit. Pass <code>poll</code> to stop long computations: it's called regularly and may raise <code>lisse.Fault(&quot;cancelled&quot;, ...)</code>. <code>execute(..., max_effects=n)</code> caps the number of operations one execution calls.</p>
+<pre class="code python"><code>deadline = time.monotonic() + <span class="n">2</span>
+
+<span class="k">def</span> poll():
+    <span class="k">if</span> time.monotonic() &gt; deadline:
+        <span class="k">raise</span> lisse.<span class="y">Fault</span>(<span class="s">&quot;cancelled&quot;</span>, <span class="s">&quot;took too long&quot;</span>)
+
+rt = lisse.<span class="y">Runtime</span>(poll=poll)</code></pre>
+<h2 id="modules">Modules</h2>
+<p>A module is a file of <code>let</code> declarations; programs use it by name.</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+rt = lisse.<span class="y">Runtime</span>(modules=lisse.<span class="y">DictLoader</span>({<span class="s">&quot;pricing&quot;</span>: <span class="s">&quot;let vat = 0.2; let gross = n =&gt; n * (1 + vat);&quot;</span>}))
+print(rt.run(<span class="s">&quot;pricing.gross(100)&quot;</span>))           <span class="c"># -&gt; 120</span></code></pre>
+<p><code>lisse.DirectoryLoader(path)</code> reads <code>name.lis</code> files (<code>a.b</code> is <code>a/b.lis</code>). Modules are pure: loading one never performs an effect.</p>
+<h2 id="providers">Providers</h2>
+<p>A provider groups your operations under a namespace.</p>
+<pre class="code python"><code>app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
+app.resource_type(<span class="s">&quot;Note&quot;</span>, canonicalize=<span class="k">lambda</span> id: id.strip().lower())
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>,
+            authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> read(ctx, of):                 <span class="c"># ctx: the trusted execution context; of: a lisse.RefValue</span>
+    <span class="k">return</span> load(of.ref)
+
+@app.effect(input=<span class="s">&quot;{query: Str}&quot;</span>, output=<span class="s">&quot;List&lt;Ref&lt;Note&gt;&gt;&quot;</span>,
+            authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>}, domain=<span class="k">True</span>)
+<span class="k">def</span> search(ctx, query):            <span class="c"># a domain operation: open only what ctx.allows</span>
+    <span class="k">return</span> [lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i) <span class="k">for</span> i <span class="k">in</span> all_ids()
+            <span class="k">if</span> ctx.allows(<span class="s">&quot;notes.read&quot;</span>, lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i)) <span class="k">and</span> query <span class="k">in</span> load(i)]
+
+app.implements(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;std.content:Readable&quot;</span>, {<span class="s">&quot;get&quot;</span>: <span class="s">&quot;read&quot;</span>})</code></pre>
+<ul><li><code>@app.effect(name=None, input=&quot;{}&quot;, output=&quot;Any&quot;, authorization=None, domain=False, doc=&quot;&quot;)</code>: an operation. Lisse calls it with one record, <code>notes.read({of: r})</code>; your handler gets the fields as keyword arguments. Types are Lisse type source text. <code>authorization</code> names the action and the argument holding the target resource. A handler may be <code>async</code>.</li><li><code>@app.pure(name=None, input=&quot;{}&quot;, output=&quot;Any&quot;)</code>: a pure function, run during evaluation, no context. It is called with positional arguments, in the order of its input's fields: <code>math.fib(30)</code>.</li><li><code>app.resource_type(name, canonicalize=None)</code>: a resource type this provider owns. <code>canonicalize(id)</code> returns the one true id (<code>&quot;HEAD&quot;</code> → the commit's hash) or raises to refuse it. It runs <strong>before</strong> the policy decides, so clients the policy refuses can trigger it: keep it cheap and free of side effects (no writes, no paid or logged calls).</li><li><code>app.implements(resource_type, interface, {interface_op: your_op})</code>: works for types you don't own too.</li><li>To fail, raise <code>lisse.Fault(&quot;not_found&quot;, &quot;no note 42&quot;)</code>. Any other exception becomes the fault <code>failed</code>.</li><li>Streams: return a <code>lisse.Reader</code> or <code>lisse.Writer</code> subclass (<code>read()</code> returns an item or <code>lisse.END</code>), or a <code>lisse.RetainedLog().reader(...)</code>. Watches: return a <code>lisse.Cell</code> and <code>publish</code> new values to it.</li></ul>
+<h2 id="running-programs">Running programs</h2>
+<pre class="code python"><code>rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)                                         <span class="c"># administrative: trusted code only</span>
+ctx = rt.create_context(<span class="s">&quot;alice&quot;</span>, policy, approve=<span class="k">None</span>)   <span class="c"># policy: Lisse source, a Lisse function or a callable</span>
+m = rt.run(source)                                       <span class="c"># an Extension; nothing done yet</span>
+rt.inspect(m)                                            <span class="c"># {&quot;known&quot;: [...], &quot;dynamic&quot;: bool}</span>
+result = rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>)    <span class="c"># or: await rt.execute_async(m, context=ctx)</span>
+ctx.set_policy(new_policy)                               <span class="c"># revoke: applies from the next call</span></code></pre>
+<p><code>execute_async</code> is needed for <code>async</code> handlers and for the <code>async</code>, <code>watch</code> and <code>stream</code> operations that wait. <code>approve(request)</code> is called when a program reaches <code>extension.sudo</code>; return <code>True</code> to allow its <code>ask</code> calls.</p>
+<h2 id="sending-programs">Sending programs</h2>
+<p>A program is data. <code>rt.parse(source)</code> gives its canonical JSON AST, which can be sent anywhere and evaluated with <code>rt.evaluate_program({&quot;lisse&quot;: 1, &quot;expr&quot;: ast})</code>. Any value, functions and Extensions included, encodes to JSON with <code>rt.encode(value)</code> and back with <code>rt.decode(data)</code>. Encoded data carries no authority: the receiver's context decides.</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+data = rt.encode(rt.run(<span class="s">&quot;x =&gt; x + 1&quot;</span>))
+print(rt.call(rt.decode(data), <span class="n">41</span>))           <span class="c"># -&gt; 42</span></code></pre>
+<h2 id="providers-in-other-processes">Providers in other processes</h2>
+<p>A provider can run as its own process and talk to the host over a small JSON protocol on stdin/stdout (<a href="https://github.com/Garfield1002/lisse/blob/main/docs/PROTOCOL.md">docs/PROTOCOL.md</a>). In the provider process:</p>
+<pre class="code python"><code><span class="k">from</span> lisse.sdk <span class="k">import</span> serve
+serve(app)                                     <span class="c"># until stdin closes</span></code></pre>
+<p>In the host:</p>
+<pre class="code python"><code><span class="k">from</span> lisse.sdk <span class="k">import</span> <span class="y">ProcessProvider</span>
+rt.register(<span class="y">ProcessProvider</span>([<span class="s">&quot;python3&quot;</span>, <span class="s">&quot;mail_provider.py&quot;</span>]))</code></pre>
+<p>The <a href="rust.html">Rust SDK</a> speaks the same protocol.</p>
+<h2 id="reference">Reference</h2>
+<table><thead><tr><th>call</th><th>does</th></tr></thead><tbody><tr><td><code>lisse.Runtime(host=None, poll=None, modules=None)</code></td><td>a runtime</td></tr><tr><td><code>rt.parse(src)</code>, <code>rt.evaluate(ast, values)</code>, <code>rt.run(src, values)</code></td><td>parse, evaluate, both</td></tr><tr><td><code>rt.evaluate_program(envelope, values)</code></td><td>evaluate <code>{&quot;lisse&quot;: 1, &quot;expr&quot;: ast}</code></td></tr><tr><td><code>rt.call(fn, *args)</code></td><td>call a Lisse function</td></tr><tr><td><code>rt.encode(v)</code>, <code>rt.decode(data)</code></td><td>portable JSON form of any value</td></tr><tr><td><code>rt.register(provider)</code>, <code>rt.prefer(interface, type, provider_id)</code></td><td>install providers, choose between them</td></tr><tr><td><code>rt.create_context(principal, policy, approve=None)</code></td><td>an execution context</td></tr><tr><td><code>rt.inspect(m)</code>, <code>rt.execute(m, context, max_effects)</code>, <code>rt.execute_async(...)</code></td><td>look at, run an Extension</td></tr><tr><td><code>lisse.show(v)</code></td><td>a value as Lisse source text</td></tr><tr><td><code>lisse.Provider(id, namespace)</code></td><td><code>.effect</code>, <code>.pure</code>, <code>.resource_type</code>, <code>.implements</code></td></tr><tr><td><code>lisse.DictLoader</code>, <code>lisse.DirectoryLoader</code></td><td>module loaders</td></tr><tr><td><code>lisse.Fault(code, message)</code>, <code>lisse.ParseError</code></td><td>errors</td></tr></tbody></table>
+<p>The full rules: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/embedding.md">spec/embedding.md</a> and <a href="https://github.com/Garfield1002/lisse/blob/main/spec/extension.md">spec/extension.md</a>.</p>
+</main>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

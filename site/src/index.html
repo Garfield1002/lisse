@@ -1,0 +1,95 @@
+title: Lisse — expose capabilities, not just data
+<section class="hero">
+<p class="wordmark"><svg viewBox="0 0 48 20" aria-hidden="true"><path d="M2 14 C 12 14, 14 4, 24 4 S 36 14, 46 6" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>lisse</p>
+<h1>Expose capabilities, not just data.</h1>
+<p class="sub">Clients send computations; your policy decides every step. Lisse is a small functional language
+for APIs: your app exposes operations, a client composes them into one program, and the program runs next to the
+data, under the rules you set.</p>
+<p class="buttons"><a class="button primary" href="quickstart.html">Get started</a><a class="button" href="repl.html">Try it in the browser</a></p>
+</section>
+
+<section class="compare">
+<div>
+<h3>The usual API</h3>
+```js
+// one request per step; the data comes to the client
+const hits = await get("/notes?q=budget");
+for (const h of hits)
+  await post(`/notes/${h.id}/tags`,
+             { tag: "finance" });
+const tagged = await get("/tags/finance");
+```
+</div>
+<div class="lisse">
+<h3>With Lisse</h3>
+```lisse
+// the whole task, sent once, run by the server
+do Extension {
+  hits <- notes.search({query: "budget"});
+  _ <- traverse(hits, h => notes.tag(
+         {of: h.ref, tag: "finance"}), Extension);
+  <- tags.search_tags("finance")
+}
+```
+</div>
+</section>
+<p class="caption">The computation goes to the data. The server checks every step against the client's policy.</p>
+
+<section class="points">
+<div>
+<h2>Compose</h2>
+<p>Write generic code once. Any app that implements an interface joins in: install a git plugin and the same
+search also finds tagged commits.</p>
+```lisse
+let search_tags = tag =>
+  do Extension {
+    found <- interfaces.discover(
+      "tags:Taggable", {tag: tag});
+    rs <- traverse(found,
+      t => t.find({tag: tag}),
+      Extension);
+    <- Extension.pure(
+         flat_map(rs, r => r))
+  };
+```
+</div>
+<div>
+<h2>Inspect</h2>
+<p>A program is a value. Building it does nothing; you can look at what it will do, show it to a user, store it or
+send it, and run it later.</p>
+```python
+m = rt.run(source)  # does nothing
+rt.inspect(m)
+# {'known': [{'cmd':
+#     'notes.search', ...}],
+#  'dynamic': True}
+rt.execute(m, context=alice)
+```
+</div>
+<div>
+<h2>Control</h2>
+<p>Every call is decided by a policy, a plain Lisse function: allow, ask or deny. <code>sudo</code> asks the user
+once for a whole computation; deny always wins.</p>
+```lisse
+let client = r =>
+  if r.action == "notes.delete"
+    then auth.deny
+  else if r.action == "notes.tag"
+    then auth.ask
+  else auth.allow;
+```
+</div>
+</section>
+
+<section class="install">
+<h2>Use it from Python, JavaScript or Rust</h2>
+```sh
+pip install git+https://github.com/Garfield1002/lisse
+```
+```html
+<script src="https://cdn.jsdelivr.net/gh/Garfield1002/lisse@main/js/lisse.bundle.js"></script>
+```
+<p>Standard library only, no build step, no dependencies. Rust writes providers with a small SDK.
+Start with the <a href="quickstart.html">quickstart</a>, see <a href="why.html">why it exists</a>, or read the
+<a href="example.html">full example</a>.</p>
+</section>

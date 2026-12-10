@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JavaScript — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html">Python</a><a href="javascript.html" class=here>JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<main>
+<h1 id="lisse-in-javascript">Lisse in JavaScript</h1>
+<p>The same language and library as in Python, in plain JavaScript: no dependencies, no build step. It runs in Node 18+ and in browsers.</p>
+<h2 id="install">Install</h2>
+<p>One file, <code>js/lisse.bundle.js</code>. In a page:</p>
+<pre class="code html"><code>&lt;script src=<span class="s">&quot;https://cdn.jsdelivr.net/gh/Garfield1002/lisse@main/js/lisse.bundle.js&quot;</span>&gt;&lt;/script&gt;
+&lt;script&gt;
+  const rt = new <span class="y">Lisse</span>.<span class="y">Runtime</span>();
+  console.log(<span class="y">Lisse</span>.show(rt.run(<span class="s">&quot;[1, 2, 3] |&gt; map(_ * 10)&quot;</span>)));    // [<span class="n">10</span>, <span class="n">20</span>, <span class="n">30</span>]
+&lt;/script&gt;</code></pre>
+<p>In Node, from a clone of the repository (or a copy of the file):</p>
+<pre class="code js"><code><span class="k">const</span> <span class="y">L</span> = require(<span class="s">&quot;./js/lisse.bundle.js&quot;</span>);</code></pre>
+<p><code>js/lisse.js</code> loads the separate files of <code>js/lisse/</code> instead, which is handier when working on Lisse itself.</p>
+<h2 id="evaluate">Evaluate</h2>
+<pre class="code js"><code><span class="k">const</span> <span class="y">L</span> = require(<span class="s">&quot;./js/lisse.bundle.js&quot;</span>);
+
+<span class="k">const</span> rt = <span class="k">new</span> <span class="y">L</span>.<span class="y">Runtime</span>();
+<span class="k">const</span> total = rt.run(<span class="s">&quot;items =&gt; items |&gt; map(_.price * _.qty) |&gt; sum&quot;</span>);
+<span class="k">const</span> order = [<span class="k">new</span> <span class="y">Map</span>([[<span class="s">&quot;price&quot;</span>, <span class="n">2.5</span>], [<span class="s">&quot;qty&quot;</span>, <span class="n">4</span>]]), <span class="k">new</span> <span class="y">Map</span>([[<span class="s">&quot;price&quot;</span>, <span class="n">1</span>], [<span class="s">&quot;qty&quot;</span>, <span class="n">3</span>]])];
+console.log(rt.call(total, [order]));                        <span class="c">// -&gt; 13</span>
+console.log(rt.run(<span class="s">&quot;rate * 100&quot;</span>, <span class="k">new</span> <span class="y">Map</span>([[<span class="s">&quot;rate&quot;</span>, <span class="n">0.2</span>]])));  <span class="c">// -&gt; 20</span>
+console.log(<span class="y">L</span>.show(rt.run(<span class="s">&quot;{a: [1, some(2)], b: #done}&quot;</span>)));  <span class="c">// -&gt; {a: [1, some(2)], b: #done}</span></code></pre>
+<ul><li><code>rt.run(source, values)</code> parses and evaluates; <code>values</code> is a <code>Map</code> of extra names.</li><li><code>rt.parse(source)</code> gives the canonical AST; <code>rt.evaluate(ast, values)</code> evaluates one.</li><li><code>rt.call(fn, [args])</code> calls a Lisse function value.</li><li><code>L.show(value)</code> writes a value as Lisse source; it gives the same text as Python's <code>lisse.show</code>.</li></ul>
+<h3 id="values">Values</h3>
+<table><thead><tr><th>Lisse</th><th>JavaScript</th></tr></thead><tbody><tr><td><code>null</code>, <code>true</code>, numbers, strings</td><td><code>null</code>, <code>true</code>, <code>number</code>, <code>string</code></td></tr><tr><td>lists</td><td><code>Array</code></td></tr><tr><td>records</td><td>**<code>Map</code>** (keys in order, any string as a key)</td></tr><tr><td>tagged values</td><td><code>L.values.Tagged</code> (<code>.tag</code>, <code>.value</code>)</td></tr><tr><td><code>ref(type, id)</code></td><td><code>L.RefValue</code> (<code>.type</code>, <code>.ref</code>)</td></tr><tr><td>functions, types, Extensions</td><td>opaque values</td></tr></tbody></table>
+<p>Strings are measured in characters (code points), as in Python: <code>len(&quot;😀&quot;)</code> is 1.</p>
+<h3 id="errors">Errors</h3>
+<pre class="code js"><code><span class="k">const</span> <span class="y">L</span> = require(<span class="s">&quot;./js/lisse.bundle.js&quot;</span>);
+
+<span class="k">const</span> rt = <span class="k">new</span> <span class="y">L</span>.<span class="y">Runtime</span>();
+<span class="k">try</span> {
+  rt.run(<span class="s">&quot;1 +&quot;</span>);
+} <span class="k">catch</span> (e) {
+  console.log(e <span class="k">instanceof</span> <span class="y">L</span>.<span class="y">ParseError</span>, e.line, e.col, e.message);   <span class="c">// -&gt; true 1 4 unexpected end of input</span>
+}
+<span class="k">try</span> {
+  rt.run(<span class="s">&quot;check(-1, refine(Int, n =&gt; n &gt;= 0))&quot;</span>);
+} <span class="k">catch</span> (e) {
+  console.log(e <span class="k">instanceof</span> <span class="y">L</span>.<span class="y">Fault</span>, e.code);                           <span class="c">// -&gt; true contract</span>
+}</code></pre>
+<p>Lisse has no step limit: pass <code>{poll}</code> to <code>new L.Runtime(null, {poll})</code> and throw <code>new L.Fault(&quot;cancelled&quot;, &quot;...&quot;)</code> from it to stop a long computation.</p>
+<h2 id="providers-and-execution">Providers and execution</h2>
+<p>Providers, contexts, policies, <code>restrict</code>, <code>sudo</code>, interfaces, async tasks, watches and streams work as in Python. Handlers receive the context and the arguments as a <code>Map</code>, and may return a promise.</p>
+<pre class="code js"><code><span class="k">const</span> <span class="y">L</span> = require(<span class="s">&quot;./js/lisse.bundle.js&quot;</span>);
+
+<span class="k">const</span> notes = { a: <span class="s">&quot;Q3 budget&quot;</span>, b: <span class="s">&quot;Pizza dough&quot;</span> };
+<span class="k">const</span> app = <span class="k">new</span> <span class="y">L</span>.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, { namespace: <span class="s">&quot;notes&quot;</span> });
+app.resource_type(<span class="s">&quot;Note&quot;</span>);
+app.effect(<span class="s">&quot;read&quot;</span>, { input: <span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output: <span class="s">&quot;Str&quot;</span>, authorization: { action: <span class="s">&quot;read&quot;</span>, target: <span class="s">&quot;of&quot;</span> } },
+  (ctx, args) =&gt; notes[args.get(<span class="s">&quot;of&quot;</span>).ref]);
+
+<span class="k">const</span> rt = <span class="k">new</span> <span class="y">L</span>.<span class="y">Runtime</span>();
+rt.register(app);
+<span class="k">const</span> alice = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&#x27;r =&gt; if r.action == &quot;read&quot; then auth.allow else auth.deny&#x27;</span>);
+
+<span class="k">const</span> m = rt.run(<span class="s">&#x27;notes.read({of: ref(&quot;Note&quot;, &quot;a&quot;)}) |&gt; extension.map(upper)&#x27;</span>);
+console.log(<span class="y">L</span>.show(rt.execute(m, alice)));                  <span class="c">// -&gt; &quot;Q3 BUDGET&quot;</span></code></pre>
+<ul><li><code>new L.Provider(id, {namespace})</code>, then <code>.effect(name, {input, output, authorization, domain}, handler)</code>, <code>.pure(name, {input, output}, fn)</code>, <code>.resource_type(name, {canonicalize})</code>, <code>.implements(type, interface, ops)</code>.</li><li><code>rt.execute(m, context, max_effects)</code>; <code>await rt.execute_async(m, context, max_effects, {signal})</code> for promises, tasks and waiting streams. An <code>AbortSignal</code> cancels the execution.</li><li>Errors from handlers: <code>throw new L.Fault(&quot;not_found&quot;, &quot;...&quot;)</code>.</li></ul>
+<h2 id="what-javascript-doesn-t-have-yet">What JavaScript doesn't have yet</h2>
+<ul><li>The provider protocol: providers in other processes (and so the <a href="rust.html">Rust SDK</a>) need a Python host. Everything in-process works.</li><li><code>DirectoryLoader</code> (modules read from files) is Node-only; in a browser use <code>L.DictLoader</code>.</li></ul>
+<p><a href="https://github.com/Garfield1002/lisse/blob/main/docs/PORTABILITY.md">docs/PORTABILITY.md</a> lists every difference between the two implementations; the tests run the same programs in both and compare.</p>
+<h2 id="reference">Reference</h2>
+<table><thead><tr><th>call</th><th>does</th></tr></thead><tbody><tr><td><code>new L.Runtime(host, {poll, modules})</code></td><td>a runtime</td></tr><tr><td><code>rt.parse(src)</code>, <code>rt.evaluate(ast, values)</code>, <code>rt.run(src, values)</code></td><td>parse, evaluate, both</td></tr><tr><td><code>rt.call(fn, args)</code>, <code>rt.encode(v)</code>, <code>rt.decode(data)</code></td><td>call a function; portable JSON form of a value</td></tr><tr><td><code>rt.register(p)</code>, <code>rt.prefer(...)</code>, <code>rt.create_context(principal, policy, approve)</code></td><td>providers and contexts</td></tr><tr><td><code>rt.inspect(m)</code>, <code>rt.execute(m, ctx)</code>, <code>rt.execute_async(m, ctx, max, {signal})</code></td><td>look at, run an Extension</td></tr><tr><td><code>L.show(v)</code>, <code>L.parse(src)</code>, <code>L.ParseError</code>, <code>L.Fault</code></td><td>text of a value, parsing, errors</td></tr></tbody></table>
+</main>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

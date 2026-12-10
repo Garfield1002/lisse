@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quickstart — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html" class=here>Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html">Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<main>
+<h1 id="quickstart">Quickstart</h1>
+<h2 id="install">Install</h2>
+<p>Lisse is a Python package and a JavaScript library, both with no dependencies. Install it from GitHub:</p>
+<pre class="code sh"><code><span class="k">pip</span> install <span class="k">git</span>+https://github.com/<span class="y">Garfield1002</span>/lisse</code></pre>
+<p>Or skip the install: the <a href="repl.html">REPL</a> runs Lisse in your browser, and every example below can be pasted there.</p>
+<p>Run a program from Python:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+print(lisse.show(lisse.<span class="y">Runtime</span>().run(<span class="s">&quot;[1, 2, 3] |&gt; map(_ * 10)&quot;</span>)))     <span class="c"># [10, 20, 30]</span></code></pre>
+<p>In JavaScript, see <a href="javascript.html">the JavaScript page</a>. The rest of this page is a tour of the language.</p>
+<h2 id="values">Values</h2>
+<p>Numbers, strings, booleans, <code>null</code>, lists and records. A program is one expression; <code>let</code> names a value for the rest of it.</p>
+<pre class="code lisse"><code><span class="k">let</span> langs = [<span class="s">&quot;en&quot;</span>, <span class="s">&quot;fr&quot;</span>];
+<span class="k">let</span> ada = {name: <span class="s">&quot;Ada&quot;</span>, born: <span class="n">1815</span>, langs: langs};
+{age_in_1850: <span class="n">1850</span> - ada.born, langs: len(ada.langs), name: ada.name}
+<span class="c">// =&gt; {age_in_1850: 35, langs: 2, name: &quot;Ada&quot;}</span></code></pre>
+<p>Values never change: functions like <code>merge</code> return new ones. Records show their fields in alphabetical order.</p>
+<pre class="code lisse"><code><span class="k">let</span> p = {x: <span class="n">1</span>, y: <span class="n">2</span>};
+[merge(p, {y: <span class="n">5</span>}), p]
+<span class="c">// =&gt; [{x: 1, y: 5}, {x: 1, y: 2}]</span></code></pre>
+<p><code>let</code> can take values apart, and <code>match</code> chooses by shape:</p>
+<pre class="code lisse"><code><span class="k">let</span> {x, y} = {x: <span class="n">3</span>, y: <span class="n">4</span>};
+<span class="k">let</span> [first, second] = [<span class="s">&quot;a&quot;</span>, <span class="s">&quot;b&quot;</span>];
+[x * y, first + second]
+<span class="c">// =&gt; [12, &quot;ab&quot;]</span></code></pre>
+<h2 id="functions">Functions</h2>
+<p><code>x =&gt; ...</code> is a function. Parameters can have types and defaults, and a function can be recursive with <code>letrec</code>.</p>
+<pre class="code lisse"><code><span class="k">let</span> greet = (name: <span class="y">Str</span>, greeting = <span class="s">&quot;Hello&quot;</span>) =&gt; greeting + <span class="s">&quot;, &quot;</span> + name + <span class="s">&quot;!&quot;</span>;
+<span class="k">letrec</span> fact = n =&gt; <span class="k">if</span> n &lt;= <span class="n">1</span> <span class="k">then</span> <span class="n">1</span> <span class="k">else</span> n * fact(n - <span class="n">1</span>);
+[greet(<span class="s">&quot;Ada&quot;</span>), greet(<span class="s">&quot;Alan&quot;</span>, <span class="s">&quot;Hi&quot;</span>), fact(<span class="n">10</span>)]
+<span class="c">// =&gt; [&quot;Hello, Ada!&quot;, &quot;Hi, Alan!&quot;, 3628800]</span></code></pre>
+<p><code>|&gt;</code> passes a value along: <code>x |&gt; f(a)</code> is <code>f(x, a)</code>. In an argument, <code>_</code> stands for the value a little function receives: <code>map(xs, _ * 2)</code> is <code>map(xs, x =&gt; x * 2)</code>.</p>
+<pre class="code lisse"><code>range(<span class="n">1</span>, <span class="n">11</span>)
+  |&gt; filter(_ % <span class="n">2</span> == <span class="n">0</span>)
+  |&gt; map(_ * _)
+  |&gt; sum
+<span class="c">// =&gt; 220</span></code></pre>
+<p>Both <code>_</code> in <code>_ * _</code> are the same value, so that squares each number. The standard library has the usual list, record and string functions: <code>map</code>, <code>filter</code>, <code>reduce</code>, <code>sort_by</code>, <code>group_by</code>, <code>find</code>, <code>keys</code>, <code>merge</code>, <code>split</code>, <code>join</code>, <code>upper</code>, ... (<a href="reference.html">reference</a>).</p>
+<h2 id="tags-and-match">Tags and match</h2>
+<p>A tagged value is a name with an optional payload: <code>#circle(2)</code>, <code>#empty</code>. <code>match</code> takes it apart.</p>
+<pre class="code lisse"><code><span class="k">let</span> area = shape =&gt; <span class="k">match</span> shape {
+  <span class="t">#circle</span>(r) =&gt; <span class="n">3.14</span> * r * r,
+  <span class="t">#rect</span>({w, h}) =&gt; w * h,
+  <span class="t">#empty</span> =&gt; <span class="n">0</span>
+};
+[<span class="t">#circle</span>(<span class="n">1</span>), <span class="t">#rect</span>({w: <span class="n">2</span>, h: <span class="n">3</span>}), <span class="t">#empty</span>] |&gt; map(area)
+<span class="c">// =&gt; [3.14, 6, 0]</span></code></pre>
+<h2 id="absent-failed-unknown">Absent, failed, unknown</h2>
+<p>Three standard tagged types say three different things, and Lisse never mixes them up:</p>
+<table><thead><tr><th>type</th><th>values</th><th>means</th></tr></thead><tbody><tr><td><code>Option&lt;T&gt;</code></td><td><code>some(x)</code>, <code>none</code></td><td>there may be no value</td></tr><tr><td><code>Result&lt;T, E&gt;</code></td><td><code>ok(x)</code>, <code>err(e)</code></td><td>an operation succeeded or failed</td></tr><tr><td><code>Known&lt;T&gt;</code></td><td><code>known(x)</code>, <code>unknown(reason)</code></td><td>the information may be unavailable</td></tr></tbody></table>
+<p><code>find</code>, <code>first</code>, <code>max</code> and field access with <code>?.</code> give options. <code>??</code> supplies a default.</p>
+<pre class="code lisse"><code><span class="k">let</span> xs = [<span class="n">3</span>, <span class="n">9</span>, <span class="n">4</span>];
+[find(xs, _ &gt; <span class="n">5</span>), find(xs, _ &gt; <span class="n">50</span>), max(xs) ?? <span class="n">0</span>, {a: <span class="n">1</span>}?.b ?? <span class="s">&quot;none here&quot;</span>]
+<span class="c">// =&gt; [some(9), none, 9, &quot;none here&quot;]</span></code></pre>
+<h2 id="do-blocks">do blocks</h2>
+<p>A <code>do</code> block chains steps that may stop early. With options it stops at the first <code>none</code>; with results at the first <code>err</code>; with lists it tries every combination.</p>
+<pre class="code lisse"><code><span class="k">let</span> half = n =&gt; <span class="k">if</span> n % <span class="n">2</span> == <span class="n">0</span> <span class="k">then</span> ok(n / <span class="n">2</span>) <span class="k">else</span> err(str(n) + <span class="s">&quot; is odd&quot;</span>);
+[
+  <span class="k">do</span> { a &lt;- half(<span class="n">20</span>); b &lt;- half(a); b },
+  <span class="k">do</span> { a &lt;- half(<span class="n">20</span>); b &lt;- half(a); c &lt;- half(b); c }
+]
+<span class="c">// =&gt; [ok(5), err(&quot;5 is odd&quot;)]</span></code></pre>
+<pre class="code lisse"><code><span class="k">do</span> <span class="y">List</span> { x &lt;- [<span class="n">1</span>, <span class="n">2</span>]; y &lt;- [<span class="n">10</span>, <span class="n">20</span>]; x + y }
+<span class="c">// =&gt; [11, 21, 12, 22]</span></code></pre>
+<p>The same notation drives effects: in an extension environment, <code>do Extension { ... }</code> chains operations (<a href="extensions.html">extensions</a>).</p>
+<h2 id="types">Types</h2>
+<p>Types are ordinary values. <code>check(v, T)</code> returns <code>v</code> if it fits <code>T</code> and fails otherwise; annotations on parameters, results and <code>let</code>s check too.</p>
+<pre class="code lisse"><code><span class="k">let</span> <span class="y">Point</span> = {x: <span class="y">Num</span>, y: <span class="y">Num</span>};
+<span class="k">let</span> norm2 = (p: <span class="y">Point</span>): <span class="y">Num</span> =&gt; p.x * p.x + p.y * p.y;
+<span class="k">let</span> <span class="y">Age</span> = refine(<span class="y">Int</span>, n =&gt; n &gt;= <span class="n">0</span>);
+[norm2({x: <span class="n">3</span>, y: <span class="n">4</span>}), check(<span class="n">30</span>, <span class="y">Age</span>), check([<span class="n">1</span>, <span class="n">2</span>], <span class="y">List</span>&lt;<span class="y">Int</span>&gt;)]
+<span class="c">// =&gt; [25, 30, [1, 2]]</span></code></pre>
+<pre class="code lisse"><code>check([<span class="n">1</span>, <span class="s">&quot;two&quot;</span>], <span class="y">List</span>&lt;<span class="y">Int</span>&gt;)
+<span class="c">// =&gt; fault contract</span></code></pre>
+<p>Record types can have optional fields (<code>{name: Str, email?: Str}</code>) or allow more (<code>{name: Str, ...}</code>); unions are written <code>A | B</code> in annotations.</p>
+<h2 id="faults">Faults</h2>
+<p>An error stops the program with a <em>fault</em>: a code and a message (<code>div_zero</code>, <code>contract</code>, <code>denied</code>, ...). The host gets it as an exception. Inside a program, failures you expect are values (<code>err(...)</code>, <code>none</code>), not faults.</p>
+<pre class="code lisse"><code><span class="n">1</span> / <span class="n">0</span>
+<span class="c">// =&gt; fault div_zero</span></code></pre>
+<h2 id="what-next">What next</h2>
+<ul><li>Try things in the <a href="repl.html">REPL</a>.</li><li>See how programs call your application's operations: <a href="extensions.html">the extension environment</a>.</li><li>Embed it: <a href="python.html">Python</a>, <a href="javascript.html">JavaScript</a>, providers in <a href="rust.html">Rust</a>.</li><li>The precise rules: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/syntax.md">the syntax</a> and the <a href="reference.html">reference</a>.</li></ul>
+</main>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

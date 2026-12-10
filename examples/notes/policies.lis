@@ -1,0 +1,9 @@
+// The server's policies for its clients. A policy sees every actual invocation and answers allow, ask or deny.
+
+// a client may read and tag notes and read the repository; it may never delete a note or tag a commit
+let client = r =>
+  if r.action == "notes.read" || r.action == "notes.tag" || r.action == "git.read" then auth.allow
+  else auth.deny;
+
+// the same, for the notes app only: the repository is never consulted
+let notes_only = r => if r.provider == "org.example.notes" then client(r) else auth.deny;

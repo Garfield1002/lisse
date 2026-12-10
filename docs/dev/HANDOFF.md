@@ -41,19 +41,27 @@ staged plan.
 5. (Done) Stage 5, modules and portability: `47fe528` encoding, `bd1210c` modules, `0663b18` conformance suite and
    Twig removed, then the JS implementation (written by three parallel agents porting module for module, then
    integrated: 0 disagreements). Decisions in OPEN-QUESTIONS.md ("Taken in stage 5").
-6. (Done, Python and JavaScript, branch `extension`, awaiting the user's review before merging into main) the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
+6. (Done, Python and JavaScript; merged into main 2026-12-10 at the user's request) the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
    the report's stages 6–7: Extension (the successor of Plan), resources and interfaces, permissions (restrict,
    sudo), async and Watch, streams, provider SDK (Python, Rust), an independent demo, then a Grovy proposal.
-   All eight steps built: spec/extension.md (with its deviations, §10), docs/PROTOCOL.md, docs/GROVY-PROPOSAL.md,
+   All eight steps built: spec/extension.md (with its deviations, §10), docs/PROTOCOL.md, docs/dev/GROVY-PROPOSAL.md,
    tests/test_extension.py, test_providers.py (needs cargo), test_demo.py. Decisions E1–E9 in OPEN-QUESTIONS.md.
    Since ported to JavaScript in process (`js/lisse/extension.js`, `hosting.js`, generated `std.js`;
    `tests/test_js_extension.py` compares the two). Not done: the provider protocol in JavaScript; protocol
    cancellation; Stream/Watch type constructors.
-   The stream interfaces (Replayable, Seekable, Retained in `stdlib/stream.lis`) came after a check against
+   The stream interfaces (Replayable, Seekable, Retained in `lisse/std/stream.lis`) came after a check against
    GROVY_PLAN, with the plan's §16 layout differences listed in spec §10.
    Reviewed four times by fresh agents (`194a6de`: ten fixes; `009f854`: seven more, mostly the provider protocol's
    callbacks; `fb7f97c`: the JavaScript port; `f2c7bbe`: the second pass on it), each fix with a regression test that fails on the code before it. Stage 5 had two review rounds too
    (`0f288d3`, `eae6f4b`, `55cad63`, then `77f95d7`), merged into main.
+7. (2026-12-10) Documentation and packaging, agreed with the user (see the plan in their memory notes): one-pass
+   parsers in both languages (`lisse/parser.py`, `js/lisse/parser.js`, grammar in spec/syntax.md; differential test
+   tests/test_js_parser.py, 29k sources), `lisse.show` in both, install from GitHub (`pyproject.toml`, the standard
+   modules moved to `lisse/std/`, generated `js/lisse.bundle.js`), the site (`site/src` -> `tools/site_build.py` ->
+   `site/*.html`, samples run by tests/test_site.py; served by GitHub Pages from the repo root via `index.html`
+   and `.nojekyll`, once the user enables it), the notes/tags/git example (`examples/notes`), MIT licence.
+   `interfaces.discover` now judges only the operations the arguments apply to (spec/extension.md §4).
+   Not published anywhere but GitHub; no package registry.
 
 ## Conventions the user asked for
 

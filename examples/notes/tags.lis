@@ -1,0 +1,21 @@
+// tags: tagging across providers, written by a third party that owns no data. Any provider may implement the
+// interface tags:Taggable for its resource types (provider.implements(TYPE, "tags:Taggable", {...})); the functions
+// below then work over all of them without naming any, and the context's policy decides each call.
+//
+//   tags({of: Ref<T>}) -> List<Str>          a resource's tags, sorted (targeted: `of`)
+//   add({of: Ref<T>, tag: Str}) -> Null       adds a tag (a write, targeted)
+//   find({tag: Str}) -> List<Ref<T>>          everything tagged exactly `tag` (a domain operation: it checks
+//                                             ctx.allows before it looks at a resource)
+
+// every resource tagged `tag` that this context may read, from every provider
+let search_tags = tag => do Extension {
+  taggables <- interfaces.discover("tags:Taggable", {tag: tag});      // those whose find({tag}) we may call
+  found <- traverse(taggables, t => t.find({tag: tag}), Extension);
+  <- Extension.pure(flat_map(found, refs => refs))
+};
+
+// tag one resource, whoever provides it
+let add_tag = (r, tag) => do Extension {
+  t <- interfaces.resolve("tags:Taggable", r);
+  <- t.add({tag: tag})
+};

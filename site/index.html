@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lisse — expose capabilities, not just data</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="front">
+<header class="top"><nav><a href="index.html" class=here>Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html">Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<main>
+<section class="hero">
+<p class="wordmark"><svg viewBox="0 0 48 20" aria-hidden="true"><path d="M2 14 C 12 14, 14 4, 24 4 S 36 14, 46 6" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>lisse</p>
+<h1>Expose capabilities, not just data.</h1>
+<p class="sub">Clients send computations; your policy decides every step. Lisse is a small functional language
+for APIs: your app exposes operations, a client composes them into one program, and the program runs next to the
+data, under the rules you set.</p>
+<p class="buttons"><a class="button primary" href="quickstart.html">Get started</a><a class="button" href="repl.html">Try it in the browser</a></p>
+</section>
+
+<section class="compare">
+<div>
+<h3>The usual API</h3>
+<pre class="code js"><code><span class="c">// one request per step; the data comes to the client</span>
+<span class="k">const</span> hits = <span class="k">await</span> get(<span class="s">&quot;/notes?q=budget&quot;</span>);
+<span class="k">for</span> (<span class="k">const</span> h <span class="k">of</span> hits)
+  <span class="k">await</span> post(`/notes/${h.id}/tags`,
+             { tag: <span class="s">&quot;finance&quot;</span> });
+<span class="k">const</span> tagged = <span class="k">await</span> get(<span class="s">&quot;/tags/finance&quot;</span>);</code></pre>
+</div>
+<div class="lisse">
+<h3>With Lisse</h3>
+<pre class="code lisse"><code><span class="c">// the whole task, sent once, run by the server</span>
+<span class="k">do</span> <span class="y">Extension</span> {
+  hits &lt;- notes.search({query: <span class="s">&quot;budget&quot;</span>});
+  _ &lt;- traverse(hits, h =&gt; notes.tag(
+         {of: h.ref, tag: <span class="s">&quot;finance&quot;</span>}), <span class="y">Extension</span>);
+  &lt;- tags.search_tags(<span class="s">&quot;finance&quot;</span>)
+}</code></pre>
+</div>
+</section>
+<p class="caption">The computation goes to the data. The server checks every step against the client's policy.</p>
+
+<section class="points">
+<div>
+<h2>Compose</h2>
+<p>Write generic code once. Any app that implements an interface joins in: install a git plugin and the same
+search also finds tagged commits.</p>
+<pre class="code lisse"><code><span class="k">let</span> search_tags = tag =&gt;
+  <span class="k">do</span> <span class="y">Extension</span> {
+    found &lt;- interfaces.discover(
+      <span class="s">&quot;tags:Taggable&quot;</span>, {tag: tag});
+    rs &lt;- traverse(found,
+      t =&gt; t.find({tag: tag}),
+      <span class="y">Extension</span>);
+    &lt;- <span class="y">Extension</span>.pure(
+         flat_map(rs, r =&gt; r))
+  };</code></pre>
+</div>
+<div>
+<h2>Inspect</h2>
+<p>A program is a value. Building it does nothing; you can look at what it will do, show it to a user, store it or
+send it, and run it later.</p>
+<pre class="code python"><code>m = rt.run(source)  <span class="c"># does nothing</span>
+rt.inspect(m)
+<span class="c"># {&#x27;known&#x27;: [{&#x27;cmd&#x27;:</span>
+<span class="c">#     &#x27;notes.search&#x27;, ...}],</span>
+<span class="c">#  &#x27;dynamic&#x27;: True}</span>
+rt.execute(m, context=alice)</code></pre>
+</div>
+<div>
+<h2>Control</h2>
+<p>Every call is decided by a policy, a plain Lisse function: allow, ask or deny. <code>sudo</code> asks the user
+once for a whole computation; deny always wins.</p>
+<pre class="code lisse"><code><span class="k">let</span> client = r =&gt;
+  <span class="k">if</span> r.action == <span class="s">&quot;notes.delete&quot;</span>
+    <span class="k">then</span> auth.deny
+  <span class="k">else</span> <span class="k">if</span> r.action == <span class="s">&quot;notes.tag&quot;</span>
+    <span class="k">then</span> auth.ask
+  <span class="k">else</span> auth.allow;</code></pre>
+</div>
+</section>
+
+<section class="install">
+<h2>Use it from Python, JavaScript or Rust</h2>
+<pre class="code sh"><code><span class="k">pip</span> install <span class="k">git</span>+https://github.com/<span class="y">Garfield1002</span>/lisse</code></pre>
+<pre class="code html"><code>&lt;script src=<span class="s">&quot;https://cdn.jsdelivr.net/gh/Garfield1002/lisse@main/js/lisse.bundle.js&quot;</span>&gt;&lt;/script&gt;</code></pre>
+<p>Standard library only, no build step, no dependencies. Rust writes providers with a small SDK.
+Start with the <a href="quickstart.html">quickstart</a>, see <a href="why.html">why it exists</a>, or read the
+<a href="example.html">full example</a>.</p>
+</section>
+</main>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>
