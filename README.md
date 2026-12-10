@@ -5,7 +5,7 @@ and effects are **plans** (descriptions) that the embedding host executes, autho
 values, contracts are checked at runtime, computational dictionaries (Option, Result, List, Extension, your own) drive
 `do` blocks, and every value — closures included — has a portable JSON encoding.
 
-The **extension standard library** (Python) makes Lisse a programmable interface between independently written
+The **extension standard library** (Python and JavaScript) makes Lisse a programmable interface between independently written
 components: providers (in process, or any language over a small protocol; a Rust SDK is included) register
 operations, resource types and interface implementations; generic consumers discover and compose them; every
 actual invocation is decided by the administrator's policy, `restrict` narrows a computation, `sudo` elevates one
@@ -37,6 +37,7 @@ rt.encode(plan)                          # portable JSON (spec/values.md)
 python3 -m unittest discover -s tests -t .     # Python, the conformance suite, JS (when node is installed)
 node js/check.js                               # the conformance suite through JavaScript
 python3 tools/conformance.py --update          # refreeze conformance results from Python (review the diff)
+python3 tools/js_prelude.py && python3 tools/js_std.py   # regenerate the JS prelude / standard modules after editing the .lis files
 ```
 
 | | |
