@@ -1,0 +1,13 @@
+[package]
+name = "cu-proc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[[bin]]
+name = "cu-proc"
+path = "src/main.rs"
+
+[dependencies]
+lisse-provider = { path = "../../../sdk/rust" }

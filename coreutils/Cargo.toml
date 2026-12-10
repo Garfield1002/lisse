@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["providers/fs", "providers/proc", "providers/env", "providers/http", "providers/archive", "providers/git"]
