@@ -17,7 +17,8 @@ string.
 ```
 
 `lisse` is the format version (an integer; this document is version 1, the same number as the canonical AST's).
-`shared` holds the values that are referred to by `{"$shared": i}`. No other keys.
+`shared` holds the values that are referred to by `{"$shared": i}` (§5): only values with identity, each referred to
+at least once. No other keys.
 
 ## 2. Values
 
@@ -35,7 +36,7 @@ string.
 | a reference | `{"$ref": {"ref": id, "type": resource_type}}` |
 | `f @ {...}` | `{"$partial": {"bound": {name: V}, "fn": V}}` (never nested) |
 | a function wrapped by an `Fn` contract | `{"$contract": {"fn": V, "label": s, "type": D}}` |
-| a type | `{"$type": D}` (§3) |
+| a type | `{"$type": D}` (§3); a type without equality may be shared (§5) |
 | a value of a nominal type | `{"$brand": {"type": D, "value": V}}` |
 | a plan | `{"$plan": N}` (§4) |
 | a shared value | `{"$shared": i}` |
@@ -46,18 +47,25 @@ content is an ordinary record again, so `{"$record": {"$record": 1}}` is the rec
 
 **Closures.** `params`, `body` and `returns` are the function's canonical AST (spec/core.md §5) as the interpreter
 holds it (keys in code-point order, numbers normalised). `captures` holds the values of the free names the function
-reads, except standard-library names bound to the library's own value (the decoder has them). A name that is
-unbound where the function was made is not captured (calling the function faults `unbound`, before and after
-encoding). The decoded function resolves its free names in its captures, then in the decoding runtime's
-environment (host values, then the standard library). Encoding a function that captures a name not yet initialized
-(inside a `letrec` initializer) faults `uninitialized`.
+reads, except standard-library names bound to the library's own value and `lisse:NAME` names, which always are the
+library's (the decoder has them; a `lisse:NAME` name is never captured, even where `NAME` is shadowed, as in
+`let add = "s"; x => x + 1`, whose `+` reads `lisse:add`). A name that is unbound where the function was made is not
+captured. **Free names resolve in the decoding runtime**: the decoded function looks a free name up in its captures,
+then in the decoding runtime's environment (host values, then the standard library). So a name that was unbound
+where the function was made (calling it faulted `unbound`) is found after decoding if the decoding runtime has it,
+e.g. a host command. Encoding a function that captures a name not yet initialized (inside a `letrec` initializer)
+faults `uninitialized`.
 
-**Nothing else is encoded.** An interpreter-internal function, an environment, a host object passed in as a value:
-the fault `unencodable` (catchable: `attempt(() => encode(v))`).
+**Nothing else is encoded.** An interpreter-internal function, an environment, a host object passed in as a value, a
+host record whose keys are not all strings: the fault `unencodable` (catchable: `attempt(() => encode(v))`). Strings
+from the host are made well-formed as everywhere else (a lone surrogate becomes U+FFFD; two record keys that become
+the same string are `unencodable`).
 
 ## 3. Type descriptors
 
-Inside `$type`, a type is written as a descriptor; its type parts are descriptors, its function parts values.
+Inside `$type`, a type is written as a descriptor; its type parts are descriptors, its function parts values. A
+type part without equality that is shared (§5) is the descriptor `{"$shared": i}`; so is the type of a `$contract`,
+a `$brand` or a `check` plan node.
 
 | type | descriptor |
 |---|---|
@@ -90,18 +98,27 @@ declared input when it runs, and every invocation is authorized by the host (spe
 
 ## 5. Sharing and cycles
 
-Data (everything but functions and plans) is written as a tree, so **equal data encodes equally** whatever sharing
-the implementation had (the encoder may share JSON objects in memory: it is linear in the value's size, while the
-text may not be). Functions and plans have no equality but have identity: one that is reached more than once is
-written once, as an entry of `shared`, and referred to by `{"$shared": i}`. Entries are numbered in the order the
-encoder meets them: first while writing `value` depth-first, then while writing each entry in turn (parts in the
-order of the tables above; record fields and captures in key order). So the encoding of a value is deterministic,
-and the same in every implementation.
+**Values with identity** are functions (closures, partials, contracted functions), plans, and types without
+equality: a type with a refinement or a `Lazy` part anywhere in it, including a nominal type whose representation
+has one (such a type is the same only as the very same type value: a brand of it conforms to it and to no copy).
+Everything else is **data**, and data is written as a tree, so **equal data encodes equally** whatever sharing the
+implementation had (types with equality, nominal ones included, are data: `nominal("N", Int)` is equal to another
+`nominal("N", Int)`).
+
+So a value with identity is written once wherever it is reached, and data as often as it is reached. A value with
+identity that **occurs more than once in that written tree**, by any path (directly, or through data that is itself
+reached twice: `let d = [f]; [d, d]`), is written once, as an entry of `shared`, and referred to by
+`{"$shared": i}`; one that occurs once is written in place. The encoder may share JSON objects in memory: it is
+linear in the size of the value graph, while the text may not be. Entries are numbered in the order the encoder
+meets them: first while writing `value` depth-first, then while writing each entry in turn. Parts are written in the
+order of the tables above, except that a partial's function comes before its bound values; record fields, captures
+and bound values in key order. So the encoding of a value is deterministic, the same in every implementation, and
+**stable**: decoding it and encoding the result gives it again (decoding keeps every value with identity one value).
 
 A value can be cyclic only through a closure's captures (bindings are immutable; a `letrec` function, or a `Lazy`
-thunk, reads its names when called). The encoder walks the value depth-first (parts in the same order) and, on
-meeting a value it is still walking, breaks that cycle at the closure on it nearest the point of return (the
-last one entered), which is then shared:
+thunk, reads its names when called). Every cycle has on it a value with identity that occurs more than once (where
+the path from the root enters the cycle, the cycle reaches it a second time), so every cycle is cut at a shared
+value and writing terminates:
 
 ```json
 {"lisse": 1, "value": {"$shared": 0}, "shared": [
@@ -109,8 +126,9 @@ last one entered), which is then shared:
            "captures": {"fact": {"$shared": 0}}}}]}
 ```
 
-A recursive type is the same: `letrec T = Lazy(() => Union(Null, {next: T}))` encodes as
-`{"$type": ["Lazy", {"$shared": 0}]}`, the thunk capturing `T`.
+A recursive type is the same: `letrec T = Lazy(() => Union(Null, {next: T}))` is a type without equality reached from
+its own thunk, and encodes as `{"$shared": 0}` with the entry `{"$type": ["Lazy", {"$fn": ...}]}`, the thunk capturing
+`T` as `{"$shared": 0}`.
 
 The decoder creates each closure before decoding its captures, so cycles through captures close. A cycle that
 passes through no closure's captures (a list containing itself) is refused.
@@ -120,16 +138,24 @@ passes through no closure's captures (a list containing itself) is refused.
 Decoding validates everything and is safe on untrusted input: a malformed encoding is the fault `bad_value`, never
 another error. Values are rebuilt through the language's own checks:
 
+* `shared` holds only what the encoder shares: each entry is a `$fn`, `$partial`, `$contract`, `$plan`, or a `$type`
+  whose type has no equality, and each is referred to; anything else is `bad_value` (data in `shared` could make
+  a small encoding stand for an exponentially large value);
 * a closure's AST is validated as canonical (spec/core.md); its captured names are valid binding names;
 * types are rebuilt by their constructors (a malformed descriptor is `bad_value`);
 * a partial's names must be parameters of its function; its values are checked when it is called, as for any call;
 * **a brand is checked again**: its value against the nominal type's representation (a `contract` fault if it
-  doesn't conform; a predicate's own fault propagates), so an encoding can't forge a nominal value;
+  doesn't conform; a predicate's own fault propagates), so an encoding can't forge a nominal value. Checking a
+  function against an `Fn` type wraps it, but not again when it is already wrapped by that same contract (same type,
+  same label): a decoded brand keeps its value, and a forged one gets the contract its type promises;
 * `$command` needs the decoding runtime's host to offer that command (its declared types are the host's, now);
-  `$host` needs a host with a reference domain;
+  `$host` needs a host with a reference domain (a host without one may have a command or namespace named `ref`:
+  that is not it);
+* `$lib` names a standard function as the encoder writes it (`Option.flat_map`, never `Option.`);
 * references decode freely: a reference is data and grants nothing.
 
-Both directions are iterative (no depth limit) and call the embedder's poll regularly.
+Both directions are iterative (no depth limit) and call the embedder's poll about every 1024 parts (the library's
+`encode` too).
 
 ## 7. What is not in version 1
 

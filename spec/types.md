@@ -41,7 +41,9 @@ the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` i
   it is distinguishable from a mismatch, and `conforms` does not turn it into `false`.
 * `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total); it is returned
   **wrapped**: each call checks the arguments against `params` and the result against `R` (a higher-order
-  contract). A function's conformance to a function type is never "proved", only enforced at each call.
+  contract). A function's conformance to a function type is never "proved", only enforced at each call. A function
+  already wrapped by the same contract (an equal type, or the very same one, and the same blame label) is returned
+  as it is: wrapping it again would check the same things twice.
 * `Lazy(thunk)`: the thunk is called (once per top-level check) and its result checked against. A fault raised
   by the thunk propagates like a predicate's. A recursive type that needs itself to check the same value (e.g.
   `Lazy(() => Union(T, Int))`) makes no progress: fault `type`.

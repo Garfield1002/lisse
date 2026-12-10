@@ -7,15 +7,17 @@
  * `encode` returns it to Lisse code, and `dumps` gives its canonical text. `decode` reads either form of JSON object
  * (a Map, or a plain object as JSON.parse makes it).
  *
- * Data is written as a tree: equal data encodes equally, whatever sharing the implementation had. Functions and plans
- * have no equality, so they keep their identity: one reached twice is written once, in `shared`. Both directions are
+ * Data is written as a tree: equal data encodes equally, whatever sharing the implementation had. Functions, plans and
+ * types that hold a function have no equality, so they keep their identity: one that occurs more than once in the
+ * written tree, however it is reached, is written once, in `shared`. Both directions are
  * iterative and call `tick` every POLL_EVERY parts. Decoding validates everything: a malformed encoding is the fault
  * `bad_value`, never another exception. Values that can't be written are the fault `unencodable`.
  */
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe, cp_compare } = L.values;
+  const { Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe, cp_compare, well_formed } =
+    L.values;
   const { Global, CoreError, prepare, free_vars, _ident, VERSION } = L.core;
   const { Env, UNINIT, make_closure, POLL_EVERY, Call } = L.machine;
   const T = L.types;
@@ -28,6 +30,7 @@
     "$type", "$brand", "$plan"];
   const PRIMS = new Set(T.PRIMS);
   const UNARY = ["List", "Map", "Option", "Known", "Plan"];
+  const SHARED_MARKERS = ["$fn", "$partial", "$contract", "$plan", "$type"];   // what an entry of `shared` may be
   const NOPARTS = Object.freeze({ noparts: true });   // leaf(): "this value has parts" (null is a leaf: null)
 
   function sorted(keys) { return Array.from(keys).sort(cp_compare); }
@@ -70,6 +73,7 @@
     const dot = path.indexOf(".");
     const name = dot < 0 ? path : path.slice(0, dot);
     const op = dot < 0 ? "" : path.slice(dot + 1);
+    if (dot >= 0 && !op) return null;
     let v = !name.startsWith("lisse:") && lib_has(name) ? lib_get(name) : undefined;
     if (v === undefined || v === null) return null;
     if (op) {
@@ -102,7 +106,8 @@
 
     /* The encoding of a value with no parts, or NOPARTS if x has parts. */
     leaf(x) {
-      if (x === null || x === true || x === false || typeof x === "string") return x;
+      if (x === null || x === true || x === false) return x;
+      if (typeof x === "string") return well_formed(x);   // as for any string from the host: a lone surrogate is U+FFFD
       if (typeof x === "number") return norm(x);
       if ((x instanceof Native || x instanceof Closure || x instanceof Partial || x instanceof T.TypeCtor) && this.lib.has(x))
         return obj([["$lib", this.lib.get(x)]]);
@@ -115,14 +120,14 @@
         throw new Fault("unencodable", `the type constructor ${x.name} can't be encoded`);
       }
       const k = x !== undefined && x !== null && typeof x === "object" ? x.KIND : undefined;
-      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", x.ref], ["type", x.type]])]]);
+      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", well_formed(x.ref)], ["type", well_formed(x.type)]])]]);
       if (k === "function" && typeof x.field_types === "function") return obj([["$command", x.name]]);
       return NOPARTS;
     }
 
     /* The parts of a value with parts, in the order build() consumes them. */
     parts(x) {
-      if (x instanceof Map) return sorted(x.keys()).map(k => x.get(k));
+      if (x instanceof Map) return _keys(x).map(k => x.get(k));
       if (Array.isArray(x)) return x;
       if (x instanceof Tagged) return x.value !== NOPAY ? [x.value] : [];
       if (x instanceof Closure) return this.closure_captures(x).map(p => p[1]);
@@ -157,7 +162,8 @@
           if (v === UNINIT)
             throw new Fault("uninitialized", `can't encode a function capturing ${name} before its recursive ` +
               "definition is complete");
-          if (lib_has(name) && lib_get(name) === v) continue;    // the standard library's own: the decoder has it
+          // the standard library's own (lisse:NAME always is): the decoder has it
+          if ((lib_has(name) && lib_get(name) === v) || name.startsWith("lisse:")) continue;
           got.push([name, v]);
         }
         this.captures.set(c, got);
@@ -167,12 +173,15 @@
 
     build(x, ps) {
       if (x instanceof Map) {
-        const keys = sorted(x.keys());
+        const keys = _keys(x).map(well_formed);
         const r = new Map(keys.map((k, i) => [k, ps[i]]));
         return keys.some(k => k.startsWith("$")) ? obj([["$record", r]]) : r;
       }
       if (Array.isArray(x)) return ps;
-      if (x instanceof Tagged) return ps.length ? obj([["$tag", x.tag], ["value", ps[0]]]) : obj([["$tag", x.tag]]);
+      if (x instanceof Tagged) {
+        const tag = well_formed(x.tag);
+        return ps.length ? obj([["$tag", tag], ["value", ps[0]]]) : obj([["$tag", tag]]);
+      }
       if (x instanceof Closure) {
         const names = this.closure_captures(x).map(p => p[0]);
         const node = x.node;
@@ -187,9 +196,9 @@
         return obj([["$partial", obj([["bound", new Map(keys.map((k, i) => [k, ps[i + 1]]))], ["fn", ps[0]]])]]);
       }
       if (x instanceof T.Contracted)
-        return obj([["$contract", obj([["fn", ps[0]], ["label", x.label], ["type", ps[1].get("$type")]])]]);
+        return obj([["$contract", obj([["fn", ps[0]], ["label", well_formed(x.label)], ["type", _desc(ps[1])]])]]);
       if (x instanceof T.Type) return obj([["$type", _type_build(x, ps)]]);
-      if (x instanceof T.Branded) return obj([["$brand", obj([["type", ps[0].get("$type")], ["value", ps[1]]])]]);
+      if (x instanceof T.Branded) return obj([["$brand", obj([["type", _desc(ps[0])], ["value", ps[1]]])]]);
       if (x instanceof Plan) {
         const n = x.node;
         const h = n[0];
@@ -198,11 +207,27 @@
         if (h === "map" || h === "bind") return obj([["$plan", [h, ps[0], ps[1]]]]);
         if (h === "all") return obj([["$plan", ["all", ps]]]);
         if (h === "attempt") return obj([["$plan", ["attempt", ps[0]]]]);
-        return obj([["$plan", ["check", ps[0].get("$type"), ps[1], n[3]]]]);
+        return obj([["$plan", ["check", _desc(ps[0]), ps[1], well_formed(n[3])]]]);
       }
       throw new Fault("internal", `can't build ${js_type(x)}`);
     }
   }
+
+  /* A record's keys, in code-point order. A record from the host may have keys that aren't strings. */
+  function _keys(r) {
+    const raw = Array.from(r.keys());
+    if (!raw.every(k => typeof k === "string"))
+      throw new Fault("unencodable", "a record whose keys aren't all strings can't be encoded");
+    const wf = raw.map(well_formed);
+    if (wf.every((k, i) => k === raw[i])) return sorted(raw);
+    if (new Set(wf).size !== wf.length)
+      throw new Fault("unencodable", "a record with two keys that are the same string once made well-formed " +
+        "(lone surrogates) can't be encoded");
+    return raw.map((k, i) => [wf[i], k]).sort((a, b) => cp_compare(a[0], b[0])).map(p => p[1]);
+  }
+
+  /* A type part's encoding as a descriptor: {"$type": D} is D; a shared type ({"$shared": i}) stays as it is. */
+  function _desc(p) { return p instanceof Map && p.size === 1 && p.has("$type") ? p.get("$type") : p; }
 
   function _what(x) {
     try {
@@ -237,7 +262,7 @@
 
   function _type_build(t, ps) {
     const c = t.ctor, a = t.args;
-    const d = ps.map(p => (p instanceof Map && p.size === 1 && p.has("$type") ? p.get("$type") : p));
+    const d = ps.map(_desc);
     if (PRIMS.has(c)) return c;
     if (c === "Ref") return a[0] === null || a[0] === undefined ? ["Ref"] : ["Ref", a[0]];
     if (c === "Record") {
@@ -277,63 +302,92 @@
     return out[0];
   }
 
+  /* Does x have identity rather than equality? Functions and plans, and types that hold a function (a refinement or
+     a Lazy part, also inside a nominal type): those have no equality, so only the very same value is the same. */
+  function identity(x) {
+    return is_sharable(x) || (x instanceof T.Type && x.has_fn);
+  }
+
   /* The envelope of v. A generator: it yields what tick() returns every POLL_EVERY parts (a request for the
      machine, from a native) and returns the envelope. */
   function* encode_gen(v, tick) {
     const enc = new _Enc(tick);
-    // Pass 1: count how often each function or plan is reached, and find the cycles: each is broken at a closure on
-    // it, which is then written once (in `shared`) and referred to.
-    const count = new Map(), state = new Map(), pos = new Map(), path = [], forced = new Set();
-    let work = [[ENTER, v]];
-    while (work.length) {
-      const [op, x] = work.pop();
-      if (op === EXIT) {
-        state.set(x, 2);
-        path.pop();
-        continue;
+    // Pass 1: the value graph. Its nodes are the values with parts (numbered in the order found), each with its parts
+    // (the node numbers of those with parts, null for the others).
+    const num = new Map(), nodes = [], parts = [], kids = [], todo = [];
+    const node = x => {
+      if (enc.leaf(x) !== NOPARTS) return null;
+      let i = num.get(x);
+      if (i === undefined) {
+        i = nodes.length;
+        num.set(x, i);
+        nodes.push(x);
+        parts.push(null);
+        kids.push(null);
+        todo.push(i);
       }
-      const r = enc.step();
-      if (r !== null && r !== undefined) yield r;
-      if (enc.leaf(x) !== NOPARTS) continue;
-      count.set(x, (count.get(x) || 0) + 1);
-      const st = state.get(x);
-      if (st === 1) {          // back to a value still being walked: a cycle
-        let broke = false;
-        for (let i = path.length - 1; i >= pos.get(x); i--) {
-          if (path[i] instanceof Closure) {
-            forced.add(path[i]);
-            broke = true;
-            break;
-          }
-        }
-        if (!broke) throw new Fault("internal", "a cycle that passes through no closure");
-        continue;
+      return i;
+    };
+    const root = node(v);
+    while (todo.length) {
+      const i = todo.pop();
+      const ps = parts[i] = enc.parts(nodes[i]);
+      const ks = [];
+      for (const p of ps) {
+        const r = enc.step();
+        if (r !== null && r !== undefined) yield r;
+        ks.push(node(p));
       }
-      if (st === 2) continue;
-      state.set(x, 1);
-      pos.set(x, path.length);
-      path.push(x);
-      work.push([EXIT, x]);
-      const ps = enc.parts(x);
-      for (let i = ps.length - 1; i >= 0; i--) work.push([ENTER, ps[i]]);
+      kids[i] = ks;
     }
 
-    // Pass 2: write. Data is written where it occurs (each part once: the JSON shares it); a shared function or plan
-    // is written in `shared`, in the order first met, and referred to by index.
-    const index = new Map(), bodies = [], memo = new Map();
+    // Pass 2: how often each node occurs in the written tree (see encoding.py), counted up to 2 over the
+    // data-to-node edges in topological order.
+    const n = nodes.length;
+    const ident = nodes.map(identity);
+    const occurs = new Array(n).fill(0), indeg = new Array(n).fill(0);
+    if (root !== null) occurs[root] = 1;
+    for (let i = 0; i < n; i++) {
+      for (const k of kids[i]) {
+        if (k === null) continue;
+        if (ident[i]) occurs[k] = Math.min(2, occurs[k] + 1);
+        else indeg[k] += 1;
+      }
+    }
+    const ready = [];
+    for (let i = 0; i < n; i++) if (indeg[i] === 0) ready.push(i);
+    let done = 0;
+    while (ready.length) {
+      const i = ready.pop();
+      done += 1;
+      const r = enc.step();
+      if (r !== null && r !== undefined) yield r;
+      if (ident[i]) continue;
+      for (const k of kids[i]) {
+        if (k === null) continue;
+        occurs[k] = Math.min(2, occurs[k] + occurs[i]);
+        indeg[k] -= 1;
+        if (indeg[k] === 0) ready.push(k);
+      }
+    }
+    if (done !== n) throw new Fault("internal", "a cycle that passes through no value with identity");
 
-    const shared = x => is_sharable(x) && ((count.get(x) || 0) > 1 || forced.has(x));
+    // Pass 3: write. Data is written where it occurs (each node once: the JSON shares it); a value with identity that
+    // occurs more than once is written in `shared`, in the order first met, and referred to by index.
+    const index = new Map(), bodies = [], memo = new Map(), busy = new Set();
 
-    function* write(root, body) {
+    function* write(root, top0) {
       const vals = [];
-      const work = [[ENTER, root, body]];
+      const work = [[ENTER, root, top0]];
       while (work.length) {
         const [op, x, top] = work.pop();
         if (op === EXIT) {
-          const k = enc.parts(x).length;
+          const i = num.get(x);
+          busy.delete(i);
+          const k = parts[i].length;
           const got = k ? vals.splice(vals.length - k, k) : [];
           const j = enc.build(x, got);
-          if (!top) memo.set(x, j);
+          if (!top) memo.set(i, j);
           vals.push(j);
           continue;
         }
@@ -344,23 +398,26 @@
           vals.push(lf);
           continue;
         }
-        if (!top && shared(x)) {
-          let i = index.get(x);
-          if (i === undefined) {
-            i = bodies.length;
-            index.set(x, i);
+        const i = num.get(x);
+        if (!top && ident[i] && occurs[i] > 1) {
+          let s = index.get(i);
+          if (s === undefined) {
+            s = bodies.length;
+            index.set(i, s);
             bodies.push(x);
           }
-          vals.push(obj([["$shared", i]]));
+          vals.push(obj([["$shared", s]]));
           continue;
         }
-        if (!top && memo.has(x)) {
-          vals.push(memo.get(x));
+        if (!top && memo.has(i)) {
+          vals.push(memo.get(i));
           continue;
         }
+        if (busy.has(i)) throw new Fault("internal", "the encoder met a value inside itself");   // never loop
+        busy.add(i);
         work.push([EXIT, x, top]);
-        const ps = enc.parts(x);
-        for (let i = ps.length - 1; i >= 0; i--) work.push([ENTER, ps[i], false]);
+        const ps = parts[i];
+        for (let m = ps.length - 1; m >= 0; m--) work.push([ENTER, ps[m], false]);
       }
       return vals[0];
     }
@@ -513,6 +570,9 @@
       }
       _need(!this.busy.has(v), "a cycle that passes through no function's captures");
       const body = this.shared[v];
+      // only what the encoder shares: a function, a plan, or a type without equality (data is written in place)
+      _need(_plain_json(body) && rec_keys(body).length === 1 && SHARED_MARKERS.includes(rec_keys(body)[0]),
+        "an entry of shared is a function, a plan or a type that holds a function");
       if (_plain_json(body) && _same_keys(body, ["$fn"])) {
         const c = this.closure(rec_get(body, "$fn"));    // allocated now, completed later: a cycle through it closes
         this.memo.set(v, c);
@@ -521,6 +581,8 @@
       }
       this.busy.add(v);
       const done = ps => {
+        _need(!(ps[0] instanceof T.Type) || ps[0].has_fn,
+          "an entry of shared is a type only if it holds a function (other types are written in place)");
         this.busy.delete(v);
         this.memo.set(v, ps[0]);
         return ps[0];
@@ -565,7 +627,8 @@
       this.only(x, ["$host"], "$host");
       _need(v === "ref" || v === "Ref", "$host is ref or Ref");
       const f = this.hv(v);
-      _need(f !== undefined && f !== null, `${v} needs a host that declares a reference domain`);
+      _need(v === "ref" ? f === L.host.REF : f instanceof T.TypeCtor && f.name === "Ref",
+        `${v} needs a host that declares a reference domain`);
       vals.push(f);
     }
 
@@ -706,6 +769,14 @@
         vals.push(prim(d));
         return;
       }
+      if (_plain_json(d)) {            // a shared type (one without equality): {"$shared": i}
+        _need(_same_keys(d, ["$shared"]), "a type descriptor is a name, [ctor, ...] or {$shared: i}");
+        this.sub(work, [d], ps => {
+          _need(ps[0] instanceof T.Type, "a $shared type descriptor names a type");
+          return ps[0];
+        });
+        return;
+      }
       _need(Array.isArray(d) && d.length > 0 && typeof d[0] === "string", "a type descriptor is a name or [ctor, ...]");
       const c = d[0], a = d.slice(1);
       try {
@@ -750,7 +821,7 @@
           }
           const iface = _str(a[0], "an interface name");
           const ctor = this.hv("Ref");
-          _need(ctor !== undefined && ctor !== null, "a Ref type needs a host that declares a reference domain");
+          _need(ctor instanceof T.TypeCtor && ctor.name === "Ref", "a Ref type needs a host that declares a reference domain");
           vals.push(ctor.build([iface]));
         } else {
           throw bad(`a malformed type descriptor ${_repr(c.slice(0, 40))}`);
@@ -772,6 +843,7 @@
           if (vars_ instanceof Map) vars_.set(k, v); else vars_[k] = v;
         }
       }
+      _need(this.memo.size === this.shared.length, "an entry of shared that nothing refers to");
       if (this.brands.length && (this.machine === null || this.machine === undefined))
         throw bad("a branded value can only be decoded by a runtime (its representation is checked)");
       for (const b of this.brands)
@@ -807,13 +879,23 @@
 
   // ------------------------------------------------------------------------------------------------- the library
 
+  /* A call target that calls the machine's poll at once. A native's Call costs the machine a step or two, and the
+     machine polls every POLL_EVERY steps: a tick per POLL_EVERY parts would poll once per million parts. */
+  const _POLL_NOW = Object.freeze({
+    apply(machine, args, named) {
+      if (machine.poll !== null && machine.poll !== undefined) machine.poll();
+      return null;
+    },
+  });
+
   /* The value's encoding (spec/values.md), as Lisse data: {lisse: 1, value, shared?}. */
   function* b_encode(value) {
-    return yield* encode_gen(value, () => new Call(L.stdlib._TICK, []));
+    return yield* encode_gen(value, () => new Call(_POLL_NOW, []));
   }
 
   H.lib_set("encode", new Native("encode", [["value", true]], b_encode, true));
 
-  L.encoding = { ENTER, EXIT, SHARABLE, MARKERS, PRIMS, UNARY, _lib_names, _lib_value, _Enc, _find, _type_parts,
-    _type_build, plain_ast, encode_gen, drive, encode, bad, _need, _str, _Dec, decode_gen, decode, b_encode };
+  L.encoding = { ENTER, EXIT, SHARABLE, MARKERS, PRIMS, UNARY, SHARED_MARKERS, _lib_names, _lib_value, _Enc, _find,
+    _keys, _desc, _type_parts, _type_build, plain_ast, identity, encode_gen, drive, encode, bad, _need, _str, _Dec,
+    decode_gen, decode, _POLL_NOW, b_encode };
 })();

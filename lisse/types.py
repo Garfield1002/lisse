@@ -554,7 +554,10 @@ def _check_body(value, t, ctx, path):
                       ("" if required == len(ps) else f" to {len(ps)}"))
             f.mismatch = True
             raise f
-        return Contracted(value, t, ctx.label + path_str(path))
+        label = ctx.label + path_str(path)
+        if type(value) is Contracted and value.label == label and _same_type(value.type, t):
+            return value            # already wrapped by this very contract: wrapping it again checks nothing more
+        return Contracted(value, t, label)
     if c == "List":
         if k != "list":
             raise mismatch(ctx.label, t, value, path)

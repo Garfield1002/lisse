@@ -608,7 +608,10 @@
         f.mismatch = true;
         throw f;
       }
-      return new Contracted(value, t, ctx.label + path_str(path));
+      const label = ctx.label + path_str(path);
+      if (value instanceof Contracted && value.label === label && _same_type(value.type, t))
+        return value;           // already wrapped by this very contract: wrapping it again checks nothing more
+      return new Contracted(value, t, label);
     }
     if (c === "List") {
       if (k !== "list") throw mismatch(ctx.label, t, value, path);
