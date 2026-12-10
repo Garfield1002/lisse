@@ -321,13 +321,18 @@ class EffectContext:
         self.operation = op.name
 
     def allows(self, action, ref, args=None):
-        """Would the current context allow `action` on resource `ref` (a RefValue or (type, id))? Canonicalizes the
-        reference first; anything that can't be validated is refused."""
+        """Would the current context allow `action` on resource `ref` (a RefValue or (type, id))? A reference to a
+        resource type of another provider is canonicalized first (anything that can't be validated is refused); a
+        provider's own references are taken as it gives them (it is trusted, and it is the one that canonicalizes
+        them)."""
         from .host import RefValue
         if not isinstance(ref, RefValue):
             ref = RefValue(*ref)
         try:
-            ref = self._rt._canonical(ref)
+            own = self._rt.rtypes.get(ref.type, (None,))[0] == self._op.provider
+            ref = ref if own else self._rt._canonical(ref)
+            if own and ref.type not in self._rt.rtypes:
+                return False
         except Fault:
             return False
         d = self._rt._decide(self._exec, self._state, self._op, args if args is not None else {}, [ref], action)
