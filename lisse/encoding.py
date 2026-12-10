@@ -4,8 +4,9 @@
                                                         function or plan: {"$shared": i} stands for entry i)
 
 Data (null, booleans, numbers, strings, lists, records, tagged values, types, references, branded values) is
-written as a tree: equal data encodes equally, whatever sharing the implementation had. Functions and plans have
-no equality, so they keep their identity: one reached twice is written once, in `shared`. That is also how a
+written as a tree: equal data encodes equally, whatever sharing the implementation had. Functions, plans and types
+that hold a function (a refinement or a Lazy part) have no equality, so they keep their identity: one that occurs
+more than once in the written tree, however it is reached, is written once, in `shared`. That is also how a
 recursive closure is written (a `letrec` function captures itself), and every cycle a Lisse value can have passes
 through a closure's captures (bindings are immutable, so only a function, which reads its names later, can see
 itself).
@@ -16,7 +17,7 @@ language applies: a malformed encoding is the fault `bad_value`, never another e
 written (an interpreter-internal function, a host object) are the fault `unencodable`.
 """
 
-from .values import (Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe)
+from .values import (Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe, well_formed)
 from .core import Global, CoreError, prepare, free_vars, _ident, VERSION
 from .machine import Env, UNINIT, make_closure, POLL_EVERY
 from . import types as T
@@ -27,6 +28,7 @@ MARKERS = ("$record", "$tag", "$shared", "$fn", "$lib", "$host", "$command", "$r
            "$type", "$brand", "$plan")
 PRIMS = frozenset(T.PRIMS)
 UNARY = ("List", "Map", "Option", "Known", "Plan")
+SHARED_MARKERS = ("$fn", "$partial", "$contract", "$plan", "$type")     # what an entry of `shared` may be
 
 
 def _lib_names():
@@ -51,8 +53,8 @@ def _lib_names():
 
 def _lib_value(path):
     from . import stdlib as S
-    name, _, op = path.partition(".")
-    v = S.LIB.get(name) if not name.startswith("lisse:") else None
+    name, dot, op = path.partition(".")
+    v = S.LIB.get(name) if not name.startswith("lisse:") and not (dot and not op) else None
     if v is None:
         return None
     if op:
@@ -81,9 +83,11 @@ class _Enc:
 
     def leaf(self, x):
         """The encoding of a value with no parts, or None if x has parts."""
-        if x is None or x is True or x is False or type(x) is str:
+        if x is None or x is True or x is False:
             return x
         t = type(x)
+        if t is str:
+            return well_formed(x)        # as for any string from the host: a lone surrogate becomes U+FFFD
         if t is int or t is float:
             return norm(x)
         if t in (Native, Closure, Partial, T.TypeCtor) and id(x) in self.lib:
@@ -98,7 +102,7 @@ class _Enc:
             raise Fault("unencodable", f"the type constructor {x.name} can't be encoded")
         k = getattr(x, "KIND", None)
         if k == "ref" and hasattr(x, "ref"):
-            return {"$ref": {"ref": x.ref, "type": x.type}}
+            return {"$ref": {"ref": well_formed(x.ref), "type": well_formed(x.type)}}
         if k == "function" and hasattr(x, "field_types"):
             return {"$command": x.name}
         return None
@@ -107,7 +111,7 @@ class _Enc:
         """The parts of a value with parts, in the order build() consumes them."""
         t = type(x)
         if t is dict:
-            return [x[k] for k in sorted(x)]
+            return [x[k] for k in _keys(x)]
         if t is list:
             return x
         if t is Tagged:
@@ -152,9 +156,9 @@ class _Enc:
                 if v is UNINIT:
                     raise Fault("uninitialized", f"can't encode a function capturing {name} before its recursive "
                                                  "definition is complete")
-                if S.LIB.get(name, ABSENT) is v:
-                    continue            # the standard library's own: the decoder has it
-                got.append((name, v))
+                if S.LIB.get(name, ABSENT) is v or name.startswith("lisse:"):
+                    continue            # the standard library's own (lisse:NAME always is): the decoder has it
+                got.append((str.__str__(name), v))     # a plain string (free_vars gives Global markers)
             self.captures[id(c)] = got
             self.keep.append(c)
         return got
@@ -162,12 +166,12 @@ class _Enc:
     def build(self, x, ps):
         t = type(x)
         if t is dict:
-            r = dict(zip(sorted(x), ps))
+            r = dict(zip(map(well_formed, _keys(x)), ps))
             return {"$record": r} if any(k.startswith("$") for k in r) else r
         if t is list:
             return ps
         if t is Tagged:
-            return {"$tag": x.tag, "value": ps[0]} if ps else {"$tag": x.tag}
+            return {"$tag": well_formed(x.tag), "value": ps[0]} if ps else {"$tag": well_formed(x.tag)}
         if t is Closure:
             names = [n for n, _ in self.closure_captures(x)]
             node = x.node
@@ -178,11 +182,11 @@ class _Enc:
         if t is Partial:
             return {"$partial": {"bound": dict(zip(sorted(x.bound), ps[1:])), "fn": ps[0]}}
         if t is T.Contracted:
-            return {"$contract": {"fn": ps[0], "label": x.label, "type": ps[1]["$type"]}}
+            return {"$contract": {"fn": ps[0], "label": well_formed(x.label), "type": _desc(ps[1])}}
         if isinstance(x, T.Type):
             return {"$type": _type_build(x, ps)}
         if t is T.Branded:
-            return {"$brand": {"type": ps[0]["$type"], "value": ps[1]}}
+            return {"$brand": {"type": _desc(ps[0]), "value": ps[1]}}
         if t is Plan:
             n = x.node
             h = n[0]
@@ -196,8 +200,26 @@ class _Enc:
                 return {"$plan": ["all", ps]}
             if h == "attempt":
                 return {"$plan": ["attempt", ps[0]]}
-            return {"$plan": ["check", ps[0]["$type"], ps[1], n[3]]}
+            return {"$plan": ["check", _desc(ps[0]), ps[1], well_formed(n[3])]}
         raise Fault("internal", f"can't build {type(x).__name__}")
+
+
+def _keys(r):
+    """A record's keys, in code-point order. A record from the host may have keys that aren't strings."""
+    if not all(isinstance(k, str) for k in r):
+        raise Fault("unencodable", "a record whose keys aren't all strings can't be encoded")
+    keys = sorted(r)
+    if any(well_formed(k) is not k for k in keys):
+        keys = sorted(r, key=well_formed)
+        if len({well_formed(k) for k in keys}) != len(keys):
+            raise Fault("unencodable", "a record with two keys that are the same string once made well-formed "
+                                       "(lone surrogates) can't be encoded")
+    return keys
+
+
+def _desc(p):
+    """A type part's encoding as a descriptor: {"$type": D} is D; a shared type ({"$shared": i}) stays as it is."""
+    return p["$type"] if type(p) is dict and len(p) == 1 and "$type" in p else p
 
 
 def _what(x):
@@ -236,7 +258,7 @@ def _type_parts(t):
 
 def _type_build(t, ps):
     c, a = t.ctor, t.args
-    d = [p["$type"] if type(p) is dict and "$type" in p and len(p) == 1 else p for p in ps]
+    d = [_desc(p) for p in ps]
     if c in PRIMS:
         return c
     if c == "Ref":
@@ -277,64 +299,100 @@ def plain_ast(e):
     return out[0]
 
 
+def identity(x):
+    """Does x have identity rather than equality? Functions and plans, and types that hold a function (a refinement or
+    a Lazy part, also inside a nominal type): those have no equality, so only the very same value is the same."""
+    t = type(x)
+    return t in SHARABLE or isinstance(x, T.Type) and x.has_fn
+
+
 def encode_gen(v, tick):
     """The envelope of v. A generator: it yields what tick() returns every POLL_EVERY parts (a request for the
     machine, from a native) and returns the envelope."""
     enc = _Enc(tick)
-    # Pass 1: count how often each function or plan is reached, and find the cycles: each is broken at a closure on
-    # it, which is then written once (in `shared`) and referred to.
-    count, state, pos, path, forced = {}, {}, {}, [], set()
-    work = [(ENTER, v)]
-    while work:
-        op, x = work.pop()
-        if op == EXIT:
-            state[id(x)] = 2
-            path.pop()
-            continue
+    # Pass 1: the value graph. Its nodes are the values with parts (numbered in the order found), each with its parts
+    # (the node numbers of those with parts, None for the others).
+    num, nodes, parts, kids = {}, [], [], []
+
+    def node(x):
+        if x is None or enc.leaf(x) is not None:
+            return None
+        i = num.get(id(x))
+        if i is None:
+            i = num[id(x)] = len(nodes)
+            nodes.append(x)
+            parts.append(None)
+            kids.append(None)
+            todo.append(i)
+        return i
+    todo = []
+    root = node(v)
+    while todo:
+        i = todo.pop()
+        ps = parts[i] = enc.parts(nodes[i])
+        ks = []
+        for p in ps:
+            r = enc.step()
+            if r is not None:
+                yield r
+            ks.append(node(p))
+        kids[i] = ks
+
+    # Pass 2: how often each node occurs in the written tree. Data is written where it occurs and a value with
+    # identity once (inline, or as an entry of `shared` when it occurs more than once), so a node occurs once per path
+    # to it that starts at the root or at a part of a value with identity and passes through data only. Counted up to
+    # 2, over the data-to-node edges in topological order (data has no cycle of its own: every cycle passes through a
+    # closure's captures). A cycle always has a value with identity on it that occurs at least twice (where the path
+    # from the root enters it, it is reached a second time), so writing shared values once terminates.
+    n = len(nodes)
+    ident = [identity(x) for x in nodes]
+    occurs, indeg = [0] * n, [0] * n
+    if root is not None:
+        occurs[root] = 1
+    for i in range(n):
+        for k in kids[i]:
+            if k is not None:
+                if ident[i]:
+                    occurs[k] = min(2, occurs[k] + 1)
+                else:
+                    indeg[k] += 1
+    ready = [i for i in range(n) if indeg[i] == 0]
+    done = 0
+    while ready:
+        i = ready.pop()
+        done += 1
         r = enc.step()
         if r is not None:
             yield r
-        if enc.leaf(x) is not None or x is None or x is True or x is False:
+        if ident[i]:
             continue
-        i = id(x)
-        count[i] = count.get(i, 0) + 1
-        st = state.get(i)
-        if st == 1:             # back to a value still being walked: a cycle
-            for y in reversed(path[pos[i]:]):
-                if type(y) is Closure:
-                    forced.add(id(y))
-                    break
-            else:
-                raise Fault("internal", "a cycle that passes through no closure")
-            continue
-        if st == 2:
-            continue
-        state[i] = 1
-        pos[i] = len(path)
-        path.append(x)
-        work.append((EXIT, x))
-        work.extend((ENTER, k) for k in reversed(enc.parts(x)))
+        for k in kids[i]:
+            if k is not None:
+                occurs[k] = min(2, occurs[k] + occurs[i])
+                indeg[k] -= 1
+                if indeg[k] == 0:
+                    ready.append(k)
+    if done != n:
+        raise Fault("internal", "a cycle that passes through no value with identity")
 
-    # Pass 2: write. Data is written where it occurs (each part once: the JSON shares it); a shared function or plan
-    # is written in `shared`, in the order first met, and referred to by index.
-    index, bodies, memo = {}, [], {}
+    # Pass 3: write. Data is written where it occurs (each node once: the JSON shares it); a value with identity that
+    # occurs more than once is written in `shared`, in the order first met, and referred to by index.
+    index, bodies, memo, busy = {}, [], {}, set()
 
-    def shared(x):
-        return type(x) in SHARABLE and (count.get(id(x), 0) > 1 or id(x) in forced)
-
-    def write(root, body):
+    def write(root, top):
         vals = []
-        work = [(ENTER, root, body)]
+        work = [(ENTER, root, top)]
         while work:
             op, x, top = work.pop()
             if op == EXIT:
-                ps = enc.parts(x)
-                k = len(ps)
+                i = num[id(x)]
+                busy.discard(i)
+                k = len(parts[i])
                 got = vals[len(vals) - k:] if k else []
                 del vals[len(vals) - k:]
                 j = enc.build(x, got)
                 if not top:
-                    memo[id(x)] = j
+                    memo[i] = j
                 vals.append(j)
                 continue
             r = enc.step()
@@ -344,18 +402,22 @@ def encode_gen(v, tick):
             if lf is not None or x is None:
                 vals.append(lf)
                 continue
-            if not top and shared(x):
-                i = index.get(id(x))
-                if i is None:
-                    i = index[id(x)] = len(bodies)
+            i = num[id(x)]
+            if not top and ident[i] and occurs[i] > 1:
+                s = index.get(i)
+                if s is None:
+                    s = index[i] = len(bodies)
                     bodies.append(x)
-                vals.append({"$shared": i})
+                vals.append({"$shared": s})
                 continue
-            if not top and id(x) in memo:
-                vals.append(memo[id(x)])
+            if not top and i in memo:
+                vals.append(memo[i])
                 continue
+            if i in busy:       # the analysis above makes this impossible: never loop
+                raise Fault("internal", "the encoder met a value inside itself")
+            busy.add(i)
             work.append((EXIT, x, top))
-            work.extend((ENTER, k, False) for k in reversed(enc.parts(x)))
+            work.extend((ENTER, k, False) for k in reversed(parts[i]))
         return vals[0]
 
     value = yield from write(v, False)
@@ -510,7 +572,10 @@ class _Dec:
             return
         _need(v not in self.busy, "a cycle that passes through no function's captures")
         body = self.shared[v]
-        if type(body) is dict and set(body) == {"$fn"}:
+        # only what the encoder shares: a function, a plan, or a type without equality (data is written in place)
+        _need(type(body) is dict and len(body) == 1 and next(iter(body)) in SHARED_MARKERS,
+              "an entry of shared is a function, a plan or a type that holds a function")
+        if "$fn" in body:
             c = self.closure(body["$fn"])        # allocated now, completed later: a cycle through it closes
             self.memo[v] = c
             vals.append(c)
@@ -518,6 +583,8 @@ class _Dec:
         self.busy.add(v)
 
         def done(ps, v=v):
+            _need(not isinstance(ps[0], T.Type) or ps[0].has_fn,
+                  "an entry of shared is a type only if it holds a function (other types are written in place)")
             self.busy.discard(v)
             self.memo[v] = ps[0]
             return ps[0]
@@ -552,9 +619,11 @@ class _Dec:
 
     def m_host(self, x, v, vals, work):
         self.only(x, ["$host"], "$host")
+        from .host import REF
         _need(v in ("ref", "Ref"), "$host is ref or Ref")
         f = self.host_values.get(v)
-        _need(f is not None, f"{v} needs a host that declares a reference domain")
+        _need(f is REF if v == "ref" else type(f) is T.TypeCtor and f.name == "Ref",
+              f"{v} needs a host that declares a reference domain")
         vals.append(f)
 
     def m_command(self, x, v, vals, work):
@@ -687,6 +756,14 @@ class _Dec:
             _need(d in PRIMS, f"an unknown type {d[:40]!r}")
             vals.append(T.PRIM[d])
             return
+        if type(d) is dict:             # a shared type (one without equality): {"$shared": i}
+            _need(set(d) == {"$shared"}, "a type descriptor is a name, [ctor, ...] or {$shared: i}")
+
+            def is_type(ps):
+                _need(isinstance(ps[0], T.Type), "a $shared type descriptor names a type")
+                return ps[0]
+            self.sub(work, [d], is_type)
+            return
         _need(type(d) is list and d and type(d[0]) is str, "a type descriptor is a name or [ctor, ...]")
         c, a = d[0], d[1:]
         try:
@@ -725,7 +802,8 @@ class _Dec:
                     return
                 iface = _str(a[0], "an interface name")
                 ctor = self.host_values.get("Ref")
-                _need(ctor is not None, "a Ref type needs a host that declares a reference domain")
+                _need(type(ctor) is T.TypeCtor and ctor.name == "Ref",
+                      "a Ref type needs a host that declares a reference domain")
                 vals.append(ctor.build([iface]))
             else:
                 raise bad(f"a malformed type descriptor {c[:40]!r}")
@@ -742,6 +820,7 @@ class _Dec:
             vars_, caps = self.deferred.pop()
             for k in sorted(caps):
                 vars_[k] = yield from self.run(caps[k])
+        _need(len(self.memo) == len(self.shared), "an entry of shared that nothing refers to")
         if self.brands and self.machine is None:
             raise bad("a branded value can only be decoded by a runtime (its representation is checked)")
         for b in self.brands:
@@ -779,7 +858,20 @@ from . import stdlib as S  # noqa: E402
 from .machine import Call  # noqa: E402
 
 
+class _PollNow:
+    """A call target that calls the machine's poll at once. A native's Call costs the machine a step or two, and the
+    machine polls every POLL_EVERY steps: a tick per POLL_EVERY parts would poll once per million parts."""
+    __slots__ = ()
+
+    def apply(self, machine, args, named):
+        if machine.poll is not None:
+            machine.poll()
+
+
+_POLL_NOW = _PollNow()
+
+
 @S.native("encode", "value")
 def b_encode(value):
     """The value's encoding (spec/values.md), as Lisse data: {lisse: 1, value, shared?}."""
-    return (yield from encode_gen(value, lambda: Call(S._TICK, [])))
+    return (yield from encode_gen(value, lambda: Call(_POLL_NOW, [])))
