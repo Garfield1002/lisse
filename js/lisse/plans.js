@@ -466,7 +466,7 @@
         if (seen.has(x)) continue;
         seen.add(x);
         const c = x.ctor;
-        if (c === "Union") work.push(...x.args);
+        if (c === "Union") for (const u of x.args) work.push(u);      // never spread (the argument limit)
         else if (c === "Refine") work.push(x.args[0]);
         else if (c === "Nominal") work.push(x.args[1]);
         else if (c === "Lazy") work.push(this.force(x));

@@ -44,7 +44,7 @@ class Runtime:
         self.poll = poll
         self._env = host.values() if host is not None else {}
         self.machine = lisse.machine(self._env, poll)
-        self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module)
+        self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module, poll)
 
     def _reserved(self, name):
         return name in self._env or name in S.LIB or name.startswith("lisse:")
@@ -54,13 +54,14 @@ class Runtime:
 
     def load_module(self, name):
         """The record of module `name` (loading it, and what it needs, once per runtime). Fault module if it can't
-        be found or loaded (no such module, a parse error, a dependency cycle, a conflict)."""
+        be found or loaded (no such module, a parse error, a dependency cycle, a conflict: a module above it, as
+        `a` is for `a.b`, is a conflict here as it is in a program reading `a.b.x`)."""
         from .modules import valid_name, module_fault
         if self.modules is None:
             raise module_fault("this runtime has no module loader")
         if not valid_name(name) or self._reserved(name.split(".")[0]):
             raise module_fault(f"not a module name: {str(name)[:100]!r}")
-        return to_host(self.modules.load([name])[0], self.poll)
+        return to_host(self.modules.module(name), self.poll)
 
     def module_dependencies(self):
         """{name: [module names it reads]} for the modules loaded so far."""

@@ -252,7 +252,7 @@
       const kids = x instanceof Map ? Array.from(x.values()) : x;
       const todo = kids.filter(c => is_container(c) && !done.has(c));
       if (todo.length) {
-        stack.push(...todo);
+        for (const c of todo) stack.push(c);      // never spread: a list may be longer than the argument limit
         continue;
       }
       stack.pop();
@@ -280,8 +280,8 @@
         continue;
       }
       if (x === null) continue;
-      if (x instanceof Map) stack.push(...x.values());
-      else if (Array.isArray(x)) stack.push(...x);
+      if (x instanceof Map) for (const c of x.values()) stack.push(c);     // never spread (the argument limit)
+      else if (Array.isArray(x)) for (const c of x) stack.push(c);
       else return false;
     }
     return true;
@@ -305,7 +305,7 @@
       const out = [];
       items.forEach((x, i) => {
         if (i) out.push(sep);
-        if (Array.isArray(x)) out.push(...x); else out.push(x);
+        if (Array.isArray(x)) for (const y of x) out.push(y); else out.push(x);
       });
       return out;
     };

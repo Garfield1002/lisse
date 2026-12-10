@@ -14,15 +14,18 @@
   const { is_rec, rec_keys, rec_has, rec_get } = L.plans.H;
 
   const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const MAX_NAME = 1024;     // characters in a module name: a longer path is read as fields, never asked of a loader
 
   function module_fault(msg) { return new Fault("module", msg); }
 
-  /* A module name: identifiers joined by dots (a, a.b). */
+  /* One part of a module name: an identifier, not a keyword, special form or `_`. */
+  function _segment(s) {
+    return typeof s === "string" && NAME.test(s) && !L.host.KEYWORDS.has(s) && !L.core.SPECIAL.has(s) && s !== "_";
+  }
+
+  /* A module name: identifiers joined by dots (a, a.b), at most MAX_NAME characters. */
   function valid_name(name) {
-    const { KEYWORDS } = L.host;
-    const { SPECIAL } = L.core;
-    return typeof name === "string" && name.split(".").every(s => NAME.test(s) && !KEYWORDS.has(s) &&
-      !SPECIAL.has(s) && s !== "_");
+    return typeof name === "string" && name.length <= MAX_NAME && name.split(".").every(_segment);
   }
 
   // --------------------------------------------------------------------------------------------------- loaders
@@ -40,26 +43,40 @@
 
   function _get_head(x) { return x instanceof Global && (x.name === "get" || x.name === "lisse:get"); }
 
-  /* Map {root: Map(path key -> path array)} for a prepared expression: every free (Global) name, with the literal
-     field paths read from it (`a.b.c` gives [a], [a, b], [a, b, c]). */
-  function free_paths(e) {
+  function _quoted_str(k) { return Array.isArray(k) && k.length === 2 && k[0] === "quote" && typeof k[1] === "string"; }
+
+  /* Map {root: trie} for a prepared expression: every free (Global) name, with the literal field paths read from it
+     as a trie Map {segment: trie} (`a.b.c` gives a -> b -> c). A path stops at the first segment that is no
+     identifier (a["b c"]), or where the name would pass MAX_NAME: what follows is read as plain fields. Each get
+     chain is walked once, from its outermost get, so this is linear in the size of e. tick() is called once per
+     node. Never spreads an array into arguments: a node may have any number of elements. */
+  function free_paths(e, tick = null) {
     const out = new Map();
-    const add = path => {
-      let m = out.get(path[0]);
-      if (m === undefined) out.set(path[0], m = new Map());
-      m.set(JSON.stringify(path), path);
-    };
     const work = [e];
     while (work.length) {
-      const x = work.pop();
-      if (x instanceof Global) add([x.name]);
-      else if (Array.isArray(x)) {
+      let x = work.pop();
+      if (tick !== null) tick();
+      if (x instanceof Global) {
+        if (!out.has(x.name)) out.set(x.name, new Map());
+      } else if (Array.isArray(x)) {
         if (x.length && x[0] === "quote") continue;
         if (x.length === 3 && _get_head(x[0])) {
-          const path = _path(x);
-          if (path !== null) add(path);
+          let keys = [];            // the literal keys read below the last computed one, outermost first
+          while (Array.isArray(x) && x.length === 3 && _get_head(x[0])) {
+            if (tick !== null) tick();
+            work.push(x[0]);
+            if (_quoted_str(x[2])) keys.push(x[2][1]);
+            else {
+              work.push(x[2]);
+              keys = [];
+            }
+            x = x[1];
+          }
+          if (x instanceof Global) _add_path(out, x.name, keys);
+          else work.push(x);
+        } else {
+          for (const c of x) work.push(c);
         }
-        work.push(...x);
       } else if (is_rec(x)) {
         for (const k of rec_keys(x)) work.push(rec_get(x, k));
       }
@@ -67,16 +84,19 @@
     return out;
   }
 
-  function _path(x) {
-    const keys = [];
-    while (Array.isArray(x) && x.length === 3 && _get_head(x[0])) {
-      const k = x[2];
-      if (!(Array.isArray(k) && k.length === 2 && k[0] === "quote" && typeof k[1] === "string")) return null;
-      keys.push(k[1]);
-      x = x[1];
+  /* keys: outermost first, so the path is read from the end. */
+  function _add_path(out, root, keys) {
+    let node = out.get(root);
+    if (node === undefined) out.set(root, node = new Map());
+    let size = root.length;
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const s = keys[i];
+      size += 1 + s.length;
+      if (!_segment(s) || size > MAX_NAME) break;
+      let next = node.get(s);
+      if (next === undefined) node.set(s, next = new Map());
+      node = next;
     }
-    if (!(x instanceof Global)) return null;
-    return [x.name].concat(keys.reverse());
   }
 
   function _cmp_tuple(a, b) {          // Python's tuple order on tuples of strings
@@ -90,22 +110,43 @@
   // -------------------------------------------------------------------------------------------------- resolver
 
   /* The modules of one runtime. loader(name) -> envelope or null. reserved(name) tells a name that is not a
-     module's (host or library). evaluate(prepared, bindings) evaluates a module's expression. */
+     module's (host or library). evaluate(prepared, bindings) evaluates a module's expression. poll: the
+     embedder's, called regularly while finding modules and before each call to the loader. */
   class Modules {
-    constructor(loader, reserved, evaluate) {
+    constructor(loader, reserved, evaluate, poll = null) {
       if (typeof loader !== "function") throw new TypeError("modules: a loader is a function name -> envelope | null");
       this.loader = loader;
       this.reserved = reserved;
       this.evaluate = evaluate;
+      this.poll = poll === undefined ? null : poll;
+      this.ticks = 0;
       this.sources = new Map();     // name -> source/envelope or null (asked once)
       this.compiled = new Map();    // name -> prepared expression
       this.loaded = new Map();      // name -> record
-      this.deps = new Map();        // name -> sorted module names it reads
+      this.deps = new Map();        // name -> sorted module names it reads (modules loaded successfully)
+    }
+
+    tick() {
+      this.ticks += 1;
+      if (this.poll !== null && this.ticks % L.machine.POLL_EVERY === 0) this.poll();
     }
 
     exists(name) {
       if (!this.sources.has(name)) {
-        let src = this.loader(name);
+        if (this.poll !== null) this.poll();
+        let src;
+        try {
+          src = this.loader(name);
+        } catch (ex) {
+          if (ex instanceof Fault) {
+            if (ex.code === "cancelled" || ex.code === "internal" || ex.code === "module") throw ex;
+            throw module_fault(`module ${name}: the loader failed (${ex.code})`);
+          }
+          // its text may hold host details (paths): only its kind is reported
+          const kind = ex !== null && typeof ex === "object" && ex.constructor && typeof ex.constructor.name === "string"
+            ? ex.constructor.name : typeof ex;
+          throw module_fault(`module ${name}: the loader failed (${kind})`);
+        }
         if (src === undefined) src = null;
         if (src !== null && typeof src !== "string" && !is_rec(src))
           throw new TypeError(`modules: the loader gave ${src === null ? "null" : typeof src} for ${name}`);
@@ -142,38 +183,30 @@
     }
 
     /* For an expression: [Map {root: binding plan}, the sorted module names it needs]. A plan is ["module", name]
-       or ["ns", Map(path key -> [path, name])] (a namespace: modules under a prefix that is no module itself).
-       exclude: names that are the evaluation's own values (a Map or a Set). */
+       or ["ns", [[path, name], ...]] (a namespace: modules under a prefix that is no module itself). Every literal
+       path's prefixes are asked of the loader (each trie node once, depth-first, children in name order); a module
+       under another module is a conflict. exclude: names that are the evaluation's own values (a Map or a Set). */
     plan(e, exclude = new Set()) {
       const plans = new Map(), needed = new Set();
-      const fp = free_paths(e);
+      const fp = free_paths(e, () => this.tick());
       for (const root of Array.from(fp.keys()).sort(cp_compare)) {
         if (exclude.has(root) || this.reserved(root) || !valid_name(root)) continue;
-        const paths = Array.from(fp.get(root).values()).sort((p, q) => (p.length - q.length) || _cmp_tuple(p, q));
-        const found = new Map();      // module name -> its path
-        for (const path of paths) {
-          const hits = [];
-          for (let i = 1; i <= path.length; i++) {
-            const n = path.slice(0, i).join(".");
-            if (this.exists(n)) hits.push(n);
+        const found = [];             // [path, name]
+        const stack = [[root, fp.get(root), null]];     // name, its trie node, the module above it (or null)
+        while (stack.length) {
+          let [name, kids, above] = stack.pop();
+          this.tick();
+          if (this.exists(name)) {
+            if (above !== null) throw module_fault(`modules ${above} and ${name} conflict: ${above} would hide ${name}`);
+            found.push([name.split("."), name]);
+            above = name;
           }
-          if (hits.length > 1) throw module_fault(`modules ${hits.join(" and ")} conflict: ${hits[0]} would hide ${hits[1]}`);
-          if (hits.length) found.set(hits[0], hits[0].split("."));
+          const segs = Array.from(kids.keys()).sort(cp_compare);
+          for (let i = segs.length - 1; i >= 0; i--) stack.push([name + "." + segs[i], kids.get(segs[i]), above]);
         }
-        if (found.has(root)) {
-          plans.set(root, ["module", root]);
-          needed.add(root);
-        } else if (found.size) {
-          const subs = Array.from(found.entries()).map(([n, p]) => [p, n]);
-          for (const [p] of subs) {  // a namespace's modules can't sit under one another (checked per path above)
-            for (const [q] of subs) {
-              if (p !== q && q.length >= p.length && p.every((s, i) => q[i] === s))
-                throw module_fault(`modules ${p.join(".")} and ${q.join(".")} conflict`);
-            }
-          }
-          plans.set(root, ["ns", subs]);
-          for (const [, n] of subs) needed.add(n);
-        }
+        if (found.length === 1 && found[0][1] === root) plans.set(root, ["module", root]);
+        else if (found.length) plans.set(root, ["ns", found]);
+        for (const [, n] of found) needed.add(n);
       }
       return [plans, Array.from(needed).sort(cp_compare)];
     }
@@ -199,15 +232,29 @@
       return out;
     }
 
+    /* The record of module `name` (a valid name), found as a program reading the literal path `name` would find
+       it: if a prefix of it is a module too (`a` for `a.b`), that is a conflict. */
+    module(name) {
+      const parts = name.split(".");
+      const above = [];
+      for (let i = 1; i < parts.length; i++) {
+        const p = parts.slice(0, i).join(".");
+        if (this.exists(p)) above.push(p);
+      }
+      if (!this.exists(name)) throw module_fault(`no module ${name}`);
+      if (above.length) throw module_fault(`modules ${above[0]} and ${name} conflict: ${above[0]} would hide ${name}`);
+      return this.load([name])[0];
+    }
+
     /* Load modules (and what they need), depth-first in name order; each once. */
     load(names) {
       const stack = names.slice().reverse().map(n => [n, null]);
-      const active = [];
+      const active = [], on_path = new Set(), deps = new Map();
       while (stack.length) {
         let [name, plans] = stack.pop();
         if (this.loaded.has(name)) continue;
         if (plans === null) {
-          if (active.includes(name)) {
+          if (on_path.has(name)) {
             const cycle = active.slice(active.indexOf(name)).concat([name]);
             throw module_fault(`a dependency cycle: ${cycle.join(" -> ")}`);
           }
@@ -215,15 +262,16 @@
           const e = this.compile(name);
           let needed;
           [plans, needed] = this.plan(e);
-          this.deps.set(name, needed);
+          deps.set(name, needed);
           active.push(name);
+          on_path.add(name);
           stack.push([name, plans]);
-          for (const n of needed.slice().reverse()) if (!this.loaded.has(n)) stack.push([n, null]);
+          for (let i = needed.length - 1; i >= 0; i--) if (!this.loaded.has(needed[i])) stack.push([needed[i], null]);
           continue;
         }
-        for (const n of this.deps.get(name)) {
+        for (const n of deps.get(name)) {
           if (!this.loaded.has(n)) {      // it was on the active path when pushed: a cycle
-            const cycle = active.includes(n) ? active.slice(active.indexOf(n)).concat([n]) : [name, n];
+            const cycle = on_path.has(n) ? active.slice(active.indexOf(n)).concat([n]) : [name, n];
             throw module_fault(`a dependency cycle: ${cycle.join(" -> ")}`);
           }
         }
@@ -236,11 +284,12 @@
         }
         if (!(rec instanceof Map)) throw module_fault(`module ${name} is not a record of bindings`);
         this.loaded.set(name, rec);
-        active.pop();
+        this.deps.set(name, deps.get(name));     // only now: a module that failed to load isn't reported
+        on_path.delete(active.pop());
       }
       return names.map(n => this.loaded.get(n));
     }
   }
 
-  L.modules = { NAME, module_fault, valid_name, DictLoader, _get_head, free_paths, _path, Modules };
+  L.modules = { NAME, MAX_NAME, module_fault, valid_name, DictLoader, _get_head, free_paths, Modules };
 })();

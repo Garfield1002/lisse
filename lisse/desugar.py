@@ -47,6 +47,22 @@ def parse_module(src):
         raise ParseError("nested too deeply to desugar (the host stack ran out)", 1, 1) from None
 
 
+class _TopScope:
+    """The names bound before a module's declaration i (first[name] < i), shared by all the declarations, so a
+    module's scopes cost O(1) each instead of a copy of every name before them. Supports what desugaring asks of a
+    scope: `name in scope` and `scope | names` (local names on top, kept in a small frozenset)."""
+    __slots__ = ("first", "i", "extra")
+
+    def __init__(self, first, i, extra=frozenset()):
+        self.first, self.i, self.extra = first, i, extra
+
+    def __contains__(self, name):
+        return name in self.extra or self.first.get(name, self.i) < self.i
+
+    def __or__(self, names):
+        return _TopScope(self.first, self.i, self.extra | frozenset(names))
+
+
 class Desugar:
     def __init__(self):
         self.n = 0
@@ -72,14 +88,15 @@ class Desugar:
         """Declarations -> nested let/letrec ending in {name: name, ...}: built from the last declaration back, so
         a module may have any number of them."""
         from .syntax import pattern_names
-        scopes, scope, exported = [], frozenset(), set()
-        for d in decls:
-            scopes.append(scope)
+        first = {}           # name -> the index of the first declaration binding it
+        scopes = []
+        for i, d in enumerate(decls):
+            scopes.append(_TopScope(first, i))
             names = pattern_names(d[1]) if d[0] == "let" else [n for n, _, _ in d[1]]
-            names = {self.bindable(n) for n in names if n != "_"}
-            exported |= names
-            scope = scope | names
-        body = {n: n for n in sorted(exported)}
+            for n in names:
+                if n != "_":
+                    first.setdefault(self.bindable(n), i)
+        body = {n: n for n in sorted(first)}
         for d, sc in reversed(list(zip(decls, scopes))):
             if d[0] == "let":
                 body = self.let(d[1], d[2], self.expr(d[3], sc, None), lambda _sc, b=body: b, sc, None)
@@ -213,27 +230,27 @@ class Desugar:
         # Types and defaults read only earlier parameters, but a library name used by an operator in them must not
         # resolve to *any* parameter of this function (the core refuses reading a later one), so for hygiene the
         # whole parameter list counts as shadowing.
-        all_names = frozenset(scope | {p[0] for p in params if isinstance(p[0], str) and p[0] != "_"})
-        out_params, inner, matches = [], set(scope), []
+        all_names = scope | {p[0] for p in params if isinstance(p[0], str) and p[0] != "_"}
+        out_params, own, matches = [], set(), []
         for pat, ty, default in params:
             if isinstance(pat, str):
                 name = pat if pat == "_" else self.bindable(pat)
                 out_params.append(self.param(name, ty, default, all_names, under))
                 if name != "_":
-                    inner.add(name)
+                    own.add(name)
             else:
                 tmp = self.fresh("p")
                 out_params.append(self.param(tmp, ty, default, all_names, under))
                 matches.append((tmp, pat))
-        inner = frozenset(inner)
+        inner = scope | own          # never a copy of scope as a set: it may be a module's top level (_TopScope)
         # destructuring parameters: the body matches each one, left to right
-        names_all = set(inner)
+        names_all = inner
         pats = []
         for tmp, pat in matches:
-            p, names = self.pattern(pat, frozenset(names_all), under)
+            p, names = self.pattern(pat, names_all, under)
             pats.append((tmp, p))
-            names_all |= names
-        b = self.expr(body, frozenset(names_all), under)
+            names_all = names_all | names
+        b = self.expr(body, names_all, under)
         for tmp, p in reversed(pats):
             b = ["match", tmp, [p, b]]
         out = ["fn", out_params, b]

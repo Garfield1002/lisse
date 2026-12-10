@@ -32,7 +32,7 @@
       this._env = this.host !== null ? this.host.values() : new Map();
       this.machine = L.init.machine(this._env, poll);
       this.modules = modules === null || modules === undefined ? null
-        : new L.modules.Modules(modules, name => this._reserved(name), (e, b) => this._eval_module(e, b));
+        : new L.modules.Modules(modules, name => this._reserved(name), (e, b) => this._eval_module(e, b), poll);
     }
 
     _reserved(name) { return this._env.has(name) || lib_has(name) || name.startsWith("lisse:"); }
@@ -42,13 +42,13 @@
     }
 
     /* The record of module `name` (loading it, and what it needs, once per runtime). Fault module if it can't be
-       found or loaded. */
+       found or loaded (a module above it, as `a` is for `a.b`, is a conflict, as in a program reading `a.b.x`). */
     load_module(name) {
       const { valid_name, module_fault } = L.modules;
       if (this.modules === null) throw module_fault("this runtime has no module loader");
       if (!valid_name(name) || this._reserved(name.split(".")[0]))
         throw module_fault(`not a module name: ${JSON.stringify(String(name).slice(0, 100))}`);
-      return to_host(this.modules.load([name])[0], this.poll);
+      return to_host(this.modules.module(name), this.poll);
     }
 
     /* Map {name: [module names it reads]} for the modules loaded so far. */

@@ -61,9 +61,10 @@ Lexical scope; bindings are immutable; inner bindings shadow outer ones.
   key order in the extended scope, each name initialized as soon as its initializer returns; then the body. Reading a
   name before it is initialized is the fault `uninitialized`. Typical initializers are functions, which read the
   names only when called. (D4)
-* **Name resolution**: local bindings, then the host's environment (modules, host namespaces and constants: hosts
-  may add names but not redefine the standard library's), then the standard library. An unbound identifier is the
-  fault `unbound`. Resolution is lexical: a closure resolves free names in the environment it was made in, even
+* **Name resolution**: local bindings, then the evaluation's own values, then the host's environment (host
+  namespaces and constants: hosts may add names but not redefine the standard library's), then the standard
+  library, then modules (the free names that remain, through the embedder's loader: spec/modules.md §3). An unbound
+  identifier is the fault `unbound`. Resolution is lexical: a closure resolves free names in the environment it was made in, even
   when it is called from another evaluation.
 
 ## 5. Functions
