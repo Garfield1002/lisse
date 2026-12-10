@@ -7,7 +7,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Plan, describe, is_num, is_int, norm, equal,
+  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, describe, is_num, is_int, norm, equal,
     numstr, quote, SAFE, cp_compare } = L.values;
   const { Call, Eval, TailCall, Env, fn_name, make_closure } = L.machine;
   const { prepare, free_vars } = L.core;
@@ -339,7 +339,7 @@
 
   native("attempt", "action")(function* b_attempt(action) {
     /* attempt(() => e): ok(value), or err({code, message}) for a catchable fault. attempt(plan): a plan whose
-     * failures, when it runs, become err(...) (Plan<Result>). */
+     * failures, when it runs, become err(...) (Extension<Result>). */
     const hook = action !== null && action !== undefined ? ATTEMPT_HOOKS.get(action.constructor) : undefined;
     if (hook !== undefined) return hook(action);
     _fn("attempt", action);
@@ -510,53 +510,69 @@
   }
 
   function _plan_dict() {
-    /* Plan: each operation builds a node; nothing runs until a host executes the plan (spec/effects.md). */
+    /* Extension: each operation builds a node; nothing runs until a host executes the plan (spec/effects.md). */
     function pure(value) {
-      return new Plan(["pure", value]);
+      return new Extension(["pure", value]);
     }
 
     function map_(m, f) {
-      need(m, "Plan", "Plan.map");
-      return new Plan(["map", m, _fn("Plan.map", f)]);
+      need(m, "Extension", "Extension.map");
+      return new Extension(["map", m, _fn("Extension.map", f)]);
     }
 
     function flat_map(m, f) {
-      need(m, "Plan", "Plan.flat_map");
-      return new Plan(["bind", m, _fn("Plan.flat_map", f)]);
+      need(m, "Extension", "Extension.flat_map");
+      return new Extension(["bind", m, _fn("Extension.flat_map", f)]);
     }
 
     function product(a, b) {
-      need(a, "Plan", "Plan.product");
-      need(b, "Plan", "Plan.product");
-      return new Plan(["all", [a, b]]);
+      need(a, "Extension", "Extension.product");
+      need(b, "Extension", "Extension.product");
+      return new Extension(["all", [a, b]]);
     }
 
     function sequence(ms) {
-      if (!Array.isArray(ms)) throw new Fault("type", `Plan.sequence: expected a list of plans, got ${describe(ms)}`);
-      for (const m of ms) need(m, "Plan", "Plan.sequence");
-      return new Plan(["all", ms.slice()]);
+      if (!Array.isArray(ms)) throw new Fault("type", `Extension.sequence: expected a list of plans, got ${describe(ms)}`);
+      for (const m of ms) need(m, "Extension", "Extension.sequence");
+      return new Extension(["all", ms.slice()]);
     }
 
     function has(value) {
-      return value instanceof Plan;
+      return value instanceof Extension;
     }
-    return { pure, map: map_, flat_map, product, sequence, has };
+
+    /* m, run under the current context intersected with policy (a Request -> Decision function): it can only remove
+       authority (spec/extension.md §3). */
+    function restrict(policy, m) {
+      need(m, "Extension", "Extension.restrict");
+      return new Extension(["restrict", _fn("Extension.restrict", policy), m]);
+    }
+
+    /* m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed, deny
+       stays denied; the scope ends with m. */
+    function sudo(m) {
+      need(m, "Extension", "Extension.sudo");
+      return new Extension(["sudo", m]);
+    }
+    return { pure, map: map_, flat_map, product, sequence, has, restrict, sudo };
   }
 
   _DICT_PARAMS.sequence = "ms";
-  CONTEXT_OF.push(v => (v instanceof Plan ? "Plan" : null));
-  ATTEMPT_HOOKS.set(Plan, p => new Plan(["attempt", p]));      // attempt(plan): Plan<Result>, failures caught when run
+  _DICT_PARAMS.restrict = "policy m";
+  _DICT_PARAMS.sudo = "m";
+  CONTEXT_OF.push(v => (v instanceof Extension ? "Extension" : null));
+  ATTEMPT_HOOKS.set(Extension, p => new Extension(["attempt", p]));      // attempt(plan): Extension<Result>, failures caught when run
 
   for (const n of ["Option", "Result", "Known"]) register_dict(n, _tagged_dict(n));
   register_dict("List", _list_dict());
-  register_dict("Plan", _plan_dict());
+  register_dict("Extension", _plan_dict());
 
   function dict_of(ctx, what) {
     /* A dictionary argument: a record with the operations (a standard one or a user's). */
     if (ctx instanceof Map) return ctx;
     const getter = method(ctx, "dictionary");
     if (getter !== null) return getter.call(ctx);
-    throw new Fault("type", `${what}: expected a computational dictionary (Option, Result, Known, List, Plan or a ` +
+    throw new Fault("type", `${what}: expected a computational dictionary (Option, Result, Known, List, Extension or a ` +
       `record of operations), got ${describe(ctx)}`);
   }
 
@@ -1068,7 +1084,7 @@
       const types = base.field_types();
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, types.get(name)));
-      returns = new T.Type("Plan", [base.output]);
+      returns = new T.Type("Extension", [base.output]);
     } else {
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, T.ANY));

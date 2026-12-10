@@ -107,13 +107,13 @@ class Partial:
 FUNCTIONS = (Closure, Native, Partial)
 
 
-class Plan:
+class Extension:
     """A description of a computation that may interact with the host (spec/effects.md). Immutable; building one
     performs nothing. node is one of
       ("pure", value)            ("invoke", command_name, args)   ("map", plan, f)    ("bind", plan, f)
       ("all", [plan, ...])       ("attempt", plan)                ("check", type, plan, label)"""
-    KIND = "plan"
-    DESCRIBE = "Plan"
+    KIND = "extension"
+    DESCRIBE = "Extension"
     __slots__ = ("node",)
 
     def __init__(self, node):
@@ -221,7 +221,7 @@ def well_formed(s):
 
 # -------------------------------------------------------------------------------------------------------- equality
 
-NO_EQUALITY = ("function", "plan")
+NO_EQUALITY = ("function", "extension")
 SHARED = ("list", "record", "tagged", "type", "branded")
 
 

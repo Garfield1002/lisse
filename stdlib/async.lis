@@ -1,0 +1,24 @@
+// async: promises and tasks (spec/extension.md §7). Needs an asynchronous execution (execute_async).
+
+let spawn = m => native.spawn({computation: m});
+let await = p => native.await({promise: p});
+let poll = p => native.poll({promise: p});
+let cancel = task => task.cancel();
+let sleep = seconds => native.sleep({seconds: seconds});
+
+// the first of ms to settle (its value, or its failure); the others are cancelled
+let race = ms => do Extension {
+  tasks <- traverse(ms, spawn, Extension);
+  i <- native.await_any({promises: map(tasks, t => t.promise)});
+  _ <- traverse(tasks, t => t.cancel(), Extension);
+  <- await(tasks[i].promise)
+};
+
+// every result, in order; the first failure (in time) cancels the rest and is the result
+let all = ms => do Extension {
+  tasks <- traverse(ms, spawn, Extension);
+  <- native.join({promises: map(tasks, t => t.promise)})
+};
+
+// m's result, or the fault timeout after seconds
+let timeout = (m, seconds) => race([m, Extension.flat_map(sleep(seconds), _ => native.timeout({seconds: seconds}))]);

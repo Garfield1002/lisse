@@ -155,7 +155,7 @@
     return v instanceof Closure || v instanceof Native || v instanceof Partial;
   }
 
-  class Plan {
+  class Extension {
     /* A description of a computation that may interact with the host (spec/effects.md). Immutable; building one
        performs nothing. node is one of
          ["pure", value]            ["invoke", command_name, args]   ["map", plan, f]    ["bind", plan, f]
@@ -164,8 +164,8 @@
 
     toString() { return "<plan " + this.node[0] + ">"; }
   }
-  Plan.KIND = Plan.prototype.KIND = "plan";
-  Plan.DESCRIBE = Plan.prototype.DESCRIBE = "Plan";
+  Extension.KIND = Extension.prototype.KIND = "extension";
+  Extension.DESCRIBE = Extension.prototype.DESCRIBE = "Extension";
 
   // An identifier no enclosing binder binds, in a prepared AST (core.js exports it; Python's core.Global, a str
   // subclass). Defined here so dumps can write it as its name, as Python's json does for the str subclass.
@@ -244,7 +244,7 @@
 
   // ----------------------------------------------------------------------------------------------------- equality
 
-  const NO_EQUALITY = ["function", "plan"];
+  const NO_EQUALITY = ["function", "extension"];
   const SHARED = ["list", "record", "tagged", "type", "branded"];
 
   function equal(a, b) {
@@ -526,7 +526,7 @@
 
   L.values = {
     SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
-    Native, Partial, FUNCTIONS, is_function, Plan, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
+    Native, Partial, FUNCTIONS, is_function, Extension, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
     NO_EQUALITY, SHARED, equal, dumps, DuplicateKey, loads, _Lit,
     // JS helpers (no Python counterpart): code-point strings and ordering
     cp_compare, cp_len, cp_array, cp_slice, has_lone_surrogate, sorted_keys, is_plain_object, json_str, type_name,

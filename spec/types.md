@@ -21,7 +21,7 @@ There is no static checker yet (D14): nothing here claims a guarantee establishe
 Type constructors are values too. Used where a type is expected, a constructor means its **default instantiation**
 (`List` = `List(Any)`, `Fn` = `Fn([Any], Any)`). A constructor that needs arguments (`Union`, `Tag`, `Lazy`) has
 none, so it is not a type by itself: it does not conform to `Type` (messages call it a "type constructor"). A
-parameter that takes a constructor to apply is typed `Fn` (or left untyped), not `Type`. `Option`, `Result`, `Known`, `List` (and `Plan`, stage 4) also
+parameter that takes a constructor to apply is typed `Fn` (or left untyped), not `Type`. `Option`, `Result`, `Known`, `List` (and `Extension`, stage 4) also
 carry their computational dictionary as members (`Option.pure`, `List.flat_map`): one name, one value, two uses
 (D9).
 
@@ -104,5 +104,5 @@ representation without equality matches only the very same type value.
 
 ## 6. Not yet
 
-`Watch`, `Promise`, `Stream` types (`Plan<T>` and the host-provided `Ref`: spec/effects.md); serialization of type values (stage 5); a static
+`Watch`, `Promise`, `Stream` types (`Extension<T>` and the host-provided `Ref`: spec/effects.md); serialization of type values (stage 5); a static
 checker and `strict` (later); surface sugar for recursive references (today `Lazy(() => Tree(T))`).

@@ -1,0 +1,84 @@
+// stream: ordered, incremental, possibly infinite sequences (spec/extension.md §7). A Reader is a dictionary
+// {read: () => Extension<Option<T>>, close: () => Extension<Null>}; a Writer {write: T => Extension<Null>,
+// close}. Every transformation reads one item at a time: nothing is materialized but `collect`'s result.
+
+let reader_of = h => {read: () => native.read({stream: h}), close: () => native.close({stream: h}), handle: h};
+let writer_of = h => {write: x => native.write({stream: h, item: x}), close: () => native.close({stream: h}),
+                      handle: h};
+
+// a reader over a list: an Extension (its position is host-held state, made when it runs)
+let of_list = xs => Extension.map(native.state({initial: 0}), c => {
+  read: () => Extension.flat_map(native.get({state: c}), i =>
+    if i < len(xs) then Extension.map(native.put({state: c, value: i + 1}), _ => some(xs[i])) else Extension.pure(none)),
+  close: () => Extension.pure(null)
+});
+
+let s_map = (input, f) => {
+  read: () => Extension.map(input.read(), o => match o { some(x) => some(f(x)), none => none }),
+  close: input.close
+};
+
+letrec s_filter = (input, pred) => {
+  read: () => (letrec go = () => Extension.flat_map(input.read(), o => match o {
+      some(x) => if pred(x) then Extension.pure(o) else go(),
+      none => Extension.pure(none)
+    }); go()),
+  close: input.close
+};
+
+// the first n items, then the end (closing the input): an Extension (it counts in host-held state)
+let s_take = (input, n) => Extension.map(native.state({initial: 0}), c => {
+  read: () => Extension.flat_map(native.get({state: c}), i =>
+    if i >= n then Extension.map(input.close(), _ => none)
+    else Extension.flat_map(native.put({state: c, value: i + 1}), _ => input.read())),
+  close: input.close
+});
+
+// a's items, then b's: an Extension (it remembers which one it reads in host-held state)
+let s_concat = (a, b) => Extension.map(native.state({initial: false}), c => {
+  read: () => Extension.flat_map(native.get({state: c}), on_b =>
+    if on_b then b.read()
+    else Extension.flat_map(a.read(), o => match o {
+      some(_) => Extension.pure(o),
+      none => Extension.flat_map(native.put({state: c, value: true}), _ => b.read())
+    })),
+  close: () => Extension.flat_map(a.close(), _ => b.close())
+});
+
+// every item, in order, as a list (materializes: for bounded streams)
+let collect = input => (letrec go = acc => Extension.flat_map(input.read(), o => match o {
+    some(x) => go(concat([acc, [x]])),
+    none => Extension.pure(acc)
+  }); go([]));
+
+// copy input to output item by item (natively when both are host streams: bulk data never enters the evaluator);
+// gives the number of items; closes both
+let copy = (input, output) =>
+  if has(input, "handle") && has(output, "handle") then native.pipe({source: input.handle, sink: output.handle})
+  else (letrec go = n => Extension.flat_map(input.read(), o => match o {
+      some(x) => Extension.flat_map(output.write(x), _ => go(n + 1)),
+      none => Extension.flat_map(input.close(), _ => Extension.map(output.close(), _ => n))
+    }); go(0));
+
+let map = s_map;
+let filter = s_filter;
+let take = s_take;
+let concat = s_concat;
+
+// Stream behaviours beyond reading once, as interfaces (GROVY_PLAN §13): a provider implements them for its
+// resource types (`provider.implements(type, "std.stream:Seekable", {open_at: op})`), for types it didn't define
+// too; a consumer resolves them for a reference (`interfaces.resolve(stream.Seekable, r)`). Resolving proves
+// nothing: every open, read and bound is decided like any invocation.
+// Replayable: every open() is a new reader of the same items from the beginning.
+let Replayable = {id: "std.stream:Replayable", shape: T => {open: Fn<[], Extension<Any>>}};
+// Seekable: open_at({offset}) is a reader from that position (items; bytes for a byte stream); at or past the end,
+// a reader that ends at once.
+let Seekable = {id: "std.stream:Seekable", shape: T => {open_at: Fn<{offset: Int}, Extension<Any>>}};
+// Retained: appended data of which a bounded suffix is kept. bounds() gives {start, end}: the offsets of the oldest
+// kept byte and of the next byte to be appended; tail({offset, follow}) is a reader of {offset, data} items, and of
+// #gap({from, to}) for data dropped before the reader got to it (never skipped silently); a following reader waits
+// for appended data instead of ending.
+let Retained = {id: "std.stream:Retained", shape: T => {
+  bounds: Fn<[], Extension<{start: Int, end: Int}>>,
+  tail: Fn<{offset: Int, follow: Bool}, Extension<Any>>
+}};

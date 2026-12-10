@@ -37,7 +37,7 @@ class Type:
         subs = _subtypes(self)
         self.has_fn = ctor in ("Refine", "Lazy") or any(a.has_fn for a in subs)
         self.has_union = ctor == "Union" or any(a.has_union for a in subs)
-        self.plain = ctor not in ("Refine", "Lazy", "Fn", "Plan") and all(a.plain for a in subs) and \
+        self.plain = ctor not in ("Refine", "Lazy", "Fn", "Extension") and all(a.plain for a in subs) and \
             (ctor != "Union" or not any(a.has_union for a in subs))
 
     def equal_parts(self, other):
@@ -287,7 +287,7 @@ def _pieces(t):
     c, a = t.ctor, t.args
     if c in PRIMS:
         return [c]
-    if c in ("List", "Map", "Option", "Known", "Plan"):
+    if c in ("List", "Map", "Option", "Known", "Extension"):
         return [c + "<", a[0], ">"]
     if c == "Ref":
         return ["Ref"] if a[0] is None else ["Ref<" + a[0] + ">"]
@@ -642,16 +642,16 @@ def _check_body(value, t, ctx, path):
         if k != "branded" or not same_nominal(value.type, t):
             raise mismatch(ctx.label, t, value, path)
         return value
-    if c == "Plan":
-        if k != "plan":
+    if c == "Extension":
+        if k != "extension":
             raise mismatch(ctx.label, t, value, path)
         if a[0].ctor == "Any":
             return value
         # a higher-order contract, like Fn: the result is checked when the plan runs
-        from .values import Plan
+        from .values import Extension
         if value.node[0] == "check" and _same_type(value.node[1], a[0]):
             return value            # already checked against this type when it runs: once is enough
-        return Plan(("check", a[0], value, ctx.label + path_str(path)))
+        return Extension(("check", a[0], value, ctx.label + path_str(path)))
     if c == "Ref":
         if not ref_ok(value, t):
             raise mismatch(ctx.label, t, value, path)
@@ -826,6 +826,6 @@ def ctors(dicts):
         "Tag": TypeCtor("Tag", 1, 2, _tag, ["name", "T"]),
         "Fn": TypeCtor("Fn", 0, 2, _fn, ["params", "returns"]),
         "Lazy": TypeCtor("Lazy", 1, 1, _lazy, ["thunk"]),
-        "Plan": TypeCtor("Plan", 0, 1, _t("Plan", 1), ["T"], dicts.get("Plan")),
+        "Extension": TypeCtor("Extension", 0, 1, _t("Extension", 1), ["T"], dicts.get("Extension")),
     }
     return out

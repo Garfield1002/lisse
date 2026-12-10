@@ -38,7 +38,7 @@ at least once. No other keys.
 | a function wrapped by an `Fn` contract | `{"$contract": {"fn": V, "label": s, "type": D}}` |
 | a type | `{"$type": D}` (§3); a type without equality may be shared (§5) |
 | a value of a nominal type | `{"$brand": {"type": D, "value": V}}` |
-| a plan | `{"$plan": N}` (§4) |
+| a plan | `{"$extension": N}` (§4) |
 | a shared value | `{"$shared": i}` |
 
 **Reserved keys.** A JSON object with a key starting with `$` is an encoded special value: it must be exactly one of
@@ -71,7 +71,7 @@ a `$brand` or a `check` plan node.
 | type | descriptor |
 |---|---|
 | `Any`, `Null`, `Bool`, `Num`, `Int`, `Str`, `Type` | the name |
-| `List(T)`, `Map(T)`, `Option(T)`, `Known(T)`, `Plan(T)` | `["List", D]`, ... |
+| `List(T)`, `Map(T)`, `Option(T)`, `Known(T)`, `Extension(T)` | `["List", D]`, ... |
 | `Result(T, E)` | `["Result", D, D]` |
 | `Tuple(...)`, `Union(...)` | `["Tuple", D...]`, `["Union", D...]` (a union has at least one) |
 | `Record(fields, opts)` | `["Record", {name: D}, {"open": b, "optional": [names, sorted]}]` |
@@ -139,7 +139,7 @@ passes through no closure's captures (a list containing itself) is refused.
 Decoding validates everything and is safe on untrusted input: a malformed encoding is the fault `bad_value`, never
 another error. Values are rebuilt through the language's own checks:
 
-* `shared` holds only what the encoder shares: each entry is a `$fn`, `$partial`, `$contract`, `$plan`, or a `$type`
+* `shared` holds only what the encoder shares: each entry is a `$fn`, `$partial`, `$contract`, `$extension`, or a `$type`
   whose type has no equality, and each is referred to; anything else is `bad_value` (data in `shared` could make
   a small encoding stand for an exponentially large value);
 * a closure's AST is validated as canonical (spec/core.md); its captured names are valid binding names;

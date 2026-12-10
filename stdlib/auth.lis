@@ -1,0 +1,26 @@
+// auth: decisions and policies (spec/extension.md §3). A Policy is an ordinary function Request -> Decision;
+// anything that isn't exactly allow, ask or deny counts as deny.
+
+let allow = tag("allow");
+let ask = tag("ask");
+let deny = tag("deny");
+
+let rank = d => if d == allow then 0 else if d == ask then 1 else 2;
+
+// the intersection of two decisions: deny wins, then ask
+let intersect = (a, b) => if rank(a) >= rank(b) then (if rank(a) == 2 then deny else a) else (if rank(b) == 2 then deny else b);
+
+// policies
+let allow_all = _ => allow;
+let deny_all = _ => deny;
+let both = (p, q) => r => intersect(p(r), q(r));
+let all_of = ps => r => reduce(ps, allow, (d, p) => intersect(d, p(r)));
+
+// decide by a predicate on the request: d when it holds, otherwise deny
+let when = (pred, d) => r => if pred(r) then d else deny;
+
+// the first rule whose predicate holds decides; no rule: deny
+let rules = rs => r => match find(rs, x => x[0](r)) { some(x) => x[1], none => deny };
+
+// requests: the operation's resources all satisfy pred (and there is at least one)
+let on_resources = pred => r => len(r.resources) > 0 && all(r.resources, pred);

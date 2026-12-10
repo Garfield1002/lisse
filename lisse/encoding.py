@@ -17,18 +17,18 @@ language applies: a malformed encoding is the fault `bad_value`, never another e
 written (an interpreter-internal function, a host object) are the fault `unencodable`.
 """
 
-from .values import (Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe, well_formed)
+from .values import (Fault, Tagged, NOPAY, Closure, Native, Partial, Extension, ABSENT, norm, describe, well_formed)
 from .core import Global, CoreError, prepare, free_vars, _ident, VERSION
 from .machine import Env, UNINIT, make_closure, POLL_EVERY
 from . import types as T
 
 ENTER, EXIT = 0, 1
-SHARABLE = (Closure, Partial, T.Contracted, Plan)        # values with identity (no equality)
+SHARABLE = (Closure, Partial, T.Contracted, Extension)        # values with identity (no equality)
 MARKERS = ("$record", "$tag", "$shared", "$fn", "$lib", "$host", "$command", "$ref", "$partial", "$contract",
-           "$type", "$brand", "$plan")
+           "$type", "$brand", "$extension")
 PRIMS = frozenset(T.PRIMS)
-UNARY = ("List", "Map", "Option", "Known", "Plan")
-SHARED_MARKERS = ("$fn", "$partial", "$contract", "$plan", "$type")     # what an entry of `shared` may be
+UNARY = ("List", "Map", "Option", "Known", "Extension")
+SHARED_MARKERS = ("$fn", "$partial", "$contract", "$extension", "$type")     # what an entry of `shared` may be
 
 
 def _lib_names():
@@ -126,7 +126,7 @@ class _Enc:
             return _type_parts(x)
         if t is T.Branded:
             return [x.type, x.value]
-        if t is Plan:
+        if t is Extension:
             n = x.node
             h = n[0]
             if h == "pure":
@@ -137,8 +137,10 @@ class _Enc:
                 return [n[1], n[2]]
             if h == "all":
                 return list(n[1])
-            if h == "attempt":
+            if h == "attempt" or h == "sudo":
                 return [n[1]]
+            if h == "restrict":
+                return [n[1], n[2]]
             if h == "check":
                 return [n[1], n[2]]
             raise Fault("internal", f"unknown plan node {h}")
@@ -187,20 +189,24 @@ class _Enc:
             return {"$type": _type_build(x, ps)}
         if t is T.Branded:
             return {"$brand": {"type": _desc(ps[0]), "value": ps[1]}}
-        if t is Plan:
+        if t is Extension:
             n = x.node
             h = n[0]
             if h == "pure":
-                return {"$plan": ["pure", ps[0]]}
+                return {"$extension": ["pure", ps[0]]}
             if h == "invoke":
-                return {"$plan": ["invoke", n[1], ps[0]]}
+                return {"$extension": ["invoke", n[1], ps[0]]}
             if h in ("map", "bind"):
-                return {"$plan": [h, ps[0], ps[1]]}
+                return {"$extension": [h, ps[0], ps[1]]}
             if h == "all":
-                return {"$plan": ["all", ps]}
+                return {"$extension": ["all", ps]}
             if h == "attempt":
-                return {"$plan": ["attempt", ps[0]]}
-            return {"$plan": ["check", _desc(ps[0]), ps[1], well_formed(n[3])]}
+                return {"$extension": ["attempt", ps[0]]}
+            if h == "restrict":
+                return {"$extension": ["restrict", ps[0], ps[1]]}
+            if h == "sudo":
+                return {"$extension": ["sudo", ps[0]]}
+            return {"$extension": ["check", _desc(ps[0]), ps[1], well_formed(n[3])]}
         raise Fault("internal", f"can't build {type(x).__name__}")
 
 
@@ -695,40 +701,47 @@ class _Dec:
         work.append((ENTER, v["value"], None))
         work.append((ENTER, {"$type": v["type"]}, None))
 
-    def m_plan(self, x, v, vals, work):
+    def m_extension(self, x, v, vals, work):
         from .stdlib import is_fn
-        self.only(x, ["$plan"], "$plan")
-        _need(type(v) is list and v and type(v[0]) is str, "a $plan is a node [head, ...]")
+        self.only(x, ["$extension"], "$extension")
+        _need(type(v) is list and v and type(v[0]) is str, "a $extension is a node [head, ...]")
         h, n = v[0], len(v)
 
         def plan(p):
-            _need(isinstance(p, Plan), "a plan's part is a plan")
+            _need(isinstance(p, Extension), "a plan's part is a plan")
             return p
         if h == "pure" and n == 2:
-            self.sub(work, [v[1]], lambda ps: Plan(("pure", ps[0])))
+            self.sub(work, [v[1]], lambda ps: Extension(("pure", ps[0])))
         elif h == "invoke" and n == 3:
             name = _str(v[1], "a command name")
             _need(name != "", "a command name is non-empty")
 
             def inv(ps):
                 _need(type(ps[0]) is dict, "an invocation's arguments are a record")
-                return Plan(("invoke", name, ps[0]))
+                return Extension(("invoke", name, ps[0]))
             self.sub(work, [v[2]], inv)
         elif h in ("map", "bind") and n == 3:
             def mb(ps, h=h):
                 _need(is_fn(ps[1]), f"a {h} node's continuation is a function")
-                return Plan((h, plan(ps[0]), ps[1]))
+                return Extension((h, plan(ps[0]), ps[1]))
             self.sub(work, [v[1], v[2]], mb)
         elif h == "all" and n == 2 and type(v[1]) is list:
-            self.sub(work, v[1], lambda ps: Plan(("all", [plan(p) for p in ps])))
+            self.sub(work, v[1], lambda ps: Extension(("all", [plan(p) for p in ps])))
         elif h == "attempt" and n == 2:
-            self.sub(work, [v[1]], lambda ps: Plan(("attempt", plan(ps[0]))))
+            self.sub(work, [v[1]], lambda ps: Extension(("attempt", plan(ps[0]))))
+        elif h == "sudo" and n == 2:            # a request for elevation: approval is the host's, never encoded
+            self.sub(work, [v[1]], lambda ps: Extension(("sudo", plan(ps[0]))))
+        elif h == "restrict" and n == 3:        # a policy can only remove authority
+            def rs(ps):
+                _need(is_fn(ps[0]), "a restrict node's policy is a function")
+                return Extension(("restrict", ps[0], plan(ps[1])))
+            self.sub(work, [v[1], v[2]], rs)
         elif h == "check" and n == 4:
             label = _str(v[3], "a check's label")
 
             def ck(ps):
                 _need(isinstance(ps[0], T.Type), "a check node's type is a type")
-                return Plan(("check", ps[0], plan(ps[1]), label))
+                return Extension(("check", ps[0], plan(ps[1]), label))
             self.sub(work, [{"$type": v[1]}, v[2]], ck)
         else:
             raise bad(f"a malformed plan node {str(h)[:40]!r}")

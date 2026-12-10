@@ -40,8 +40,8 @@ class HostValuesTest(unittest.TestCase):
         h.command("c.get", "{}", "Any", lambda call: Tagged("ok", cache))
         h.command("c.bump", "{}", "Null", lambda call: cache.append(99))
         rt = Runtime(h)
-        out = rt.execute(rt.run('do { a <- c.get(); b <- Plan.pure(match a { ok(l) => len(l) }); _ <- c.bump(); '
-                                '<- Plan.pure([b, a]) }'))
+        out = rt.execute(rt.run('do { a <- c.get(); b <- Extension.pure(match a { ok(l) => len(l) }); _ <- c.bump(); '
+                                '<- Extension.pure([b, a]) }'))
         self.assertEqual(out[0], 1)
         self.assertEqual(out[1].value, [1])
 
@@ -66,7 +66,7 @@ class HostValuesTest(unittest.TestCase):
         h.command("c.put", "{x: Option<List<Str>>, r: Ref}", "Null", evil)
         rt = Runtime(h)
         out = rt.execute(rt.run('let v = some(["a"]); let r = ref("doc:file", "a"); '
-                                'do { _ <- c.put({x: v, r: r}); <- Plan.pure([v, r.type]) }'))
+                                'do { _ <- c.put({x: v, r: r}); <- Extension.pure([v, r.type]) }'))
         self.assertEqual(out[0].value, ["a"])
         self.assertEqual(out[1], "doc:file")
 
@@ -143,17 +143,17 @@ class CommandsTest(unittest.TestCase):
         h = Host(authorize=allow)
         h.command("c.get", "{of: Str}", "Str", lambda call: call.args["of"])
         rt = Runtime(h)
-        s = rt.run('sig(check(c.get, Fn<{of: Str}, Plan<Str>>))')
+        s = rt.run('sig(check(c.get, Fn<{of: Str}, Extension<Str>>))')
         self.assertEqual(lisse.dumps([p["name"] for p in s["params"]]), '["arg0"]')
-        self.assertEqual(code(rt.run, 'check(c.get, Fn<{of: Str}, Plan<Str>>) @ {of: "a"}'), "arg")
-        self.assertEqual(rt.execute(rt.run('check(c.get, Fn<{of: Str}, Plan<Str>>)({of: "a"})')), "a")
+        self.assertEqual(code(rt.run, 'check(c.get, Fn<{of: Str}, Extension<Str>>) @ {of: "a"}'), "arg")
+        self.assertEqual(rt.execute(rt.run('check(c.get, Fn<{of: Str}, Extension<Str>>)({of: "a"})')), "a")
 
     def test_plan_argument_checked_once(self):                           # finding 14
         got = []
         h = Host(authorize=allow)
-        h.command("c.run", "{p: Plan<Int>}", "Null", lambda call: got.append(call.args["p"]))
+        h.command("c.run", "{p: Extension<Int>}", "Null", lambda call: got.append(call.args["p"]))
         rt = Runtime(h)
-        rt.execute(rt.run('(c.run @ {p: Plan.pure(1)})()'))
+        rt.execute(rt.run('(c.run @ {p: Extension.pure(1)})()'))
         p, layers = got[0], 0
         while p.node[0] == "check":
             layers += 1
@@ -186,8 +186,8 @@ class RuntimeTest(unittest.TestCase):
         def poll():
             n[0] += 1
         rt = Runtime(poll=poll)
-        p = rt.run('reduce(range(2000), Plan.pure(0), (p, i) => p |> flat_map(a => '
-                   'Plan.pure(reduce(range(20), a, (s, x) => s + 0) + 1)))')
+        p = rt.run('reduce(range(2000), Extension.pure(0), (p, i) => p |> flat_map(a => '
+                   'Extension.pure(reduce(range(20), a, (s, x) => s + 0) + 1)))')
         n[0] = 0
         self.assertEqual(rt.execute(p), 2000)
         self.assertGreater(n[0], 50)
@@ -213,7 +213,7 @@ class RuntimeTest(unittest.TestCase):
         flag.append(1)
         self.assertEqual(code(rt.execute, p), "internal")
         with self.assertRaises(TypeError):
-            Runtime().execute(Runtime().run('Plan.pure(1)'), max_effects="3")
+            Runtime().execute(Runtime().run('Extension.pure(1)'), max_effects="3")
 
     def test_async_authorize_refused_without_warning(self):              # finding 19
         import warnings

@@ -63,7 +63,7 @@
       const subs = _subtypes(this);
       this.has_fn = ctor === "Refine" || ctor === "Lazy" || subs.some(a => a.has_fn);
       this.has_union = ctor === "Union" || subs.some(a => a.has_union);
-      this.plain = !["Refine", "Lazy", "Fn", "Plan"].includes(ctor) && subs.every(a => a.plain) &&
+      this.plain = !["Refine", "Lazy", "Fn", "Extension"].includes(ctor) && subs.every(a => a.plain) &&
         (ctor !== "Union" || !subs.some(a => a.has_union));
     }
 
@@ -313,7 +313,7 @@
     /* The text of t as strings and sub-types, in order (sub-types expanded by type_str). */
     const c = t.ctor, a = t.args;
     if (PRIMS.includes(c)) return [c];
-    if (["List", "Map", "Option", "Known", "Plan"].includes(c)) return [c + "<", a[0], ">"];
+    if (["List", "Map", "Option", "Known", "Extension"].includes(c)) return [c + "<", a[0], ">"];
     if (c === "Ref") return a[0] === null ? ["Ref"] : ["Ref<" + a[0] + ">"];
     if (c === "Result") return ["Result<", a[0], ", ", a[1], ">"];
     if (c === "Nominal") return [a[0]];
@@ -702,13 +702,13 @@
       if (k !== "branded" || !same_nominal(value.type, t)) throw mismatch(ctx.label, t, value, path);
       return value;
     }
-    if (c === "Plan") {
-      if (k !== "plan") throw mismatch(ctx.label, t, value, path);
+    if (c === "Extension") {
+      if (k !== "extension") throw mismatch(ctx.label, t, value, path);
       if (a[0].ctor === "Any") return value;
       // a higher-order contract, like Fn: the result is checked when the plan runs
       if (value.node[0] === "check" && _same_type(value.node[1], a[0]))
         return value;            // already checked against this type when it runs: once is enough
-      return new L.values.Plan(["check", a[0], value, ctx.label + path_str(path)]);
+      return new L.values.Extension(["check", a[0], value, ctx.label + path_str(path)]);
     }
     if (c === "Ref") {
       if (!ref_ok(value, t)) throw mismatch(ctx.label, t, value, path);
@@ -871,7 +871,7 @@
       ["Tag", new TypeCtor("Tag", 1, 2, _tag, ["name", "T"])],
       ["Fn", new TypeCtor("Fn", 0, 2, _fn, ["params", "returns"])],
       ["Lazy", new TypeCtor("Lazy", 1, 1, _lazy, ["thunk"])],
-      ["Plan", new TypeCtor("Plan", 0, 1, _t("Plan", 1), ["T"], get("Plan"))],
+      ["Extension", new TypeCtor("Extension", 0, 1, _t("Extension", 1), ["T"], get("Extension"))],
     ]);
   }
 

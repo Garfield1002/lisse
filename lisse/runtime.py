@@ -28,9 +28,10 @@ from . import types as T
 from .plans import steps, Invocation, from_host, to_host
 from .host import Host, HostCall
 from .machine import Env
+from .hosting import Hosting
 
 
-class Runtime:
+class Runtime(Hosting):
     """host: a Host (or None: no commands). Its environment (namespaces, domain) is read once, here."""
 
     def __init__(self, host=None, poll=None, modules=None):
@@ -42,7 +43,12 @@ class Runtime:
             raise TypeError("host must be a lisse.Host")
         self.host = host
         self.poll = poll
+        self._hosting_init(host)
         self._env = host.values() if host is not None else {}
+        for ns, rec in self._std_env.items():
+            if ns in self._env:
+                raise ValueError(f"the host's {ns!r} is a standard namespace of the extension library")
+            self._env[ns] = rec
         self.machine = lisse.machine(self._env, poll)
         self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module, poll)
 
@@ -131,81 +137,6 @@ class Runtime:
         """{known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything (a copy: changing
         it changes nothing that runs)."""
         return to_host(self.machine.call(S.LIB["effects"], [plan]), self.poll)
-
-    # ----------------------------------------------------------------------------------------------- execution
-
-    def execute(self, plan, context=None, max_effects=None):
-        """Run a plan for `context` (passed unchanged to authorize and every handler). Returns its result or raises
-        the Fault that stopped it. A handler that returns an awaitable needs execute_async."""
-        gen, budget = steps(self.machine, plan), [0, _limit(max_effects)]
-        send, throw = None, None
-        while True:
-            req = _advance(gen, send, throw)
-            if not isinstance(req, Invocation):
-                return to_host(req.value, self.poll)     # the embedder's copy
-            send = throw = None
-            try:
-                try:
-                    cmd, r = self._start(req, context, budget)
-                    if inspect.isawaitable(r):
-                        if hasattr(r, "close"):
-                            r.close()
-                        raise Fault("internal", f"{req.name}'s handler is asynchronous: use execute_async")
-                    send = self._finish(cmd, r)
-                except Fault:
-                    raise
-                except Exception as ex:
-                    raise _internal(ex) from ex
-            except Fault as f:
-                throw = f
-
-    async def execute_async(self, plan, context=None, max_effects=None):
-        """execute, awaiting handlers that return awaitables (one invocation at a time, in plan order)."""
-        gen, budget = steps(self.machine, plan), [0, _limit(max_effects)]
-        send, throw = None, None
-        while True:
-            req = _advance(gen, send, throw)
-            if not isinstance(req, Invocation):
-                return to_host(req.value, self.poll)     # the embedder's copy
-            send = throw = None
-            try:
-                try:
-                    cmd, r = self._start(req, context, budget)
-                    if inspect.isawaitable(r):
-                        try:
-                            r = await r
-                        except Fault as f:
-                            raise host_fault(f) from None
-                        except Exception as ex:
-                            raise Fault("failed", f"{req.name} failed: {type(ex).__name__}: {ex}") from ex
-                    send = self._finish(cmd, r)
-                except Fault:
-                    raise
-                except Exception as ex:
-                    raise _internal(ex) from ex
-            except Fault as f:
-                throw = f
-
-    def _start(self, req, context, budget):
-        budget[0] += 1
-        if budget[1] is not None and budget[0] > budget[1]:
-            raise Fault("effects", f"the plan tried more than {budget[1]} invocations (the embedder's limit)")
-        if self.poll is not None:
-            self.poll()
-        cmd = self.host.command_named(req.name) if self.host is not None else None
-        if cmd is None:
-            raise Fault("no_command", f"this host has no command {req.name}")
-        # checked when the plan was built, and again here: a plan may come from elsewhere (a decoded encoding)
-        args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
-        try:
-            return cmd, self.host.invoke(HostCall(req.name, to_host(args, self.poll), context))
-        except Fault as f:
-            raise host_fault(f) from None
-
-    def _finish(self, cmd, r):
-        v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
-        return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
-
 
 HOST_FATAL_OK = {"cancelled"}     # the only fatal code a host may raise (it stops the plan); the others are Lisse's
 

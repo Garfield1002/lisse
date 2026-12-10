@@ -129,5 +129,18 @@ Taken without the user (overnight); each can be reversed. Details in spec/extens
   preference; registration order never decides.
 * **E5** `sudo` asks the host's `approve` hook once per scope, with what `effects()` knows statically; no hook means
   refused.
+* **E6** Policies see `{principal, operation, provider, action, args, resources, elevated}`; resources are the
+  operation's declared targets, canonicalized by their provider before any policy runs.
+* **E7** A provider's own references in its `allows` callbacks are taken as canonical (it is trusted and
+  canonicalizes them; asking it again deadlocked the protocol).
+* **E8** `stream.take`, `concat` and `of_list` give `Extension<Reader>` (their state is host-held); async needs
+  `execute_async` (the fault `unsupported` otherwise); awaiting a cancelled task is the fault `task_cancelled`.
+* **E9** The extension library is Python-only for now; the JavaScript evaluator has the rename only.
+* **Module names are at most 1024 characters** (stage 5 review: every prefix of a path is asked of the loader, so
+  an unbounded path costs quadratic text); a path stops there, as at a key that isn't an identifier.
+* **Types without equality are shared by identity in encodings** (stage 5 review), and checking a function against
+  an `Fn` contract it is already wrapped by returns it unchanged (a decoded brand no longer grows a layer).
 * **Open**: should `ask` inside a domain operation (discovery, search) be visible to the user as "more results need
   elevation"? Currently silent (§9: broad discovery must not request elevation).
+* **Open**: `Stream<T>`, `Watch<T>`, `Promise<T>` type constructors (handles are typed `Any` today).
+* **Open**: protocol cancellation and concurrency (one request at a time per provider).

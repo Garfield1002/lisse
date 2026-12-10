@@ -24,12 +24,18 @@
   /* new Runtime(host = null, {poll, modules} = {}). host: a Host (or null: no commands); its environment
      (namespaces, domain) is read once, here. modules: a loader, name -> module envelope | null (spec/modules.md),
      e.g. new DictLoader({...}). */
-  class Runtime {
+  class Runtime extends L.hosting.Hosting {
     constructor(host = null, { poll = null, modules = null } = {}) {
+      super();
       if (host !== null && host !== undefined && !(host instanceof Host)) throw new TypeError("host must be a Lisse Host");
       this.host = host === undefined ? null : host;
       this.poll = poll;
+      this._hosting_init(this.host);
       this._env = this.host !== null ? this.host.values() : new Map();
+      for (const [ns, rec] of this._std_env) {
+        if (this._env.has(ns)) throw new Error(`the host's ${JSON.stringify(ns)} is a standard namespace of the extension library`);
+        this._env.set(ns, rec);
+      }
       this.machine = L.init.machine(this._env, poll);
       this.modules = modules === null || modules === undefined ? null
         : new L.modules.Modules(modules, name => this._reserved(name), (e, b) => this._eval_module(e, b), poll);
@@ -118,88 +124,6 @@
 
     /* {known: [{cmd, args}], dynamic}: the invocations a plan shows without running anything (a copy). */
     inspect(plan) { return to_host(this.machine.call(lib_get("effects"), [plan]), this.poll); }
-
-    // ----------------------------------------------------------------------------------------------- execution
-
-    /* Run a plan for `context` (passed unchanged to authorize and every handler). Returns its result or throws the
-       Fault that stopped it. A handler that returns a promise needs execute_async. */
-    execute(plan, context = null, max_effects = null) {
-      const gen = steps(this.machine, plan), budget = [0, _limit(max_effects)];
-      let send = null, thr = null;
-      while (true) {
-        const req = _advance(gen, send, thr);
-        if (!(req instanceof Invocation)) return to_host(req.value, this.poll);    // the embedder's copy
-        send = thr = null;
-        try {
-          try {
-            const [cmd, r] = this._start(req, context, budget);
-            if (is_thenable(r)) {
-              if (typeof r.close === "function") r.close();
-              else r.then(undefined, () => {});
-              throw new Fault("internal", `${req.name}'s handler is asynchronous: use execute_async`);
-            }
-            send = this._finish(cmd, r);
-          } catch (ex) {
-            if (ex instanceof Fault) throw ex;
-            throw _internal(ex);
-          }
-        } catch (f) {
-          thr = f;
-        }
-      }
-    }
-
-    /* execute, awaiting handlers that return promises (one invocation at a time, in plan order). */
-    async execute_async(plan, context = null, max_effects = null) {
-      const gen = steps(this.machine, plan), budget = [0, _limit(max_effects)];
-      let send = null, thr = null;
-      while (true) {
-        const req = _advance(gen, send, thr);
-        if (!(req instanceof Invocation)) return to_host(req.value, this.poll);    // the embedder's copy
-        send = thr = null;
-        try {
-          try {
-            let [cmd, r] = this._start(req, context, budget);
-            if (is_thenable(r)) {
-              try {
-                r = await r;
-              } catch (ex) {
-                if (ex instanceof Fault) throw host_fault(ex);
-                throw new Fault("failed", `${req.name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
-              }
-            }
-            send = this._finish(cmd, r);
-          } catch (ex) {
-            if (ex instanceof Fault) throw ex;
-            throw _internal(ex);
-          }
-        } catch (f) {
-          thr = f;
-        }
-      }
-    }
-
-    _start(req, context, budget) {
-      budget[0] += 1;
-      if (budget[1] !== null && budget[0] > budget[1])
-        throw new Fault("effects", `the plan tried more than ${budget[1]} invocations (the embedder's limit)`);
-      if (this.poll !== null && this.poll !== undefined) this.poll();
-      const cmd = this.host !== null ? this.host.command_named(req.name) : null;
-      if (cmd === null) throw new Fault("no_command", `this host has no command ${req.name}`);
-      // checked when the plan was built, and again here: a plan may come from elsewhere (a decoded encoding)
-      const args = this.machine.call(T.CHECK, [req.args, cmd.input, `${req.name}: input`]);
-      try {
-        return [cmd, this.host.invoke(new HostCall(req.name, to_host(args, this.poll), context))];
-      } catch (f) {
-        if (f instanceof Fault) throw host_fault(f);
-        throw f;
-      }
-    }
-
-    _finish(cmd, r) {
-      const v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
-      return this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
-    }
   }
 
   const HOST_FATAL_OK = new Set(["cancelled"]);   // the only fatal code a host may raise; the others are Lisse's
