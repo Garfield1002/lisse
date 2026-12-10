@@ -20,10 +20,13 @@ easy to carry to the other:
 | `lisse/plans.js` | `lisse/plans.py` | Command, effects, the executor, `to_host` / `from_host` |
 | `lisse/encoding.js` | `lisse/encoding.py` | value encoding and decoding |
 | `lisse/host.js` | `lisse/host.py` | Host, MockHost, RefValue, `fixture_host` |
+| `lisse/extension.js` | `lisse/extension.py` | decisions, Context, Provider (the SDK), EffectContext, live handles (Cell, Watch, Reader, Writer, END, RetainedLog, StreamHandle, Promise), Bytes, Registry |
+| `lisse/hosting.js` | `lisse/hosting.py` | the standard operations, `std_env`, the `Hosting` class Runtime extends (register, create_context, prefer, decisions, execute, execute_async, tasks) |
 | `lisse/runtime.js` | `lisse/runtime.py` | Runtime |
 | `lisse/modules.js` | `lisse/modules.py` | module resolution (`DictLoader`; loaders return canonical module envelopes, as there is no parser) |
 | `lisse/init.js` | `lisse/__init__.py` | `standard_env`, `machine`, `evaluate`, `run`, loading the prelude |
 | `lisse/prelude.js` | `lisse/prelude.lis` | **generated** by `tools/js_prelude.py`: the prelude's canonical AST (tests check it is current) |
+| `lisse/std.js` | `stdlib/*.lis` | **generated** by `tools/js_std.py`: the standard modules' canonical ASTs and the standard operations' input types (tests check it is current) |
 | `lisse.js` | | the entry: loads the files above in order; `require("./js/lisse.js")` returns the API |
 | `check.js` | | runs `conformance/*.json` (and `--batch` for the differential test) |
 
@@ -40,7 +43,8 @@ easy to carry to the other:
 })();
 ```
 
-Load order: values, core, machine, types, stdlib, plans, encoding, host, runtime, modules, prelude, init. A file may
+Load order: values, core, machine, types, stdlib, plans, encoding, host, extension, hosting, runtime, modules, prelude,
+std, init. A file may
 destructure at load time only from files earlier in that order; anything later is reached at call time
 (`L.stdlib.LIB`), as the Python code does with its function-level imports. `L.machine` is the exception: init.js
 replaces it by the API's `machine()` function, so read the machine module's names (`POLL_EVERY`, ...) at load time.
@@ -71,6 +75,13 @@ be subclassed: `prepare` replaces such an identifier by an instance of `class Gl
 become `function*` with the same protocol: the machine calls `gen.next(value)` / `gen.throw(fault)`, and
 `{done: true, value}` is Python's `StopIteration.value`. `yield from g` is `yield* g`. A native's `gen` flag says
 whether `impl` is a generator function.
+
+**Async.** Python's coroutines and asyncio tasks are Promises here: a handler or standard operation may return a
+Promise (Python: an awaitable), `execute` refuses one exactly where Python refuses an awaitable, and
+`execute_async` runs `async.spawn` tasks as Promise-driven loops (`hosting.js` `Task`). Cancelling a task rejects
+its current wait with `Cancelled` (Python's `CancelledError`) and calls the awaited value's `cancel()` if it has
+one, so anything that waits (sleep, cells, retained logs, joins) gives one. Python's `inspect.isawaitable` is
+`is_thenable`.
 
 **Faults.** `class Fault extends Error` with `code` and `message` (and the same subclasses/marks as Python:
 `Mismatch`, `lisse_own`). Only Faults leave the evaluator; a JS exception inside it is `internal`, like Python.

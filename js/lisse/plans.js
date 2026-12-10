@@ -122,15 +122,32 @@
     if (!(plan instanceof Extension)) throw new Fault("type", `effects: expected an Extension, got ${describe(plan)}`);
     const known = [];
     let dynamic = false;
-    const work = [plan];
+    const work = [plan], seen = new Set();
     let n = 0;
     while (work.length) {
       const node = work.pop().node;
       const h = node[0];
       n += 1;
       if (n % S.TICK_EVERY === 0) yield new Call(S._TICK, []);
-      if (h === "invoke") known.push(new Map([["cmd", node[1]], ["args", node[2]]]));
-      else if (h === "map" || h === "attempt") work.push(node[1]);
+      if (h === "invoke") {
+        known.push(new Map([["cmd", node[1]], ["args", node[2]]]));
+        if (!dynamic) {               // an operation given computations (async.spawn, ...) may run anything
+          const scan = [node[2]];
+          while (scan.length && !dynamic) {
+            const x = scan.pop();
+            if (x instanceof Extension) dynamic = true;
+            else if ((x instanceof Map || Array.isArray(x) || x instanceof Tagged) && !seen.has(x)) {
+              seen.add(x);            // shared across the whole walk: each container once (linear)
+              n += 1;
+              if (n % S.TICK_EVERY === 0) yield new Call(S._TICK, []);
+              if (x instanceof Map) for (const y of x.values()) scan.push(y);
+              else if (Array.isArray(x)) for (const y of x) scan.push(y);
+              else if (x.value !== NOPAY) scan.push(x.value);
+            }
+          }
+        }
+      } else if (h === "map" || h === "attempt" || h === "sudo") work.push(node[1]);
+      else if (h === "restrict") work.push(node[2]);
       else if (h === "check") work.push(node[2]);
       else if (h === "bind") {
         dynamic = true;
@@ -146,92 +163,157 @@
 
   // ------------------------------------------------------------------------------------------------------ executor
 
-  /* What the executor asks its driver to perform: one command invocation (input already checked). */
+  /* What the executor asks its driver to perform: one invocation (input already checked), in `state` (the
+     restrictions and elevation scopes around it: see extension.js). */
   class Invocation {
-    constructor(name, args) {
+    constructor(name, args, state = null) {
       this.name = name;
       this.args = args;
+      this.state = state;
     }
   }
 
-  /* Run a plan: yields Invocation requests; the driver sends back each result (already read and checked against the
-     command's output type) or throws its fault in. Returns the plan's result. A failure stops the plan at once (no
-     rollback, no later effect) unless an `attempt` node encloses it. */
-  function* steps(machine, plan) {
+  /* What the executor asks its driver when it reaches sudo(m): may m run elevated? The driver sends back true or
+     false (anything else is false). */
+  class Approval {
+    constructor(plan, state) {
+      this.plan = plan;
+      this.state = state;
+    }
+  }
+
+  /* The part of the execution context a computation itself changes: restrictions (policies pushed by restrict,
+     innermost last) and elevation scopes (pushed by approved sudos). Immutable: restrict and sudo make new ones. */
+  class State {
+    constructor(restrictions = [], scopes = []) {
+      this.restrictions = Object.freeze(Array.from(restrictions));
+      this.scopes = Object.freeze(Array.from(scopes));
+    }
+
+    restrict(policy) { return new State(this.restrictions.concat([policy]), this.scopes); }
+
+    elevate(scope) { return new State(this.restrictions, this.scopes.concat([scope])); }
+
+    /* True when an approved elevation scope encloses this point and hasn't ended. */
+    elevated() { return this.scopes.some(sc => sc.active); }
+  }
+
+  /* An approved elevation. Active from approval until its sudo's computation completes, fails or is cancelled;
+     whatever holds it afterwards (a task, a handle, a continuation run later) sees it ended. */
+  class Scope {
+    constructor(principal = null) {
+      this.active = true;
+      this.principal = principal;
+    }
+
+    end() { this.active = false; }
+  }
+
+  /* Run a plan: yields Invocation and Approval requests; the driver sends back each result (an invocation's already
+     read and checked against the command's output type) or throws its fault in. Returns the plan's result. A
+     failure stops the plan at once (no rollback, no later effect) unless an `attempt` node encloses it. Every
+     elevation scope opened here ends when its sudo node is left, however it is left (a result, a fault, the driver
+     closing this generator with return()). */
+  function* steps(machine, plan, state = null) {
     if (!(plan instanceof Extension)) throw new Fault("type", `execute: expected an Extension, got ${describe(plan)}`);
-    const stack = [];   // frames: ["map", f] ["bind", f] ["attempt"] ["check", T, label] ["all", plans, i, acc]
+    const stack = [];   // frames: ["map", f] ["bind", f] ["attempt", state] ["check", T, label] ["all", plans, i, acc]
+    //                             ["ctx", saved_state, scope|null]
+    let cur = state !== null && state !== undefined ? state : new State();
     let p = plan, val = null, running = true;
     const poll = machine.poll;
-    while (true) {
-      try {
-        while (true) {
-          machine.steps += 1;          // plan steps and continuation steps share the machine's poll counter
-          if (poll !== null && poll !== undefined && machine.steps % POLL_EVERY === 0) poll();
-          if (running) {
-            const node = p.node;
-            const h = node[0];
-            if (h === "pure") {
-              val = node[1];
-              running = false;
-            } else if (h === "invoke") {
-              val = yield new Invocation(node[1], node[2]);
-              running = false;
-            } else if (h === "map" || h === "bind") {
-              stack.push([h, node[2]]);
-              p = node[1];
-            } else if (h === "all") {
-              if (node[1].length) {
-                stack.push(["all", node[1], 1, []]);
-                p = node[1][0];
-              } else {
-                val = [];
+    try {
+      while (true) {
+        try {
+          while (true) {
+            machine.steps += 1;        // plan steps and continuation steps share the machine's poll counter
+            if (poll !== null && poll !== undefined && machine.steps % POLL_EVERY === 0) poll();
+            if (running) {
+              const node = p.node;
+              const h = node[0];
+              if (h === "pure") {
+                val = node[1];
                 running = false;
+              } else if (h === "invoke") {
+                val = yield new Invocation(node[1], node[2], cur);
+                running = false;
+              } else if (h === "map" || h === "bind") {
+                stack.push([h, node[2]]);
+                p = node[1];
+              } else if (h === "all") {
+                if (node[1].length) {
+                  stack.push(["all", node[1], 1, []]);
+                  p = node[1][0];
+                } else {
+                  val = [];
+                  running = false;
+                }
+              } else if (h === "attempt") {
+                stack.push(["attempt", cur]);
+                p = node[1];
+              } else if (h === "check") {
+                stack.push(["check", node[1], node[3]]);
+                p = node[2];
+              } else if (h === "restrict") {
+                stack.push(["ctx", cur, null]);
+                cur = cur.restrict(node[1]);
+                p = node[2];
+              } else if (h === "sudo") {
+                const ok = yield new Approval(node[1], cur);
+                if (ok !== true) throw new Fault("denied", "elevation (sudo) was not approved");
+                const scope = new Scope();
+                stack.push(["ctx", cur, scope]);
+                cur = cur.elevate(scope);
+                p = node[1];
+              } else {
+                throw new Fault("internal", `unknown plan node ${h}`);
+              }
+              continue;
+            }
+            if (!stack.length) return val;
+            const fr = stack.pop();
+            const h = fr[0];
+            if (h === "map") {
+              val = machine.call(fr[1], [val]);
+            } else if (h === "bind") {
+              const q = machine.call(fr[1], [val]);
+              if (!(q instanceof Extension)) throw new Fault("context", `an Extension continuation gave ${describe(q)}, not an Extension`);
+              p = q;
+              running = true;
+            } else if (h === "all") {
+              fr[3].push(val);
+              if (fr[2] < fr[1].length) {
+                p = fr[1][fr[2]];
+                running = true;
+                fr[2] += 1;
+                stack.push(fr);
+              } else {
+                val = fr[3];
               }
             } else if (h === "attempt") {
-              stack.push(["attempt"]);
-              p = node[1];
-            } else if (h === "check") {
-              stack.push(["check", node[1], node[3]]);
-              p = node[2];
+              val = new Tagged("ok", val);
+            } else if (h === "ctx") {
+              cur = fr[1];
+              if (fr[2] !== null) fr[2].end();
             } else {
-              throw new Fault("internal", `unknown plan node ${h}`);
+              val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"]);
             }
-            continue;
           }
-          if (!stack.length) return val;
-          const fr = stack.pop();
-          const h = fr[0];
-          if (h === "map") {
-            val = machine.call(fr[1], [val]);
-          } else if (h === "bind") {
-            const q = machine.call(fr[1], [val]);
-            if (!(q instanceof Extension)) throw new Fault("context", `an Extension continuation gave ${describe(q)}, not an Extension`);
-            p = q;
-            running = true;
-          } else if (h === "all") {
-            fr[3].push(val);
-            if (fr[2] < fr[1].length) {
-              p = fr[1][fr[2]];
-              running = true;
-              fr[2] += 1;
-              stack.push(fr);
-            } else {
-              val = fr[3];
-            }
-          } else if (h === "attempt") {
-            val = new Tagged("ok", val);
-          } else {
-            val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"]);
+        } catch (fault) {
+          if (!(fault instanceof Fault)) throw fault;
+          if (fault.fatal) throw fault;
+          while (stack.length && stack[stack.length - 1][0] !== "attempt") {
+            const fr = stack.pop();
+            if (fr[0] === "ctx" && fr[2] !== null) fr[2].end();
           }
+          if (!stack.length) throw fault;
+          cur = stack.pop()[1];
+          val = new Tagged("err", fault.as_record());
+          running = false;
         }
-      } catch (fault) {
-        if (!(fault instanceof Fault)) throw fault;
-        if (fault.fatal) throw fault;
-        while (stack.length && stack[stack.length - 1][0] !== "attempt") stack.pop();
-        if (!stack.length) throw fault;
-        stack.pop();
-        val = new Tagged("err", fault.as_record());
-        running = false;
+      }
+    } finally {
+      for (const fr of stack) {       // however the generator ends: no scope outlives it
+        if (fr[0] === "ctx" && fr[2] !== null) fr[2].end();
       }
     }
   }
@@ -590,6 +672,6 @@
 
   function _legacy(j, key) { return is_rec(j) && rec_size(j) === 1 && rec_has(j, key); }
 
-  L.plans = { Command, INVOKE, _invoke_gen, b_effects, Invocation, steps, HOST_DEPTH, ENCODED, to_host, _parts,
+  L.plans = { Command, INVOKE, _invoke_gen, b_effects, Invocation, Approval, State, Scope, steps, HOST_DEPTH, ENCODED, to_host, _parts,
     from_host, _Reader, any_encoded, _ambiguous, _ref_from, _same, _key, _legacy, H };
 })();

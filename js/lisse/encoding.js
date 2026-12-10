@@ -145,7 +145,8 @@
         if (h === "invoke") return [n[2]];
         if (h === "map" || h === "bind") return [n[1], n[2]];
         if (h === "all") return Array.from(n[1]);
-        if (h === "attempt") return [n[1]];
+        if (h === "attempt" || h === "sudo") return [n[1]];
+        if (h === "restrict") return [n[1], n[2]];
         if (h === "check") return [n[1], n[2]];
         throw new Fault("internal", `unknown plan node ${h}`);
       }
@@ -207,6 +208,8 @@
         if (h === "map" || h === "bind") return obj([["$extension", [h, ps[0], ps[1]]]]);
         if (h === "all") return obj([["$extension", ["all", ps]]]);
         if (h === "attempt") return obj([["$extension", ["attempt", ps[0]]]]);
+        if (h === "restrict") return obj([["$extension", ["restrict", ps[0], ps[1]]]]);
+        if (h === "sudo") return obj([["$extension", ["sudo", ps[0]]]]);
         return obj([["$extension", ["check", _desc(ps[0]), ps[1], well_formed(n[3])]]]);
       }
       throw new Fault("internal", `can't build ${js_type(x)}`);
@@ -736,6 +739,13 @@
         this.sub(work, v[1], ps => new Extension(["all", ps.map(plan)]));
       } else if (h === "attempt" && n === 2) {
         this.sub(work, [v[1]], ps => new Extension(["attempt", plan(ps[0])]));
+      } else if (h === "sudo" && n === 2) {         // a request for elevation: approval is the host's, never encoded
+        this.sub(work, [v[1]], ps => new Extension(["sudo", plan(ps[0])]));
+      } else if (h === "restrict" && n === 3) {     // a policy can only remove authority
+        this.sub(work, [v[1], v[2]], ps => {
+          _need(is_fn(ps[0]), "a restrict node's policy is a function");
+          return new Extension(["restrict", ps[0], plan(ps[1])]);
+        });
       } else if (h === "check" && n === 4) {
         const label = _str(v[3], "a check's label");
         this.sub(work, [new Map([["$type", v[1]]]), v[2]], ps => {

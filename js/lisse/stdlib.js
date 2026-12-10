@@ -540,10 +540,26 @@
     function has(value) {
       return value instanceof Extension;
     }
-    return { pure, map: map_, flat_map, product, sequence, has };
+
+    /* m, run under the current context intersected with policy (a Request -> Decision function): it can only remove
+       authority (spec/extension.md §3). */
+    function restrict(policy, m) {
+      need(m, "Extension", "Extension.restrict");
+      return new Extension(["restrict", _fn("Extension.restrict", policy), m]);
+    }
+
+    /* m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed, deny
+       stays denied; the scope ends with m. */
+    function sudo(m) {
+      need(m, "Extension", "Extension.sudo");
+      return new Extension(["sudo", m]);
+    }
+    return { pure, map: map_, flat_map, product, sequence, has, restrict, sudo };
   }
 
   _DICT_PARAMS.sequence = "ms";
+  _DICT_PARAMS.restrict = "policy m";
+  _DICT_PARAMS.sudo = "m";
   CONTEXT_OF.push(v => (v instanceof Extension ? "Extension" : null));
   ATTEMPT_HOOKS.set(Extension, p => new Extension(["attempt", p]));      // attempt(plan): Extension<Result>, failures caught when run
 

@@ -1,0 +1,1225 @@
+/* The hosting API for the extension library (spec/extension.md): what `Runtime` does with providers, contexts,
+ * interfaces, live handles and the standard operations. Port of lisse/hosting.py; `Runtime` (runtime.js) extends
+ * `Hosting`.
+ *
+ *   const rt = new Runtime();
+ *   rt.register(files);                                    // administrative
+ *   const ctx = rt.create_context("agent", policy, approve);
+ *   const m = rt.evaluate(ast);                            // evaluation: never executes anything
+ *   rt.execute(m, ctx);                                    // or: await rt.execute_async(m, ctx)
+ *
+ * Asynchrony: Python's asyncio tasks are Promise-driven tasks here. A task is cancelled where it waits (the wait is
+ * abandoned at once, and what it waited on is told with its `cancel()` method when it has one: a sleep's timer, a
+ * cell's waiter); JavaScript can't stop a provider's promise, so its result is ignored (docs/PORTABILITY.md).
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, Tagged, NONE, NOPAY, Extension, Partial, Native, describe, quote, well_formed, cp_compare, numstr,
+    FATAL } = L.values;
+  const T = L.types;
+  const S = L.stdlib;
+  const { Command, Approval, State, steps, from_host, to_host, _Reader, H } = L.plans;
+  const { is_rec, rec_keys, rec_get, is_thenable } = H;
+  const { Env, Call } = L.machine;       // read at load time: init.js replaces L.machine by its machine()
+  const X = L.extension;
+  const { Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader, Writer, END,
+    Bytes, Handle, TaskPromise, StreamHandle, evaluate_policy, intersect, is_raw } = X;
+
+  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream"];
+
+  // ------------------------------------------------------------------------------------------- tasks (asyncio)
+
+  /* A task's cancellation, thrown where it waits (Python's asyncio.CancelledError). Never a Fault: nothing in Lisse
+     catches it. */
+  class Cancelled extends Error {
+    constructor() {
+      super("cancelled");
+      this.name = "Cancelled";
+    }
+  }
+
+  /* A running computation of `async.spawn` (Python's asyncio.Task): `done` settles when it has finished. */
+  class Task {
+    constructor() {
+      this.cancelled = false;
+      this.finished = false;
+      this._on_cancel = null;
+      this.done = null;
+    }
+
+    cancel() {
+      if (this.finished || this.cancelled) return;
+      this.cancelled = true;
+      const f = this._on_cancel;
+      this._on_cancel = null;
+      if (f !== null) f();
+    }
+  }
+
+  /* Leave a pending result: tell it (cancel()) when it can stop, and never leave its rejection unhandled. */
+  function _abandon(r) {
+    if (r === null || r === undefined) return;
+    if (typeof r.cancel === "function") {
+      try {
+        r.cancel();
+      } catch (e) { /* abandoned */ }
+    }
+    if (typeof r.close === "function" && !(r instanceof Promise)) {
+      try {
+        r.close();
+      } catch (e) { /* abandoned */ }
+    } else if (is_thenable(r)) r.then(undefined, () => {});
+  }
+
+  /* await r inside task (or anywhere, task null): a cancellation of the task abandons the wait at once. */
+  function _wait(task, r) {
+    if (task === null) return r;
+    if (task.cancelled) {
+      _abandon(r);
+      return Promise.reject(new Cancelled());
+    }
+    return new Promise((resolve, reject) => {
+      task._on_cancel = () => {
+        _abandon(r);
+        reject(new Cancelled());
+      };
+      Promise.resolve(r).then(v => {
+        task._on_cancel = null;
+        resolve(v);
+      }, e => {
+        task._on_cancel = null;
+        reject(e);
+      });
+    });
+  }
+
+  const MAX_TIMER = 2147483647;
+
+  /* A promise resolved (to null) after `seconds`; cancel() clears its timer (it never settles then). */
+  function sleep(seconds) {
+    let timer = null;
+    const p = new Promise(resolve => {
+      let left = seconds * 1000;
+      const arm = () => {
+        const ms = Math.min(left, MAX_TIMER);
+        left -= ms;
+        timer = setTimeout(() => (left > 0 ? arm() : resolve(null)), ms);
+      };
+      arm();
+    });
+    p.cancel = () => {
+      if (timer !== null) clearTimeout(timer);
+    };
+    return p;
+  }
+
+  const _tick = typeof setImmediate === "function" ? setImmediate : (f => setTimeout(f, 0));
+  function yield_loop() { return new Promise(resolve => _tick(resolve)); }      // Python's asyncio.sleep(0)
+
+  // with a cancel(): the cancellation of whoever waits on p runs it
+  function cancellable(p, cancel) {
+    p.cancel = cancel;
+    return p;
+  }
+
+  // --------------------------------------------------------------------------------------- standard operations
+
+  /* An operation the runtime performs itself (trusted): handler(runtime, execution, state, args) -> a Lisse value
+     or a Promise giving one. Visible to Lisse only through the standard modules' `native` records. */
+  class StdOp {
+    constructor(command, handler) {
+      this.command = command;
+      this.handler = handler;
+    }
+  }
+
+  const STD_OPS = new Map();
+  const _STD_DECL = [];
+
+  function _std(name, fn) { _STD_DECL.push([name, fn]); }
+
+  /* Build the standard operations' commands (once). Their input types come from js/lisse/std.js, generated from
+     lisse/hosting.py's declarations (tools/js_std.py): the same operations in both, or this fails. */
+  function _std_ops() {
+    if (!STD_OPS.size) {
+      const types = L.STD_AST.types;
+      const want = Object.keys(types).sort(cp_compare).join(" ");
+      const have = _STD_DECL.map(d => d[0]).sort(cp_compare).join(" ");
+      if (want !== have) throw new Error(`Lisse: the standard operations differ from Python's (${have} / ${want})`);
+      for (const [name, fn] of _STD_DECL)
+        STD_OPS.set(name, new StdOp(new Command(name, L.host.read_type(types[name], name), T.ANY), fn));
+    }
+    return STD_OPS;
+  }
+
+  class _State extends Handle {
+    constructor(value) {
+      super();
+      this.value = value;
+      this.closed = false;
+    }
+  }
+  _State.prototype.DESCRIBE = "State";
+
+  function _handle(v, cls, what) {
+    if (!(v instanceof cls)) throw new Fault("type", `${what}: expected a ${cls.prototype.DESCRIBE}, got ${describe(v)}`);
+    return v;
+  }
+
+  _std("std.state", (rt, ex, st, a) => ex.own(new _State(a.get("initial"))));
+
+  _std("std.get", (rt, ex, st, a) => _live_state(a.get("state"), "get").value);
+
+  function _live_state(v, what) {
+    const h = _handle(v, _State, what);
+    if (h.closed) throw new Fault("closed", `${what}: the state ended with its execution`);
+    return h;
+  }
+
+  _std("std.put", (rt, ex, st, a) => {
+    _live_state(a.get("state"), "put").value = a.get("value");
+    return null;
+  });
+
+  _std("interfaces.resolve", (rt, ex, st, a) => {
+    const RefValue = L.host.RefValue;
+    const iface = _iface_id(a.get("interface"));
+    const ref = a.get("ref");
+    if (!(ref instanceof RefValue)) throw new Fault("type", `interfaces.resolve: expected a Ref, got ${describe(ref)}`);
+    const found = rt.registry.find(iface, ref.type);
+    if (found === null) throw new Fault("no_implementation", `nothing implements ${iface} for ${ref.type}`);
+    const ops = found[1];
+    const out = new Map();
+    for (const k of Array.from(ops.keys()).sort(cp_compare)) {
+      const op = rt.ops.get(ops.get(k));
+      if (op.command === null) out.set(k, _bind_first(rt, op.handler, ref));     // a composite: given the ref first
+      else if (op.targets.length) out.set(k, new Partial(op.command, new Map([[op.targets[0], ref]])));
+      else out.set(k, op.command);
+    }
+    return out;
+  });
+
+  function _bind_first(rt, fn, ref) {
+    return rt.machine.call(rt._std_env.get("extension").get("_bind1"), [fn, ref]);
+  }
+
+  _std("interfaces.discover", (rt, ex, st, a) => {
+    const iface = _iface_id(a.get("interface"));
+    const args = a.get("args");
+    if (!(args instanceof Map)) throw new Fault("type", `interfaces.discover: the arguments are a record, got ${describe(args)}`);
+    const out = [];
+    for (const [rtype, provider, ops] of rt.registry.all_of(iface)) {
+      let ok = true;
+      const names = Array.from(ops.keys()).sort(cp_compare);
+      for (const k of names) {
+        const op = rt.ops.get(ops.get(k));
+        if (op.command === null) continue;          // composite: decided invocation by invocation
+        let full, resources;
+        try {
+          full = rt.machine.call(T.CHECK, [args, op.command.input, `${op.name}: input`]);
+          [full, resources] = rt._targets(op, full);
+        } catch (f) {
+          if (!(f instanceof Fault) || f.fatal) throw f;
+          ok = false;                               // not applicable to these arguments
+          break;
+        }
+        if (rt._decide(ex, st, op, full, resources) !== "allow") {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const d = new Map();
+        for (const k of names) {
+          const op = rt.ops.get(ops.get(k));
+          d.set(k, op.command !== null ? op.command : op.handler);
+        }
+        out.push(d);
+      }
+    }
+    return out;
+  });
+
+  function _iface_id(i) {
+    if (typeof i === "string" && i) return i;
+    if (i instanceof Map && typeof i.get("id") === "string" && i.get("id")) return i.get("id");
+    throw new Fault("type", `an interface is its id or a record {id, shape}, got ${describe(i)}`);
+  }
+
+  // streams -----------------------------------------------------------------------------------------------------
+
+  function _live_stream(v, what, direction = null) {
+    const h = _handle(v, StreamHandle, what);
+    if (h.closed) throw new Fault("closed", `${what}: the stream is closed`);
+    if (direction !== null && h.direction !== direction)
+      throw new Fault("type", `${what}: this stream is a ${h.direction}, not a ${direction}`);
+    return h;
+  }
+
+  /* A live handle is used: decide again, under its context's current policy, the restrictions and scopes it was
+     obtained under and those around this use (revocation, ended elevation and a later restrict all stop it). */
+  function _reauthorize(rt, h, what, st = null) {
+    if (h.closed) throw new Fault("closed", `${what}: the handle ended with its execution`);
+    if (h.auth === null) return;
+    const au = h.auth;
+    const state = st === null ? au.state : new State(au.state.restrictions.concat(st.restrictions),
+      au.state.scopes.concat(st.scopes));
+    const d = rt._decide(au.context, state, au.op, au.args[0], au.args[1]);
+    if (d !== "allow")
+      throw new Fault("denied", `${what}: no longer allowed (${d === "ask" ? "elevation ended or needed" : "denied"})`);
+  }
+
+  function _live_part(v) { return is_raw(v) || v instanceof Bytes || v instanceof Handle; }
+
+  /* A stream item from a provider: Bytes (or a Uint8Array) and handles as they are, inside records and tags too (a
+     retained stream's {offset, data}); other data read like any host data. */
+  function _item_in(rt, x) {
+    if (is_raw(x)) return new Bytes(x);
+    if (x instanceof Bytes || x instanceof Handle) return x;
+    if (is_rec(x) && rec_keys(x).some(k => _live_part(rec_get(x, k)))) {
+      const out = new Map();
+      for (const k of rec_keys(x).sort(cp_compare)) out.set(k, _item_in(rt, rec_get(x, k)));
+      return out;
+    }
+    return from_host(rt.machine, x, T.ANY, "stream item");
+  }
+
+  /* An item for a provider's writer: a host copy (to_host) with Bytes as Uint8Arrays, at any depth (iterative). */
+  function _item_out(x) {
+    if (x instanceof Bytes) return x.data;
+    const out = to_host(x);
+    const work = [out];
+    while (work.length) {
+      const y = work.pop();
+      const nest = v => v instanceof Map || Array.isArray(v) || v instanceof Tagged;
+      if (y instanceof Map) {
+        for (const [k, v] of y) {
+          if (v instanceof Bytes) y.set(k, v.data);
+          else if (nest(v)) work.push(v);
+        }
+      } else if (Array.isArray(y)) {
+        for (let i = 0; i < y.length; i++) {
+          const v = y[i];
+          if (v instanceof Bytes) y[i] = v.data;
+          else if (nest(v)) work.push(v);
+        }
+      } else if (y instanceof Tagged && y.value !== NOPAY) {
+        if (y.value instanceof Bytes) y.value = y.value.data;
+        else if (nest(y.value)) work.push(y.value);
+      }
+    }
+    return out;
+  }
+
+  function _exname(ex) { return ex instanceof Error ? ex.name : H.js_type(ex); }
+  function _exmsg(ex) { return ex instanceof Error ? ex.message : String(ex); }
+
+  /* Call a provider's stream method (a thunk): its faults read as host faults, its exceptions as `failed`. */
+  function _provider_call(what, f) {
+    try {
+      return f();
+    } catch (e) {
+      if (e instanceof Fault) throw L.runtime.host_fault(e);
+      throw new Fault("failed", `${what} failed: ${_exname(e)}: ${_exmsg(e)}`);
+    }
+  }
+
+  async function _provider_await(what, r) {
+    try {
+      return await r;
+    } catch (e) {
+      if (e instanceof Fault) throw L.runtime.host_fault(e);
+      throw new Fault("failed", `${what} failed: ${_exname(e)}: ${_exmsg(e)}`);
+    }
+  }
+
+  /* then(result) now, or a Promise doing it after awaiting r (an asynchronous provider). Under a synchronous
+     execution a promise is refused (abandoned, never awaited). */
+  function _maybe_await(ex, what, r, then) {
+    if (is_thenable(r)) {
+      if (!ex.is_async) {
+        _abandon(r);
+        throw new Fault("unsupported", `${what} would wait: it needs an asynchronous execution (execute_async)`);
+      }
+      return cancellable((async () => then(await _provider_await(what, r)))(), () => _abandon(r));
+    }
+    return then(r);
+  }
+
+  _std("stream.read", (rt, ex, st, a) => {
+    const h = _live_stream(a.get("stream"), "read", "reader");
+    _reauthorize(rt, h, "read", st);
+    const done = x => {
+      _reauthorize(rt, h, "read", st);         // again after any wait: nothing is delivered after revocation
+      return x === END ? NONE : new Tagged("some", _item_in(rt, x));
+    };
+    return _maybe_await(ex, "read", _provider_call("read", () => h.end.read()), done);
+  });
+
+  _std("stream.write", (rt, ex, st, a) => {
+    const h = _live_stream(a.get("stream"), "write", "writer");
+    _reauthorize(rt, h, "write", st);
+    const item = _item_out(a.get("item"));
+    return _maybe_await(ex, "write", _provider_call("write", () => h.end.write(item)), () => null);
+  });
+
+  _std("stream.close", (rt, ex, st, a) => {
+    const h = _handle(a.get("stream"), StreamHandle, "close");
+    if (h.closed) return null;
+    h.closed = true;
+    return _maybe_await(ex, "close", _provider_call("close", () => h.end.close()), () => null);
+  });
+
+  /* Native copy between two host streams: items go from reader to writer without becoming Lisse values (Bytes as
+     Uint8Arrays). Every item is authorized after it is read and before it is written (revocation stops the copy).
+     Closes both ends; gives the item count. A provider that waits needs an asynchronous execution. */
+  _std("stream.pipe", (rt, ex, st, a) => {
+    const src = _live_stream(a.get("source"), "copy", "reader");
+    const dst = _live_stream(a.get("sink"), "copy", "writer");
+
+    const check = () => {
+      _reauthorize(rt, src, "copy", st);
+      _reauthorize(rt, dst, "copy", st);
+    };
+
+    // close both ends, each whatever the other does; the first failure is thrown after both are closed
+    const close_both = () => {
+      src.closed = dst.closed = true;
+      const out = [];
+      let err = null;
+      for (const end of [src.end, dst.end]) {
+        try {
+          out.push(_provider_call("close", () => end.close()));
+        } catch (f) {
+          if (!(f instanceof Fault)) throw f;
+          err = err || f;
+        }
+      }
+      if (err !== null) {
+        for (const r of out) if (is_thenable(r)) _abandon(r);
+        throw err;
+      }
+      return out;
+    };
+
+    const would_wait = r => {
+      _abandon(r);
+      return new Fault("unsupported", "copy would wait: it needs an asynchronous execution (execute_async)");
+    };
+
+    const step_sync = () => {
+      let n = 0;
+      while (true) {
+        check();
+        if (rt.poll !== null && rt.poll !== undefined) rt.poll();
+        const x = _provider_call("copy", () => src.end.read());
+        if (is_thenable(x)) throw would_wait(x);
+        if (x === END) break;
+        check();
+        const item = _item_out(x);
+        const w = _provider_call("copy", () => dst.end.write(item));
+        if (is_thenable(w)) throw would_wait(w);
+        n += 1;
+      }
+      for (const r of close_both()) if (is_thenable(r)) _abandon(r);
+      return n;
+    };
+
+    let pending = null;
+    const step_async = async () => {
+      let n = 0;
+      while (true) {
+        check();
+        if (rt.poll !== null && rt.poll !== undefined) rt.poll();
+        let x = _provider_call("copy", () => src.end.read());
+        if (is_thenable(x)) {
+          pending = x;
+          x = await _provider_await("copy", x);
+          pending = null;
+        }
+        if (x === END) break;
+        check();
+        const item = _item_out(x);
+        const w = _provider_call("copy", () => dst.end.write(item));
+        if (is_thenable(w)) {
+          pending = w;
+          await _provider_await("copy", w);
+          pending = null;
+        }
+        n += 1;
+        await yield_loop();                     // let other tasks run between items
+      }
+      for (const r of close_both()) if (is_thenable(r)) await _provider_await("close", r);
+      return n;
+    };
+    return ex.is_async ? cancellable(step_async(), () => _abandon(pending)) : step_sync();
+  });
+
+  // watches -----------------------------------------------------------------------------------------------------
+
+  function _state_of(rt, w, what, st) {
+    _reauthorize(rt, w, what, st);
+    return new Map([["revision", w.cell.revision], ["value", from_host(rt.machine, w.cell.value, T.ANY, what)]]);
+  }
+
+  _std("watch.snapshot", (rt, ex, st, a) =>
+    _state_of(rt, _handle(a.get("watch"), Watch, "watch.snapshot"), "watch.snapshot", st));
+
+  _std("watch.next", (rt, ex, st, a) => {
+    const w = _handle(a.get("watch"), Watch, "watch.next");
+    _reauthorize(rt, w, "watch.next", st);
+    const after = a.get("after");
+    if (w.cell.revision > after) return _state_of(rt, w, "watch.next", st);
+    if (!ex.is_async) throw new Fault("unsupported", "watch.next would wait: it needs an asynchronous execution (execute_async)");
+    const changed = w.cell.changed(after);
+    return cancellable((async () => {
+      await changed;
+      return _state_of(rt, w, "watch.next", st);     // decided again at delivery: revocation stops buffered changes
+    })(), () => changed.cancel());
+  });
+
+  /* Run two Extensions concurrently; the first to finish wins, the other is cancelled. */
+  _std("watch.first_change", (rt, ex, st, a) => {
+    _need_async(ex, "watch.next on a zip");
+    for (const k of ["a", "b"])
+      if (!(a.get(k) instanceof Extension))
+        throw new Fault("type", `watch.first_change: ${k} is an Extension, got ${describe(a.get(k))}`);
+    const pa = rt._spawn(ex, a.get("a"), st), pb = rt._spawn(ex, a.get("b"), st);
+    const stop = () => {
+      pa.task.cancel();
+      pb.task.cancel();
+    };
+    return cancellable((async () => {
+      try {
+        await Promise.race([pa.task.done, pb.task.done]);
+      } finally {
+        stop();
+      }
+      return null;
+    })(), stop);
+  });
+
+  // async -------------------------------------------------------------------------------------------------------
+
+  function _need_async(ex, what) {
+    if (!ex.is_async) throw new Fault("unsupported", `${what} needs an asynchronous execution (execute_async)`);
+  }
+
+  _std("async.spawn", (rt, ex, st, a) => {
+    _need_async(ex, "async.spawn");
+    const m = a.get("computation");
+    if (!(m instanceof Extension)) throw new Fault("type", `async.spawn: expected an Extension, got ${describe(m)}`);
+    const p = rt._spawn(ex, m, st);
+    return new Map([["cancel", new Partial(STD_OPS.get("async.cancel").command, new Map([["promise", p]]))],
+      ["promise", p]]);
+  });
+
+  _std("async.await", (rt, ex, st, a) => {
+    const p = _handle(a.get("promise"), TaskPromise, "async.await");
+    _need_async(ex, "async.await");
+    return (async () => {
+      if (p.outcome === null) await p.task.done;
+      return _outcome(p);
+    })();
+  });
+
+  function _outcome(p) {
+    const o = p.outcome;
+    if (o === null || o[0] === "cancelled") throw new Fault("task_cancelled", "the task was cancelled");
+    if (o[0] === "err") throw o[1];
+    return o[1];
+  }
+
+  _std("async.poll", (rt, ex, st, a) => {
+    const p = _handle(a.get("promise"), TaskPromise, "async.poll");
+    const o = p.outcome;
+    if (o === null) return new Tagged("pending");
+    if (o[0] === "ok") return new Tagged("ok", o[1]);
+    if (o[0] === "err") return new Tagged("err", o[1].as_record());
+    return new Tagged("cancelled");
+  });
+
+  _std("async.cancel", (rt, ex, st, a) => {
+    const p = _handle(a.get("promise"), TaskPromise, "async.cancel");
+    if (p.outcome === null) {
+      p.settle(["cancelled"]);
+      if (p.task !== null) p.task.cancel();
+    }
+    return null;
+  });
+
+  _std("async.await_any", (rt, ex, st, a) => {
+    const ps = a.get("promises").map(p => _handle(p, TaskPromise, "async.race"));
+    if (!ps.length) throw new Fault("arg", "async.race: no computations");
+    _need_async(ex, "async.race");
+    return cancellable((async () => {
+      while (!ps.some(p => p.outcome !== null)) await Promise.race(ps.map(p => p.task.done));
+      return ps.findIndex(p => p.outcome !== null);
+    })(), () => _cancel_all(ps));
+  });
+
+  function _cancel_all(ps) {
+    for (const p of ps) {
+      if (p.outcome === null) {
+        p.settle(["cancelled"]);
+        if (p.task !== null) p.task.cancel();
+      }
+    }
+  }
+
+  /* Every promise's value, in order; the first failure (in time) cancels the others and is the result. */
+  _std("async.join", (rt, ex, st, a) => {
+    const ps = a.get("promises").map(p => _handle(p, TaskPromise, "async.all"));
+    _need_async(ex, "async.all");
+    const failed = () => ps.find(p => p.outcome !== null && p.outcome[0] !== "ok");
+    return cancellable((async () => {        // cancelled itself (a timeout, a race): its tasks end with it
+      let pending = ps.filter(p => p.outcome === null);
+      while (pending.length) {
+        if (failed() !== undefined) break;
+        await Promise.race(pending.map(p => p.task.done));
+        pending = ps.filter(p => p.outcome === null);
+      }
+      const f = failed();
+      if (f !== undefined) {
+        _cancel_all(ps);
+        return _outcome(f);
+      }
+      return ps.map(_outcome);
+    })(), () => _cancel_all(ps));
+  });
+
+  _std("async.sleep", (rt, ex, st, a) => {
+    _need_async(ex, "async.sleep");
+    if (a.get("seconds") < 0) throw new Fault("arg", "async.sleep: seconds can't be negative");
+    return sleep(a.get("seconds"));
+  });
+
+  _std("async.fail", (rt, ex, st, a) => {
+    const e = a.get("error");
+    if (e instanceof Map && typeof e.get("code") === "string" && e.get("code") && !FATAL.has(e.get("code")))
+      throw new Fault(e.get("code"), typeof e.get("message") === "string" ? e.get("message") : "");
+    throw new Fault("failed", "a task failed");
+  });
+
+  _std("async.timeout", (rt, ex, st, a) => {
+    throw new Fault("timeout", `the computation took more than ${numstr(a.get("seconds"))} s`);
+  });
+
+  // ------------------------------------------------------------------------------------------------ pure natives
+
+  function _bytes(b, what) {
+    if (!(b instanceof Bytes)) throw new Fault("type", `${what}: expected Bytes, got ${describe(b)}`);
+    return b;
+  }
+
+  function _p_len(b) { return _bytes(b, "bytes.len").data.length; }
+
+  function _p_text(b) {
+    const data = _bytes(b, "bytes.text").data;
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+    } catch (e) {
+      throw new Fault("arg", "bytes.text: not UTF-8");
+    }
+  }
+
+  function _p_from_text(s) {
+    if (typeof s !== "string") throw new Fault("type", `bytes.from_text: expected a Str, got ${describe(s)}`);
+    return new Bytes(new TextEncoder().encode(s));      // Lisse strings are well-formed: no lone surrogates
+  }
+
+  function _p_concat(bs) {
+    if (!Array.isArray(bs)) throw new Fault("type", `bytes.concat: expected a list of Bytes, got ${describe(bs)}`);
+    const parts = bs.map(b => _bytes(b, "bytes.concat").data);
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let i = 0;
+    for (const p of parts) {
+      out.set(p, i);
+      i += p.length;
+    }
+    return new Bytes(out);
+  }
+
+  /* Python's urllib.parse.urlsplit (3.13), for resource.uri: the parts, or throws a ValueError-like Error. */
+  function urlsplit(url) {
+    url = url.replace(/^[\x00-\x20]+/, "").replace(/[\t\r\n]/g, "");
+    let scheme = "", netloc = "", query = "", fragment = "";
+    const i = url.indexOf(":");
+    if (i > 0 && /^[A-Za-z][A-Za-z0-9+\-.]*$/.test(url.slice(0, i))) {
+      scheme = url.slice(0, i).toLowerCase();
+      url = url.slice(i + 1);
+    }
+    if (url.slice(0, 2) === "//") {
+      let delim = url.length;
+      for (const c of "/?#") {
+        const w = url.indexOf(c, 2);
+        if (w >= 0) delim = Math.min(delim, w);
+      }
+      netloc = url.slice(2, delim);
+      url = url.slice(delim);
+      if (netloc.includes("[") !== netloc.includes("]")) throw new Error("Invalid IPv6 URL");
+    }
+    let h = url.indexOf("#");
+    if (h >= 0) {
+      fragment = url.slice(h + 1);
+      url = url.slice(0, h);
+    }
+    h = url.indexOf("?");
+    if (h >= 0) {
+      query = url.slice(h + 1);
+      url = url.slice(0, h);
+    }
+    return { scheme, netloc, path: url, query, fragment };
+  }
+
+  /* Python's urllib.parse.unquote: %XX runs decoded as UTF-8, invalid sequences replaced (U+FFFD). */
+  function unquote(s) {
+    if (!s.includes("%")) return s;
+    const dec = new TextDecoder("utf-8");
+    let out = "", bytes = [];
+    const flush = () => {
+      if (bytes.length) out += dec.decode(Uint8Array.from(bytes));
+      bytes = [];
+    };
+    for (let i = 0; i < s.length;) {
+      if (s[i] === "%" && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+        bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
+        i += 3;
+      } else {
+        flush();
+        out += s[i];
+        i += 1;
+      }
+    }
+    flush();
+    return out;
+  }
+
+  /* A URI's parts (pure): {scheme, authority, path, query, fragment}, or err(message). Naming isn't existence,
+     validity or authority. */
+  function _p_uri(text) {
+    if (typeof text !== "string") throw new Fault("type", `resource.uri: expected a Str, got ${describe(text)}`);
+    let u;
+    try {
+      u = urlsplit(text);
+    } catch (e) {
+      return new Tagged("err", e.message);
+    }
+    if (!u.scheme) return new Tagged("err", "a URI needs a scheme (scheme://authority/path)");
+    return new Tagged("ok", new Map([["authority", u.netloc], ["fragment", u.fragment], ["path", well_formed(unquote(u.path))],
+      ["query", u.query], ["scheme", u.scheme]]));
+  }
+
+  function _natives() {
+    const n = (name, params, fn) => new Native(name, params.split(" ").map(p => [p, true]), fn, false);
+    const out = new Map(STD_NAMESPACES.map(ns => [ns, new Map()]));
+    out.set("bytes", new Map([["len", n("bytes.len", "b", _p_len)], ["text", n("bytes.text", "b", _p_text)],
+      ["from_text", n("bytes.from_text", "s", _p_from_text)], ["concat", n("bytes.concat", "bs", _p_concat)]]));
+    out.set("resource", new Map([["uri", n("resource.uri", "text", _p_uri)], ["ref", L.host.REF]]));
+    return out;
+  }
+
+  // ------------------------------------------------------------------------------------------------- the std env
+
+  let _STD_CACHE = null;
+
+  /* The standard extension namespaces (Lisse records, a Map): natives, plus the modules of stdlib/*.lis (their
+     canonical ASTs in js/lisse/std.js), evaluated once per process (immutable values holding no runtime). */
+  function std_env() {
+    if (_STD_CACHE !== null) return _STD_CACHE;
+    if (L.STD_AST === undefined) throw new Error("Lisse: js/lisse/std.js must be loaded before the runtime is used");
+    const { prepare } = L.core;
+    const natives = _natives();
+    _std_ops();
+    const prim = new Map();                         // per namespace: its std operations (the `native` record)
+    for (const [name, op] of STD_OPS) {
+      const dot = name.indexOf(".");
+      let ns = name.slice(0, dot);
+      const local = name.slice(dot + 1);
+      if (ns === "std") ns = "stream";
+      if (!prim.has(ns)) prim.set(ns, new Map());
+      prim.get(ns).set(local, op.command);
+    }
+    const env = new Map();
+    for (const ns of STD_NAMESPACES) {
+      const record = new Map(natives.get(ns) || []);
+      const ast = L.STD_AST.modules[ns];
+      if (ast !== undefined) {
+        const e = prepare(ast);
+        const m = L.init.machine(env);
+        const mod = m.run(e, new Env(new Map([["native", prim.get(ns) || new Map()]]), m.globals, true));
+        for (const [k, v] of mod) record.set(k, v);
+      }
+      env.set(ns, record);
+    }
+    env.get("extension").set("_bind1", L.init.machine(env).run(prepare(L.STD_AST.bind1)));
+    _STD_CACHE = env;
+    return env;
+  }
+
+  // ---------------------------------------------------------------------------------------------------- the mixin
+
+  /* Providers, contexts and execution with policies. Runtime (runtime.js) extends it and calls _hosting_init. */
+  class Hosting {
+    _hosting_init(host) {
+      this.providers = new Map();
+      this.ops = new Map();
+      this.registry = new Registry();
+      this.rtypes = new Map();
+      this._own_host = host === null;
+      this._std_env = std_env();
+    }
+
+    // ------------------------------------------------------------------------------------------- administration
+
+    /* Install a provider (trusted, administrative): its operations appear in its namespace, its resource types
+       join the domain, its implementations join the registry. Registering resets loaded modules. */
+    register(provider) {
+      if (!(provider instanceof Provider)) throw new TypeError("register takes a Lisse Provider");
+      if (!this._own_host) throw new TypeError("this runtime was made with its own Host: providers need new Runtime() without one");
+      if (this.providers.has(provider.id)) throw new Error(`provider ${JSON.stringify(provider.id)} is already registered`);
+      if (STD_NAMESPACES.includes(provider.namespace))
+        throw new Error(`provider ${JSON.stringify(provider.id)}: ${JSON.stringify(provider.namespace)} is a standard namespace`);
+      for (const p of this.providers.values())
+        if (p.namespace === provider.namespace)
+          throw new Error(`providers ${JSON.stringify(p.id)} and ${JSON.stringify(provider.id)} both use the namespace ` +
+            JSON.stringify(p.namespace));
+      for (const rt of provider.resource_types.keys())
+        if (this.rtypes.has(rt)) throw new Error(`resource type ${JSON.stringify(rt)} is already defined by ${this.rtypes.get(rt)[0]}`);
+      this.providers.set(provider.id, provider);
+      try {
+        this._rebuild();
+      } catch (e) {
+        this.providers.delete(provider.id);
+        this._rebuild();
+        throw e;
+      }
+    }
+
+    /* Where several providers implement interface for resource_type: use this one (administrative). */
+    prefer(iface, resource_type, provider_id) {
+      this.registry.prefer.set(JSON.stringify([iface, resource_type]), provider_id);
+    }
+
+    /* An execution context (administrative): principal (a string), policy (a Lisse function, a JavaScript function
+       request -> allow | ask | deny, or a canonical AST evaluated here: Python takes source text), approve(request)
+       -> true asked when a computation reaches sudo (null: elevation is never approved). */
+    create_context(principal, policy, approve = null) {
+      if (typeof policy === "string")
+        throw new TypeError("a policy given as source text needs the parser (Python only): give a canonical AST or a function");
+      if (typeof policy !== "function" && !S.is_fn(policy) && (Array.isArray(policy) || is_rec(policy)))
+        policy = this.evaluate(policy);
+      return new Context(this, principal, policy, approve);
+    }
+
+    _sorted_providers() {
+      return Array.from(this.providers.values()).sort((a, b) => cp_compare(a.id, b.id));
+    }
+
+    _rebuild() {
+      const { Host, allow_all } = L.host;
+      const domain = new Map();
+      for (const p of this.providers.values())
+        for (const [rt, info] of p.resource_types) domain.set(rt, new Set(info.interfaces.concat([rt])));
+      for (const p of this.providers.values())
+        for (const [rtype, iface] of p.implementations) if (domain.has(rtype)) domain.get(rtype).add(iface);
+      const dom = new Map(Array.from(domain).map(([k, v]) => [k, Array.from(v).sort(cp_compare)]));
+      const host = new Host({ authorize: allow_all, domain: dom.size ? dom : null });
+      const ops = new Map(), rtypes = new Map(), registry = new Registry();
+      registry.prefer = this.registry.prefer;
+      const pure_env = new Map();
+      const by_name = m => Array.from(m.keys()).sort(cp_compare);
+      for (const p of this._sorted_providers()) {
+        for (const [rt, info] of p.resource_types) rtypes.set(rt, [p.id, info.canonicalize]);
+        for (const n of by_name(p.effects)) {
+          const e = p.effects.get(n);
+          const full = `${p.namespace}.${n}`;
+          host.command(full, e.input, e.output, _never);
+          ops.set(full, new Operation(full, p.id, e.action, e.targets, e.domain, e.handler, host.command_named(full),
+            p.version, e.doc, n));
+        }
+        for (const n of by_name(p.pures)) {
+          if (!pure_env.has(p.namespace)) pure_env.set(p.namespace, new Map());
+          pure_env.get(p.namespace).set(n, _pure_native(`${p.namespace}.${n}`, p.pures.get(n), host));
+        }
+      }
+      this.host = host;
+      this.ops = ops;
+      this.rtypes = rtypes;
+      this.registry = registry;
+      this._env = host.values();
+      for (const [ns, fns] of pure_env) {
+        if (!this._env.has(ns)) this._env.set(ns, new Map());
+        for (const [k, v] of fns) this._env.get(ns).set(k, v);
+      }
+      for (const [ns, rec] of this._std_env) {
+        if (this._env.has(ns)) throw new Error(`${JSON.stringify(ns)} is a standard namespace`);
+        this._env.set(ns, rec);
+      }
+      this.machine = L.init.machine(this._env, this.poll);
+      if (this.modules !== null)
+        this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),
+          (e, b) => this._eval_module(e, b), this.poll);
+      for (const p of this._sorted_providers()) {       // composites see the whole environment
+        for (const n of by_name(p.composites)) {
+          const full = `${p.namespace}.${n}`;
+          const fn = this.evaluate(p.composites.get(n));
+          this._env.get(p.namespace).set(n, fn);
+          ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
+        }
+      }
+      for (const p of this._sorted_providers()) {
+        for (const [rtype, iface, opmap] of p.implementations) {
+          const resolved = new Map();
+          for (const [k, local] of opmap) {
+            const full = `${p.namespace}.${local}`;
+            if (!ops.has(full)) throw new Error(`${p.id}: implements ${iface} with ${JSON.stringify(local)}, which it doesn't declare`);
+            resolved.set(k, full);
+          }
+          registry.add(iface, rtype, p.id, resolved);
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------------------------------- deciding
+
+    /* A reference's validated identity: its type must be a known resource type, its id what that type's provider
+       says is canonical. Anything else is refused (fault denied: fail closed). */
+    _canonical(ref) {
+      const RefValue = L.host.RefValue;
+      const entry = this.rtypes.get(ref.type);
+      if (entry === undefined) throw new Fault("denied", `${quote(ref.type)} is not a resource type of this host`);
+      const canon = entry[1];
+      if (canon === null || canon === undefined) return ref;
+      let out;
+      try {
+        out = canon(ref.ref);
+      } catch (e) {
+        throw new Fault("denied", `the reference ${quote(ref.ref)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
+      }
+      if (typeof out !== "string") throw new Fault("denied", `the reference ${quote(ref.ref)} has no canonical ${ref.type}`);
+      return new RefValue(ref.type, well_formed(out));
+    }
+
+    /* args with the operation's target references replaced by their canonical identities, and those identities
+       (what a policy sees and the handler receives). */
+    _targets(op, args) {
+      const RefValue = L.host.RefValue;
+      if (!op.targets.length) return [args, []];
+      args = new Map(args);
+      const out = [];
+      for (const t of op.targets) {
+        let v = args.has(t) ? args.get(t) : null;
+        if (!(v instanceof RefValue))
+          throw new Fault("type", `${op.name}: ${t} names the resource it acts on: a Ref, got ${describe(v)}`);
+        v = this._canonical(v);
+        args.set(t, v);
+        out.push(v);
+      }
+      return [args, out];
+    }
+
+    /* allow | ask | deny for one actual invocation: every policy of the context and every restriction around it,
+       intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope. */
+    _decide(ex, state, op, args, resources, action = null) {
+      const ctx = ex instanceof Execution ? ex.context : ex;
+      const policies = (ctx instanceof Context ? [ctx.policy] : []).concat(state ? Array.from(state.restrictions) : []);
+      if (!policies.length) return "allow";
+      const elevated = !!(state && state.elevated());
+      const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
+      const request = new Map([["action", action !== null && action !== undefined ? action : op.action], ["args", args],
+        ["elevated", elevated], ["operation", op.name], ["principal", principal], ["provider", op.provider],
+        ["resources", Array.from(resources)]]);
+      let d = "allow";
+      for (const p of policies) {   // the context's own policy first: past a refusal, no restriction sees the request
+        d = intersect(d, evaluate_policy(this.machine, p, request));
+        if (d === "deny" || (d === "ask" && !elevated)) return d;
+      }
+      if (d === "ask" && elevated) return "allow";
+      return d;
+    }
+
+    // ------------------------------------------------------------------------------------------------ execution
+
+    /* Run an Extension for `context` (a Context from create_context, or, for a plain Host, any value passed to its
+       authorize). Returns its result or throws the Fault that stopped it. Asynchronous operations and handlers need
+       execute_async. */
+    execute(plan, context = null, max_effects = null) {
+      const ex = this._execution(context, max_effects, false);
+      try {
+        return to_host(this._drive_sync(steps(this.machine, plan), ex), this.poll);
+      } finally {
+        this._end(ex);
+      }
+    }
+
+    /* execute, awaiting asynchronous handlers and operations (tasks spawned by the computation run concurrently;
+       all of them end with the execution). */
+    async execute_async(plan, context = null, max_effects = null) {
+      const ex = this._execution(context, max_effects, true);
+      try {
+        return to_host(await this._drive_async(steps(this.machine, plan), ex), this.poll);
+      } finally {
+        this._end(ex);
+        const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
+        if (pending.length) await Promise.allSettled(pending);
+      }
+    }
+
+    _execution(context, max_effects, is_async) {
+      if (context instanceof Context && context._runtime !== this) throw new TypeError("this context belongs to another runtime");
+      const ex = new Execution(context === undefined ? null : context, L.runtime._limit(max_effects));
+      ex.is_async = is_async;
+      return ex;
+    }
+
+    _end(ex) {
+      ex.done = true;
+      for (const p of ex.tasks) {
+        if (p.outcome === null) p.settle(["cancelled"]);
+        if (p.task !== null && !p.task.finished) p.task.cancel();
+      }
+      for (const h of ex.handles) {
+        if (!(h instanceof StreamHandle)) h.closed = true;      // watches and state end with their execution too
+        else if (!h.closed) {
+          h.closed = true;
+          try {
+            const r = h.end.close();
+            if (is_thenable(r)) _abandon(r);
+          } catch (e) { /* ending regardless */ }
+        }
+      }
+    }
+
+    _spawn(ex, m, state) {
+      const p = new TaskPromise(ex);
+      ex.tasks.push(p);
+      const task = new Task();
+      p.task = task;
+      task.done = (async () => {
+        await null;                     // started on a later turn, as asyncio's create_task does
+        try {
+          if (task.cancelled) throw new Cancelled();
+          const v = await this._drive_async(steps(this.machine, m, state), ex, task);
+          p.settle(["ok", v]);
+        } catch (f) {
+          if (f instanceof Fault) p.settle(["err", f]);
+          else if (f instanceof Cancelled) p.settle(["cancelled"]);
+          else p.settle(["err", L.runtime._internal(f)]);
+        } finally {
+          task.finished = true;
+        }
+      })();
+      return p;
+    }
+
+    _drive_sync(gen, ex) {
+      const { _advance, _Done, _internal } = L.runtime;
+      let send = null, thr = null;
+      while (true) {
+        const req = _advance(gen, send, thr);
+        if (req instanceof _Done) return req.value;
+        send = thr = null;
+        try {
+          try {
+            const r = req instanceof Approval ? this._approve(req, ex) : this._request(req, ex);
+            if (is_thenable(r)) {
+              _abandon(r);
+              throw new Fault("unsupported", `${req instanceof Approval ? "sudo" : req.name} is asynchronous: use execute_async`);
+            }
+            send = r;
+          } catch (e) {
+            if (e instanceof Fault) throw e;
+            throw _internal(e);
+          }
+        } catch (f) {
+          thr = f;
+        }
+      }
+    }
+
+    async _drive_async(gen, ex, task = null) {
+      const { _advance, _Done, _internal } = L.runtime;
+      let send = null, thr = null;
+      try {
+        while (true) {
+          const req = _advance(gen, send, thr);
+          if (req instanceof _Done) return req.value;
+          send = thr = null;
+          try {
+            try {
+              let r = req instanceof Approval ? this._approve(req, ex) : this._request(req, ex);
+              if (is_thenable(r)) r = await _wait(task, r);
+              send = r;
+            } catch (e) {
+              if (e instanceof Fault || e instanceof Cancelled) throw e;
+              throw _internal(e);
+            }
+          } catch (f) {
+            if (f instanceof Cancelled) throw f;
+            thr = f;
+          }
+        }
+      } finally {
+        gen.return();
+      }
+    }
+
+    _approve(req, ex) {
+      const ctx = ex.context;
+      if (!(ctx instanceof Context) || ctx.approve === null) return false;
+      let effects;
+      try {
+        effects = to_host(this.machine.call(S.LIB.get("effects"), [req.plan]), this.poll);
+      } catch (f) {
+        if (!(f instanceof Fault)) throw f;
+        if (f.fatal) throw f;
+        effects = new Map([["known", []], ["dynamic", true]]);
+      }
+      const request = new Map([["principal", ctx.principal], ["operation", "sudo"], ["effects", effects]]);
+      let r;
+      try {
+        r = ctx.approve(request);
+      } catch (e) {
+        return false;
+      }
+      if (is_thenable(r)) {
+        return (async () => {
+          try {
+            return (await r) === true;
+          } catch (e) {
+            return false;
+          }
+        })();
+      }
+      return r === true;
+    }
+
+    /* One invocation: budget, poll, then a standard operation, a provider's operation (decided by the context) or
+       a plain Host's command. Returns the result or a Promise giving it. */
+    _request(req, ex) {
+      const { host_fault } = L.runtime;
+      const { HostCall, RefValue } = L.host;
+      if (ex.done) throw new Fault("cancelled", "the execution has ended");
+      ex.count += 1;
+      if (ex.max !== null && ex.count > ex.max)
+        throw new Fault("effects", `the plan tried more than ${ex.max} invocations (the embedder's limit)`);
+      if (this.poll !== null && this.poll !== undefined) this.poll();
+      const std = _std_ops().get(req.name);
+      if (std !== undefined) {
+        const args = this.machine.call(T.CHECK, [req.args, std.command.input, `${req.name}: input`]);
+        return std.handler(this, ex, req.state, args);
+      }
+      const cmd = this.host !== null ? this.host.command_named(req.name) : null;
+      if (cmd === null) throw new Fault("no_command", `this host has no command ${req.name}`);
+      let args = this.machine.call(T.CHECK, [req.args, cmd.input, `${req.name}: input`]);
+      let op = this.ops.get(req.name);
+      if (op === undefined) {                        // a plain Host's command
+        op = new Operation(req.name, "", req.name, [], false, null, cmd);
+        const resources = Array.from(args.keys()).sort(cp_compare).map(k => args.get(k)).filter(v => v instanceof RefValue);
+        this._check(ex, req.state, op, args, resources);
+        let r;
+        try {
+          r = this.host.invoke(new HostCall(req.name, to_host(args, this.poll), ex.context));
+        } catch (f) {
+          if (f instanceof Fault) throw host_fault(f);
+          throw f;
+        }
+        return this._finish(cmd, r, req.name, null, ex);
+      }
+      let resources;
+      [args, resources] = this._targets(op, args);
+      this._check(ex, req.state, op, args, resources);
+      const kwargs = new Map();
+      for (const [k, v] of args) kwargs.set(k, v instanceof Bytes ? v.data : to_host(v, this.poll));
+      const auth = new Auth(op, [args, resources], req.state, ex.context);
+      const ectx = new EffectContext(this, ex, op, req.state);
+      let r;
+      try {
+        r = op.handler(ectx, kwargs);
+      } catch (e) {
+        if (e instanceof Fault) throw host_fault(e);
+        throw new Fault("failed", `${req.name} failed: ${_exname(e)}: ${_exmsg(e)}`);
+      }
+      return this._finish(cmd, r, req.name, [ex, auth], ex);
+    }
+
+    _check(ex, state, op, args, resources) {
+      const d = this._decide(ex, state, op, args, resources);
+      if (d === "deny") throw new Fault("denied", `${op.name} is denied by the policy`);
+      if (d === "ask") throw new Fault("denied", `${op.name} needs approved elevation (sudo)`);
+    }
+
+    _finish(cmd, r, name, live, ex) {
+      const { host_fault } = L.runtime;
+      if (is_thenable(r) && !ex.is_async) {
+        _abandon(r);
+        throw new Fault("internal", `${name}'s handler is asynchronous: use execute_async`);
+      }
+      if (is_thenable(r)) {
+        return cancellable((async () => {
+          let v;
+          try {
+            v = await r;
+          } catch (e) {
+            if (e instanceof Fault) throw host_fault(e);
+            throw new Fault("failed", `${name} failed: ${_exname(e)}: ${_exmsg(e)}`);
+          }
+          return this._result(cmd, v, live);
+        })(), () => _abandon(r));
+      }
+      return this._result(cmd, r, live);
+    }
+
+    _result(cmd, r, live) {
+      if (live !== null) {
+        const [ex, auth] = live;
+        if (r instanceof Reader || r instanceof Writer) {
+          const reader = r instanceof Reader;
+          const h = ex.own(new StreamHandle(r, auth, reader ? "reader" : "writer"));
+          const fn = this._std_env.get("stream").get(reader ? "reader_of" : "writer_of");
+          return this.machine.call(fn, [h]);
+        }
+        if (r instanceof Cell) return ex.own(new Watch(r, auth));
+        if (is_raw(r)) r = new Bytes(r);
+        if (r instanceof Bytes) return this.machine.call(T.CHECK, [r, cmd.output, `${cmd.name}: output (the host's fault)`]);
+      }
+      const v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
+      return this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
+    }
+  }
+
+  function _never(call) {
+    throw new Fault("internal", "a provider's operation is run by the runtime, not through the Host");
+  }
+
+  function _pure_native(name, e, host) {
+    const { read_type } = L.host;
+    const env = host.domain !== null ? new Map([["ref", host.values().get("ref")], ["Ref", host.values().get("Ref")]]) : null;
+    const it = read_type(e.input, `${name}: input`, env);
+    const ot = read_type(e.output, `${name}: output`, env);
+    const fn = e.handler;
+    const fields = it.ctor === "Record" ? Array.from(it.args[0].keys()) : [];
+    function* gen(...args) {
+      let rec = new Map();
+      fields.forEach((f, i) => rec.set(f, args[i]));
+      rec = yield new Call(T.CHECK, [rec, it, `${name}: input`]);
+      const host_args = new Map();
+      for (const [k, v] of rec) host_args.set(k, to_host(v));
+      let out;
+      try {
+        out = fn(host_args);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw new Fault("failed", `${name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
+      }
+      const v = is_raw(out) ? new Bytes(out) : out instanceof Bytes ? out : new _Reader(null, name).any(out, `${name}: output`, 0);
+      return yield new Call(T.CHECK, [v, ot, `${name}: output`]);
+    }
+    return new Native(name, fields.map(f => [f, !it.args[1].has(f)]), gen, true);
+  }
+
+  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, std_env, Hosting, Cancelled, Task, sleep,
+    urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives };
+})();
