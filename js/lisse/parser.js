@@ -47,13 +47,12 @@
     ["default", "`_` in a parameter's default"]]);
   const TYPE_TOKENS = new Set([",", "<", ">", ">=", "(", ")", "[", "]", "{", "}", ":", "?", "|", "->", "...", "."]);
   const OPENERS = ["(", "[", "{"], CLOSERS = [")", "]", "}"];
-  const MAX_RETURN_TYPE = 512;                  // tokens: a lambda's return type is looked for no further
+  const MAX_RETURN_TYPE = 64;                   // tokens (a bracket group counts one): how far a lambda's return type is looked for
   const NO = Object.freeze({ NO: true });      // no default (a default may be null)
 
   // KEYWORDS - {"null"}, TAG_HELPERS | {"none"}
   const KEYWORDS_NOT_NULL = new Set([...KEYWORDS].filter(k => k !== "null"));
   // TYPE_TOKENS - set(OPENERS) - set(CLOSERS)
-  const RETURN_TYPE_TOKENS = new Set([...TYPE_TOKENS].filter(v => !OPENERS.includes(v) && !CLOSERS.includes(v)));
   const TAG_HELPERS_NONE = new Set([...TAG_HELPERS, "none"]);
 
   class ParseError extends ValueError {
@@ -265,10 +264,10 @@
   }
 
   function structure(toks) {
-    /* -> [match, closes]: match maps each bracket token's index to its partner's; closes is the set of indices of
-       the '<' that a '>' closes with only tokens a type may hold between, at their own bracket level (inside a nested
-       bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated. */
-    const match = new Map(), closes = new Set(), opened = [], levels = [[]];
+    /* -> [match, closes]: match maps each bracket token's index to its partner's; closes maps each '<' that closes
+       as type arguments to its '>': one with only tokens a type may hold between, at the same bracket level (inside a
+       nested bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated. */
+    const match = new Map(), closes = new Map(), opened = [], levels = [[]];
     for (let k = 0; k < toks.length; k++) {
       const t = toks[k];
       const v = t.kind === "op" ? t.value : null;
@@ -288,7 +287,7 @@
         levels[levels.length - 1].push(k);
       } else if (v === ">" || v === ">=") {
         if (levels[levels.length - 1].length)
-          closes.add(levels[levels.length - 1].pop());
+          closes.set(levels[levels.length - 1].pop(), k);
       } else if (v !== null && !TYPE_TOKENS.has(v) || v === null && (
         !["name", "str", "num", "tag"].includes(t.kind) || t.kind === "name" && KEYWORDS_NOT_NULL.has(t.value))) {
         levels[levels.length - 1] = [];                   // not a type token: the pending '<' at this level are comparisons
@@ -321,6 +320,7 @@
       this.depth = 0;
       this.statements = 0;
       [this.pair, this.closes] = structure(this.toks);
+      this.lambdas = new Map();   // token index of a '(' -> whether it starts a lambda (see lambda_at)
       this.bound = new Map();       // name -> how many local bindings of it are in scope
       this.extra = new Set();       // names about to be bound, in scope for library references only: a function's
                                     // parameters in its types and defaults, a letrec's names in all its values
@@ -562,7 +562,9 @@
         names.push(this.toks[k].value);
       while (this.toks[k].kind !== "eof" && !(this.toks[k].kind === "op" && CLOSERS.includes(this.toks[k].value))) {
         const t = this.toks[k];
-        if (t.kind === "name" && (t.value === "let" || t.value === "letrec")) {
+        if (this.toks[k - 1].kind === "op" && (this.toks[k - 1].value === "." || this.toks[k - 1].value === "?.")) {
+          // a field: o.let, o.and
+        } else if (t.kind === "name" && (t.value === "let" || t.value === "letrec")) {
           inner += 1;
         } else if (t.kind === "op" && t.value === ";") {
           if (!inner)
@@ -612,8 +614,15 @@
     }
 
     lambda_at(i) {
+      /* Does the '(' at token i start a lambda: a group of parameters, then `=>`, or `:` a return type `=>`? */
+      if (!this.lambdas.has(i))
+        this.lambdas.set(i, this._lambda_at(i));
+      return this.lambdas.get(i);
+    }
+
+    _lambda_at(i) {
       const j = this.pair.get(i);
-      if (j === undefined || this.toks[j + 1].kind !== "op")
+      if (j === undefined || !this.params_at(i, j) || this.toks[j + 1].kind !== "op")
         return false;
       if (this.toks[j + 1].value === "=>")
         return true;
@@ -635,7 +644,7 @@
           if (angle < 0)
             return false;
         } else if (v !== null) {
-          if (!(angle === 0 ? [".", "|", "->"].includes(v) : RETURN_TYPE_TOKENS.has(v)))
+          if (!(angle === 0 ? [".", "?.", "@", "|", "->"] : [",", ":", ".", "|", "->"]).includes(v))
             return false;
         } else if (!(["str", "num", "tag"].includes(t.kind) || t.kind === "name" && (!KEYWORDS.has(t.value) ||
           t.value === "null"))) {
@@ -644,6 +653,46 @@
         k = this.skip(k);
       }
       return false;
+    }
+
+    skip_type(k) {
+      /* skip(k), and a `<...>` that closes as type arguments skipped whole: `(g: Fn<Int, Int>)`. */
+      return this.closes.has(k) ? this.closes.get(k) + 1 : this.skip(k);
+    }
+
+    params_at(i, j) {
+      /* Do the tokens between the '(' at i and the ')' at j read as parameters: patterns, each with an optional
+         `: T` or `= d`? (`(a + 1)` and `(f(a))` don't.) */
+      const toks = this.toks;
+      let k = i + 1;
+      while (k < j) {
+        const t = toks[k];
+        const v = t.kind === "op" ? t.value : null;
+        if (t.kind === "name" && (!KEYWORDS.has(t.value) || CONSTANTS.has(t.value))) {
+          k += 1;
+          if (TAG_HELPERS.has(t.value) && toks[k].kind === "op" && toks[k].value === "(")
+            k = this.skip(k);
+        } else if (t.kind === "under" || t.kind === "num" || t.kind === "str") {
+          k += 1;
+        } else if (v === "-" && toks[k + 1].kind === "num") {
+          k += 2;
+        } else if (t.kind === "tag") {
+          k += 1;
+          if (toks[k].kind === "op" && toks[k].value === "(" && !toks[k].space)
+            k = this.skip(k);
+        } else if (v === "[" || v === "{") {
+          k = this.skip(k);
+        } else {
+          return false;
+        }
+        if (toks[k].kind === "op" && (toks[k].value === ":" || toks[k].value === "="))
+          while (k < j && !(toks[k].kind === "op" && toks[k].value === ","))
+            k = this.skip_type(k);
+        if (k < j && !(toks[k].kind === "op" && toks[k].value === ","))
+          return false;
+        k += 1;
+      }
+      return true;
     }
 
     param_names(i) {

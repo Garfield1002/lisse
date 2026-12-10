@@ -765,6 +765,11 @@ class NoExistenceOracle(World):
         self.assertEqual([(f.code, f.message) for f in faults], [(faults[0].code, faults[0].message)] * 2)
         self.assertEqual(self.go('docs.get({of: ref("Doc", "/public/a")})'), "/public/a")
 
+    def test_the_fault_is_the_same_under_ask(self):
+        self.ctx.set_policy(self.rt.run("_ => auth.ask"))           # 'needs elevation' would say plan-x exists
+        faults = [self.fault(f'docs.get({{of: ref("Doc", "{p}")}})') for p in ("/secret/plan-x", "/secret/plan-y")]
+        self.assertEqual(faults[0].message, faults[1].message)
+
     def test_discover_says_the_same(self):
         for p in ("/secret/plan-x", "/secret/plan-y"):        # plan-y was offered: it doesn't exist
             self.assertEqual(self.go(f'interfaces.discover("std:Similar", {{of: ref("Doc", "{p}")}})'), [], p)

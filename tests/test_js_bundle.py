@@ -18,6 +18,8 @@ SOURCES = [
     '"tab\\there \\u{1F600} \\"q\\" \\u0001"', 'err({code: "x"})', 'unknown("offline")', 'known([])',
     '{"": 1, "1a": 2, _b: 3}', '[[[[]]]]', '123456789012345', '0.1 + 0.2', '1 / 3', 'range(0, 5)',
     '[tag("a b", 1), tag("a b"), {"_": 1}, some(#x)]', '["😀😀😀😀😀", {"é": "😀"}]',
+    'letrec t = (n, x) => if n == 0 then x else t(n - 1, Fn([x], x)); t(30, Int)',
+    'letrec s = (n, x) => if n == 0 then x else s(n - 1, x + x); [s(22, "ab"), {"😀😀😀": 1}]',
     'letrec f = (n, v) => if n == 0 then v else f(n - 1, [v, v]); f(26, 1)',
 ]
 LIMITS = [None, 40, 7, 1]
@@ -49,11 +51,14 @@ class Bundle(unittest.TestCase):
         rt = lisse.Runtime()
         self.assertEqual(json.loads(r.stdout), [[None if n is None and s.startswith("letrec") else
                                                   lisse.show(rt.run(s), n) for n in LIMITS] for s in SOURCES])
-        self.assertEqual(lisse.show(rt.run(SOURCES[-3])), SOURCES[-3])     # the source form parses back
+        self.assertEqual(lisse.show(rt.run(SOURCES[-5])), SOURCES[-5])     # the source form parses back
 
     def test_show_stops_at_its_limit(self):
-        v = lisse.Runtime().run(SOURCES[-1])               # 2^26 leaves: a text of 335 million characters
-        self.assertLess(len(lisse.show(v, 1000)), 1200)
+        import time
+        for src in SOURCES[-3:]:      # a type, a string, a list: texts of 2^22 characters and more
+            t = time.time()
+            self.assertLess(len(lisse.show(lisse.Runtime().run(src), 1000)), 1200, src)
+            self.assertLess(time.time() - t, 2, src)
 
 
 if __name__ == "__main__":

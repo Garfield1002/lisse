@@ -96,6 +96,7 @@ console.log(JSON.stringify(out));
         finally:
             signal.alarm(0)
         self.assertEqual(site.inline("[`x`](why.md)"), '<a href="why.html"><code>x</code></a>')
+        self.assertEqual(site.inline("`a[0](b)` and `[x](y.md)`"), "<code>a[0](b)</code> and <code>[x](y.md)</code>")
         self.assertNotIn('"onmouseover', site.inline('[x](a"onmouseover=y)'))
         self.assertIn("&lt;&lt;&lt; nothing", site.markdown("```\n<<< nothing\n```"))
 

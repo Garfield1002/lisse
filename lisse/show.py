@@ -28,7 +28,8 @@ def _show(v, depth, budget):
     if isinstance(v, list):
         return "[" + _items(v, lambda x: _show(x, depth + 1, budget), budget) + "]"
     if isinstance(v, dict):
-        return "{" + _items(v.items(), lambda kx: f"{key(kx[0])}: {_show(kx[1], depth + 1, budget)}", budget) + "}"
+        return "{" + _items(v.items(), lambda kx: f"{_spend(key(kx[0]), budget)}: {_show(kx[1], depth + 1, budget)}",
+                            budget) + "}"
     if isinstance(v, Tagged):
         name = v.tag if v.tag in HELPERS else "#" + v.tag
         if not NAME.fullmatch(v.tag):                    # not writable as #name
@@ -45,7 +46,7 @@ def _show(v, depth, budget):
     elif isinstance(v, str):
         s = json.dumps(v, ensure_ascii=False)
     elif isinstance(v, Type):
-        s = type_str(v)
+        s = type_str(v) if budget[0] == math.inf else type_str(v, max(budget[0], 1))
     elif isinstance(v, RefValue):
         s = f"ref({json.dumps(v.type, ensure_ascii=False)}, {json.dumps(v.ref, ensure_ascii=False)})"
     else:
@@ -65,6 +66,8 @@ def _items(xs, one, budget):
 
 
 def _spend(s, budget):
+    if len(s) > budget[0]:                      # a long string, key or type: cut it too
+        s = s[:max(budget[0], 0)] + "…"
     budget[0] -= len(s)
     return s
 

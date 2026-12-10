@@ -42,6 +42,8 @@ class ParserReview(unittest.TestCase):
         self.timed(chain(60, lambda s: f"c ? (x): f({s})"))                      # 12 levels took 26 s
         self.timed(chain(60, lambda s: f"(get = {s}) => 0"))                     # doubled per level
         self.timed("A<" * 32767 + "A", 3)                                       # took 214 s
+        self.timed("[" + ", ".join(["letrec a = o.let; 1"] * 3000) + "]")        # took 8 s
+        self.timed("[" + ",".join(["c?(a):X<Y"] * 6553) + "]")                  # took 2.7 s
 
     def test_library_names_the_parser_writes_are_hygienic(self):
         from lisse import Runtime
@@ -80,6 +82,24 @@ class ParserReview(unittest.TestCase):
                 with self.assertRaises(ParseError) as cm:
                     parse(open_ * 150 + mid + close * 150)
                 self.assertEqual(cm.exception.message, "nested too deeply")
+
+
+class SecondPass(unittest.TestCase):
+    """The second review's findings on the first fixes (each failed on the code before)."""
+
+    def test_a_field_named_let_hides_no_letrec_name(self):
+        from lisse import Runtime
+        self.assertEqual(Runtime().run("letrec f = (o) => o.let + 1 and add = (a, b) => 42; f({let: 1})"), 2)
+
+    def test_parenthesized_ternary_branches(self):
+        self.assertEqual(parse("c ? (a + 1) : y => y"), ["if", "c", ["add", "a", 1], ["fn", ["y"], "y"]])
+        for src in ["c ? (a + 1) : (y) => y", "c ? (f(a)) : (y) => y", "c ? (a.b) : (y) => y",
+                    "map(xs, c ? (a + 1) : y => y)"]:
+            parse(src)
+
+    def test_return_types_and_typed_parameters(self):
+        self.assertEqual(parse("(x): m?.T => x")[3], {"returns": ["get_opt", "m", ["quote", "T"]]})
+        self.assertEqual(parse("(g: Fn<Int, Int>) => g")[1][0]["name"], "g")
 
 
 if __name__ == "__main__":

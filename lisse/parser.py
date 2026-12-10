@@ -40,7 +40,7 @@ BLOCKED = {"lambda": "`_` inside `x => ...`: name the outer value instead of `_`
            "default": "`_` in a parameter's default"}
 TYPE_TOKENS = {",", "<", ">", ">=", "(", ")", "[", "]", "{", "}", ":", "?", "|", "->", "...", "."}
 OPENERS, CLOSERS = ("(", "[", "{"), (")", "]", "}")
-MAX_RETURN_TYPE = 512           # tokens: a lambda's return type is looked for no further
+MAX_RETURN_TYPE = 64            # tokens (a bracket group counts one): how far a lambda's return type is looked for
 NO = object()                   # no default (a default may be null)
 
 
@@ -119,10 +119,10 @@ def unescape(s, err):
 
 
 def structure(toks):
-    """-> (match, closes): match maps each bracket token's index to its partner's; closes is the set of indices of
-    the '<' that a '>' closes with only tokens a type may hold between, at their own bracket level (inside a nested
-    bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated."""
-    match, closes, opened, levels = {}, set(), [], [[]]
+    """-> (match, closes): match maps each bracket token's index to its partner's; closes maps each '<' that closes
+    as type arguments to its '>': one with only tokens a type may hold between, at the same bracket level (inside a
+    nested bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated."""
+    match, closes, opened, levels = {}, {}, [], [[]]
     for k, t in enumerate(toks):
         v = t.value if t.kind == "op" else None
         if v in OPENERS:
@@ -139,7 +139,7 @@ def structure(toks):
             levels[-1].append(k)
         elif v in (">", ">="):
             if levels[-1]:
-                closes.add(levels[-1].pop())
+                closes[levels[-1].pop()] = k
         elif v not in TYPE_TOKENS and v is not None or v is None and (
                 t.kind not in ("name", "str", "num", "tag") or t.kind == "name" and t.value in KEYWORDS - {"null"}):
             levels[-1] = []                      # not a type token: the pending '<' at this level are comparisons
@@ -163,6 +163,7 @@ class Parser:
             raise ParseError(f"the source is over {MAX_SOURCE} characters", 1, 1)
         self.toks, self.i, self.frames, self.n, self.depth, self.statements = lex(src), 0, [], 0, 0, 0
         self.pair, self.closes = structure(self.toks)
+        self.lambdas = {}           # token index of a '(' -> whether it starts a lambda (see lambda_at)
         self.bound = {}             # name -> how many local bindings of it are in scope
         self.extra = frozenset()    # names about to be bound, in scope for library references only: a function's
                                     # parameters in its types and defaults, a letrec's names in all its values
@@ -359,7 +360,9 @@ class Parser:
             names.append(self.toks[k].value)
         while self.toks[k].kind != "eof" and not (self.toks[k].kind == "op" and self.toks[k].value in CLOSERS):
             t = self.toks[k]
-            if t.kind == "name" and t.value in ("let", "letrec"):
+            if self.toks[k - 1].kind == "op" and self.toks[k - 1].value in (".", "?."):
+                pass                                # a field: o.let, o.and
+            elif t.kind == "name" and t.value in ("let", "letrec"):
                 inner += 1
             elif t.kind == "op" and t.value == ";":
                 if not inner:
@@ -401,8 +404,14 @@ class Parser:
         return self.lambda_body(*head)
 
     def lambda_at(self, i):
+        """Does the '(' at token i start a lambda: a group of parameters, then `=>`, or `:` a return type `=>`?"""
+        if i not in self.lambdas:
+            self.lambdas[i] = self._lambda_at(i)
+        return self.lambdas[i]
+
+    def _lambda_at(self, i):
         j = self.pair.get(i)
-        if j is None or self.toks[j + 1].kind != "op":
+        if j is None or not self.params_at(i, j) or self.toks[j + 1].kind != "op":
             return False
         if self.toks[j + 1].value == "=>":
             return True
@@ -424,13 +433,48 @@ class Parser:
                 if angle < 0:
                     return False
             elif v is not None:
-                if v not in ((".", "|", "->") if angle == 0 else TYPE_TOKENS - set(OPENERS) - set(CLOSERS)):
+                if v not in ((".", "?.", "@", "|", "->") if angle == 0 else (",", ":", ".", "|", "->")):
                     return False
             elif not (t.kind in ("str", "num", "tag") or t.kind == "name" and (t.value not in KEYWORDS or
                                                                                 t.value == "null")):
                 return False
             k = self.skip(k)
         return False
+
+    def skip_type(self, k):
+        """skip(k), and a `<...>` that closes as type arguments skipped whole: `(g: Fn<Int, Int>)`."""
+        return self.closes[k] + 1 if k in self.closes else self.skip(k)
+
+    def params_at(self, i, j):
+        """Do the tokens between the '(' at i and the ')' at j read as parameters: patterns, each with an optional
+        `: T` or `= d`? (`(a + 1)` and `(f(a))` don't.)"""
+        toks, k = self.toks, i + 1
+        while k < j:
+            t = toks[k]
+            v = t.value if t.kind == "op" else None
+            if t.kind == "name" and (t.value not in KEYWORDS or t.value in CONSTANTS):
+                k += 1
+                if t.value in TAG_HELPERS and toks[k].kind == "op" and toks[k].value == "(":
+                    k = self.skip(k)
+            elif t.kind in ("under", "num", "str"):
+                k += 1
+            elif v == "-" and toks[k + 1].kind == "num":
+                k += 2
+            elif t.kind == "tag":
+                k += 1
+                if toks[k].kind == "op" and toks[k].value == "(" and not toks[k].space:
+                    k = self.skip(k)
+            elif v in ("[", "{"):
+                k = self.skip(k)
+            else:
+                return False
+            if toks[k].kind == "op" and toks[k].value in (":", "="):
+                while k < j and not (toks[k].kind == "op" and toks[k].value == ","):
+                    k = self.skip_type(k)
+            if k < j and not (toks[k].kind == "op" and toks[k].value == ","):
+                return False
+            k += 1
+        return True
 
     def param_names(self, i):
         """The names of a lambda's plain parameters (`(a, b: T = d)`), read ahead: each is in scope in every
@@ -850,15 +894,12 @@ def param(name, ty, default):
 
 def _run(src, read):
     p = Parser(src)
-    limit = sys.getrecursionlimit()             # MAX_DEPTH levels need about 20 Python frames each
-    if limit < 20000:
-        sys.setrecursionlimit(20000)
+    if sys.getrecursionlimit() < 20000:         # MAX_DEPTH levels need about 20 Python frames each; raised, never
+        sys.setrecursionlimit(20000)            # lowered again (another thread may be deep in a parse)
     try:
         return read(p)
     except RecursionError:
         p.err("nested too deeply for the parser (the host stack ran out)")
-    finally:
-        sys.setrecursionlimit(limit)
 
 
 def parse(src):

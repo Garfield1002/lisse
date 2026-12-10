@@ -102,21 +102,34 @@
         <span class="k">def</span> do_POST(self):
             ctx = contexts.get(self.headers.get(<span class="s">&quot;Authorization&quot;</span>, <span class="s">&quot;&quot;</span>))
             size = self.headers.get(<span class="s">&quot;Content-Length&quot;</span>, <span class="s">&quot;&quot;</span>)
-            <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">or</span> <span class="k">not</span> size.isdigit() <span class="k">or</span> int(size) &gt; <span class="n">65536</span>:
+            <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">or</span> <span class="k">not</span> (size.isascii() <span class="k">and</span> size.isdigit()) <span class="k">or</span> int(size) &gt; <span class="n">65536</span>:
                 <span class="k">return</span> self.reply(<span class="n">401</span> <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">else</span> <span class="n">413</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;refused&quot;</span>})
-            size = int(size)
-            <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = time.monotonic() + <span class="n">5</span>
-            <span class="k">try</span>:
-                m = rt.evaluate_program(json.loads(self.rfile.read(size)))     <span class="c"># pure: performs nothing yet</span>
-                log(f<span class="s">&quot;{ctx.principal} runs a computation that starts with {rt.inspect(m)[&#x27;known&#x27;]}&quot;</span>)
-                self.reply(<span class="n">200</span>, {<span class="s">&quot;result&quot;</span>: rt.encode(rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>))})
-            <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:      <span class="c"># a provider&#x27;s own failure text stays on the server</span>
-                message = <span class="s">&quot;the operation failed&quot;</span> <span class="k">if</span> f.code <span class="k">in</span> (<span class="s">&quot;failed&quot;</span>, <span class="s">&quot;internal&quot;</span>) <span class="k">else</span> f.message
-                self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: message}})
-            <span class="k">except</span> <span class="y">ValueError</span>:
-                self.reply(<span class="n">400</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;not JSON&quot;</span>})
-            <span class="k">finally</span>:
-                <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = float(<span class="s">&quot;inf&quot;</span>)
+            body = self.read_body(int(size))
+            <span class="k">if</span> body <span class="k">is</span> <span class="k">None</span>:
+                <span class="k">return</span> self.reply(<span class="n">408</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;too slow&quot;</span>})
+            <span class="k">with</span> <span class="y">RUN</span>:
+                <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = time.monotonic() + <span class="n">5</span>
+                <span class="k">try</span>:
+                    m = rt.evaluate_program(json.loads(body))     <span class="c"># pure: performs nothing yet</span>
+                    log(f<span class="s">&quot;{ctx.principal} runs a computation that starts with {rt.inspect(m)[&#x27;known&#x27;]}&quot;</span>)
+                    self.reply(<span class="n">200</span>, {<span class="s">&quot;result&quot;</span>: rt.encode(rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>))})
+                <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:      <span class="c"># a provider&#x27;s own failure text stays on the server</span>
+                    message = <span class="s">&quot;the operation failed&quot;</span> <span class="k">if</span> f.code <span class="k">in</span> (<span class="s">&quot;failed&quot;</span>, <span class="s">&quot;internal&quot;</span>) <span class="k">else</span> f.message
+                    self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: message}})
+                <span class="k">except</span> <span class="y">ValueError</span>:
+                    self.reply(<span class="n">400</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;not JSON&quot;</span>})
+                <span class="k">finally</span>:
+                    <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = float(<span class="s">&quot;inf&quot;</span>)
+
+        <span class="k">def</span> read_body(self, size):
+            <span class="s">&quot;&quot;</span><span class="s">&quot;The body, or None if the client takes more than 10 s in all to send it.&quot;</span><span class="s">&quot;&quot;</span>
+            body, end = b<span class="s">&quot;&quot;</span>, time.monotonic() + <span class="n">10</span>
+            <span class="k">while</span> len(body) &lt; size <span class="k">and</span> time.monotonic() &lt; end:
+                chunk = self.rfile.read1(size - len(body))
+                <span class="k">if</span> <span class="k">not</span> chunk:
+                    break
+                body += chunk
+            <span class="k">return</span> body <span class="k">if</span> len(body) == size <span class="k">else</span> <span class="k">None</span>
 
         <span class="k">def</span> reply(self, status, body):
             data = json.dumps(body).encode()

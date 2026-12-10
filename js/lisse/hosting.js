@@ -227,6 +227,13 @@
     return rt.machine.call(rt._std_env.get("extension").get("_bind1"), [fn, ref]);
   }
 
+  /* The message of a refused invocation. For an operation with targets, deny, ask and a reference its provider
+     refuses all read alike: else a context the policy refuses could tell which references are valid. */
+  function refusal(op, d) {
+    if (op.targets.length) return `${op.name} is denied by the policy, or needs approved elevation (sudo)`;
+    return d === "deny" ? `${op.name} is denied by the policy` : `${op.name} needs approved elevation (sudo)`;
+  }
+
   _std("interfaces.discover", (rt, ex, st, a) => {
     const iface = _iface_id(a.get("interface"));
     const args = a.get("args");
@@ -976,7 +983,7 @@
           v = this._canonical(v);
         } catch (f) {                 // said as a policy's refusal: a refused client can't tell valid from invalid ids
           if (!(f instanceof Fault) || f.fatal || f.code !== "denied") throw f;
-          throw new Fault("denied", `${op.name} is denied by the policy`);
+          throw new Fault("denied", refusal(op, "deny"));
         }
         args.set(t, v);
         out.push(v);
@@ -1232,8 +1239,7 @@
 
     _check(ex, state, op, args, resources) {
       const d = this._decide(ex, state, op, args, resources);
-      if (d === "deny") throw new Fault("denied", `${op.name} is denied by the policy`);
-      if (d === "ask") throw new Fault("denied", `${op.name} needs approved elevation (sudo)`);
+      if (d === "deny" || d === "ask") throw new Fault("denied", refusal(op, d));
     }
 
     _finish(cmd, r, name, live, ex) {

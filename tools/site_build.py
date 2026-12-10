@@ -80,22 +80,18 @@ def highlight(code, lang):
 # -------------------------------------------------------------------------------------------------------- markdown
 
 def inline(text):
-    links = []                  # links first (their text may hold `code`), kept aside as placeholders
+    kept = []                   # code spans and links, set aside as placeholders, in one left-to-right pass: a link's
+                                # text may hold `code`, and code is never a link
 
     def keep(m):
-        links.append(f'<a href="{html.escape(link(m.group(2)))}">{inline(m.group(1))}</a>')
-        return f"\x00{len(links) - 1}\x00"
-    text = re.sub(r"\[((?:`[^`]*`|[^\]`])+)\]\(([^)\s]+)\)", keep, text)
-    out = []
-    for p in re.split(r"(`[^`]+`)", text):
-        if p.startswith("`") and p.endswith("`") and len(p) > 1:
-            out.append(f"<code>{html.escape(p[1:-1])}</code>")
-            continue
-        p = html.escape(p, quote=False)
-        p = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", p)
-        p = re.sub(r"(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])", r"<em>\1</em>", p)
-        out.append(p)
-    return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m.group(1))], "".join(out))
+        kept.append(f"<code>{html.escape(m.group(1)[1:-1])}</code>" if m.group(1) else
+                    f'<a href="{html.escape(link(m.group(3)))}">{inline(m.group(2))}</a>')
+        return f"\x00{len(kept) - 1}\x00"
+    text = re.sub(r"(`[^`]+`)|\[((?:`[^`]*`|[^\]`])+)\]\(([^)\s]+)\)", keep, text)
+    text = html.escape(text, quote=False)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])", r"<em>\1</em>", text)
+    return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], text)
 
 
 def link(url):

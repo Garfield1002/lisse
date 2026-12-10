@@ -118,6 +118,14 @@ def _bind_first(rt, fn, ref):
     return rt.machine.call(rt._std_env["extension"]["_bind1"], [fn, ref])
 
 
+def refusal(op, d):
+    """The message of a refused invocation. For an operation with targets, deny, ask and a reference its provider
+    refuses all read alike: else a context the policy refuses could tell which references are valid."""
+    if op.targets:
+        return f"{op.name} is denied by the policy, or needs approved elevation (sudo)"
+    return f"{op.name} is denied by the policy" if d == "deny" else f"{op.name} needs approved elevation (sudo)"
+
+
 @_std("interfaces.discover", "{interface: Any, args: Any}")
 def _op_discover(rt, ex, st, a):
     iface = _iface_id(a["interface"])
@@ -792,7 +800,7 @@ class Hosting:
             except Fault as f:      # said as a policy's refusal: a refused client can't tell valid from invalid ids
                 if f.fatal or f.code != "denied":
                     raise
-                raise Fault("denied", f"{op.name} is denied by the policy") from None
+                raise Fault("denied", refusal(op, "deny")) from None
             args[t] = v
             out.append(v)
         return args, out
@@ -1009,9 +1017,9 @@ class Hosting:
     def _check(self, ex, state, op, args, resources):
         d = self._decide(ex, state, op, args, resources)
         if d == "deny":
-            raise Fault("denied", f"{op.name} is denied by the policy")
+            raise Fault("denied", refusal(op, d))
         if d == "ask":
-            raise Fault("denied", f"{op.name} needs approved elevation (sudo)")
+            raise Fault("denied", refusal(op, d))
 
     def _finish(self, cmd, r, name, live, ex):
         from .runtime import host_fault

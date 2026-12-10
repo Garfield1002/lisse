@@ -8,8 +8,9 @@ from its token; what it may do, step by step, from the policy the server attache
 import json
 import os
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(os.path.dirname(HERE)), HERE]
@@ -17,7 +18,8 @@ import lisse                    # noqa: E402
 import git                      # noqa: E402
 import notes                    # noqa: E402
 
-LIMIT = {"deadline": float("inf")}      # one request at a time: its time limit, checked while Lisse runs
+RUN = threading.Lock()                  # requests are read in parallel and run one at a time,
+LIMIT = {"deadline": float("inf")}      # each with a time limit, checked while Lisse runs
 
 
 def poll():
@@ -32,21 +34,34 @@ def app(rt, contexts, log=print):
         def do_POST(self):
             ctx = contexts.get(self.headers.get("Authorization", ""))
             size = self.headers.get("Content-Length", "")
-            if ctx is None or not size.isdigit() or int(size) > 65536:
+            if ctx is None or not (size.isascii() and size.isdigit()) or int(size) > 65536:
                 return self.reply(401 if ctx is None else 413, {"error": "refused"})
-            size = int(size)
-            LIMIT["deadline"] = time.monotonic() + 5
-            try:
-                m = rt.evaluate_program(json.loads(self.rfile.read(size)))     # pure: performs nothing yet
-                log(f"{ctx.principal} runs a computation that starts with {rt.inspect(m)['known']}")
-                self.reply(200, {"result": rt.encode(rt.execute(m, context=ctx, max_effects=1000))})
-            except lisse.Fault as f:      # a provider's own failure text stays on the server
-                message = "the operation failed" if f.code in ("failed", "internal") else f.message
-                self.reply(200, {"fault": {"code": f.code, "message": message}})
-            except ValueError:
-                self.reply(400, {"error": "not JSON"})
-            finally:
-                LIMIT["deadline"] = float("inf")
+            body = self.read_body(int(size))
+            if body is None:
+                return self.reply(408, {"error": "too slow"})
+            with RUN:
+                LIMIT["deadline"] = time.monotonic() + 5
+                try:
+                    m = rt.evaluate_program(json.loads(body))     # pure: performs nothing yet
+                    log(f"{ctx.principal} runs a computation that starts with {rt.inspect(m)['known']}")
+                    self.reply(200, {"result": rt.encode(rt.execute(m, context=ctx, max_effects=1000))})
+                except lisse.Fault as f:      # a provider's own failure text stays on the server
+                    message = "the operation failed" if f.code in ("failed", "internal") else f.message
+                    self.reply(200, {"fault": {"code": f.code, "message": message}})
+                except ValueError:
+                    self.reply(400, {"error": "not JSON"})
+                finally:
+                    LIMIT["deadline"] = float("inf")
+
+        def read_body(self, size):
+            """The body, or None if the client takes more than 10 s in all to send it."""
+            body, end = b"", time.monotonic() + 10
+            while len(body) < size and time.monotonic() < end:
+                chunk = self.rfile.read1(size - len(body))
+                if not chunk:
+                    break
+                body += chunk
+            return body if len(body) == size else None
 
         def reply(self, status, body):
             data = json.dumps(body).encode()
@@ -74,7 +89,7 @@ def runtime(repo=None, audit=None):
 def main():
     rt = runtime(sys.argv[1] if len(sys.argv) > 1 else None)
     contexts = {"Bearer alice-secret": rt.create_context("alice", "policies.client")}
-    HTTPServer(("127.0.0.1", 8765), app(rt, contexts)).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", 8765), app(rt, contexts)).serve_forever()
 
 
 if __name__ == "__main__":

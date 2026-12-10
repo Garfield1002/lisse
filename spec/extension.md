@@ -76,8 +76,9 @@ The decision for an invocation is the **intersection** of the context's policy a
 ask outside an elevation) no restriction runs, so a computation's own policies never see requests the context
 already refuses (they could time them: an enumeration oracle). Anything that isn't exactly a Decision, and any fault in a policy, is
 deny (fail closed; fatal faults like `cancelled` still stop the execution). `allow` runs; `deny` is the fault
-`denied`; `ask` runs only inside an approved, active elevation scope, else `denied` (**E3**: one code; the message
-says elevation is needed).
+`denied`; `ask` runs only inside an approved, active elevation scope, else `denied` (**E3**: one code; for an
+operation without targets the message says elevation is needed, for one with targets it says "denied by the policy,
+or needs approved elevation", the same as for an invalid reference: §5).
 
 * `extension.restrict(policy, m)`: m with policy added to the intersection; it ends with m. Restriction can only
   remove authority; it survives encoding.
@@ -120,9 +121,12 @@ on every registration.
 a client the policy will refuse can still make a provider canonicalize the references it names. So a canonicalizer
 must be cheap, change nothing and accept only plain identifiers: no writes, no network calls that cost or are logged,
 and never a client's text handed to a query language (a git canonicalizer that passes any text to `git rev-parse`
-lets a refused client search commit messages with `HEAD^{/regex}`). The runtime reports a refused reference exactly
-as a policy's refusal (`OP is denied by the policy`), and `interfaces.discover` treats it as one, so whether a
-reference is valid is never visible to a context the policy refuses.
+lets a refused client search commit messages with `HEAD^{/regex}`). For an operation with targets, the runtime
+words every refusal alike, a reference its provider refuses, a policy's deny and an `ask` outside an elevation:
+`OP is denied by the policy, or needs approved elevation (sudo)`; `interfaces.discover` treats a refused reference as
+refused. So whether a reference is valid is never visible to a context the policy refuses, except through time: a
+canonicalizer still runs, and its cost may differ between valid and invalid references (a known limit: keep it
+cheap, and constant where that matters).
 
 ## 6. Targeted and domain operations
 

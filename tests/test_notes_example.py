@@ -5,9 +5,10 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
-from http.server import HTTPServer
+from http.server import ThreadingHTTPServer
 
 HERE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "notes")
 sys.path.insert(0, HERE)
@@ -117,7 +118,7 @@ class Git(unittest.TestCase):
             with self.assertRaises(lisse.Fault) as cm:
                 self.go(f'git.show({{of: ref("Commit", "{rev}")}})', notes_only)
             faults.append((cm.exception.code, cm.exception.message))
-        self.assertEqual(set(faults), {("denied", "git.show is denied by the policy")})
+        self.assertEqual(set(faults), {("denied", "git.show is denied by the policy, or needs approved elevation (sudo)")})
         self.assertFalse([c for c in self.calls if any("^{/" in a or "@{" in a for a in c)], self.calls)
         self.assertEqual(self.go('git.show({of: ref("Commit", "finance")})')["message"], "Q3 budget figures")
 
@@ -142,7 +143,7 @@ class Http(unittest.TestCase):
         self.audit, self.said = [], []
         rt = server.runtime(audit=self.audit)
         contexts = {"Bearer alice-secret": rt.create_context("alice", "policies.client")}
-        httpd = HTTPServer(("127.0.0.1", 0), server.app(rt, contexts, log=self.said.append))
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.app(rt, contexts, log=self.said.append))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
@@ -165,7 +166,7 @@ class Http(unittest.TestCase):
     def test_a_bad_length_is_refused_at_once(self):
         import http.client
         port = int(self.url.rsplit(":", 1)[1].strip("/"))
-        for length in ("-1", "x", "99999999"):          # -1 used to read until the client closed: a stuck server
+        for length in ("-1", "x", "99999999", "\xb2"):          # -1 used to read until the client closed: a stuck server
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             c.putrequest("POST", "/")
             c.putheader("Authorization", "Bearer alice-secret")
@@ -173,6 +174,17 @@ class Http(unittest.TestCase):
             c.endheaders()
             self.assertEqual(c.getresponse().status, 413, length)
             c.close()
+
+    def test_a_slow_client_blocks_only_itself(self):
+        import socket
+        port = int(self.url.rsplit(":", 1)[1].strip("/"))
+        slow = socket.create_connection(("127.0.0.1", port))
+        slow.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer alice-secret\r\nContent-Length: 100\r\n\r\n{")
+        self.addCleanup(slow.close)
+        t = time.time()
+        self.assertEqual(ids(client.call(self.url, "alice-secret", 'notes.search({query: "pizza"}) |> '
+                                         'extension.map(hs => map(hs, _.ref))')), [("Note", "pizza")])
+        self.assertLess(time.time() - t, 3)
 
 
 if __name__ == "__main__":

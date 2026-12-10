@@ -90,7 +90,8 @@ def R(n):
 
 
 # each made the speculative parser exponential or quadratic
-LINEAR = ["(x: f(" * 60 + "1" + "))" * 60, L(60), R(60), "A<" * 32767 + "A", "if " * 3000 + "x"]
+LINEAR = ["(x: f(" * 60 + "1" + "))" * 60, L(60), R(60), "A<" * 32767 + "A", "if " * 3000 + "x",
+          "[" + ", ".join(["letrec a = o.let; 1"] * 3000) + "]", "[" + ",".join(["c?(a):X<Y"] * 6553) + "]"]
 TIMED = r"""
 const P = require(process.argv[1]).parser;
 const out = [];
@@ -154,6 +155,10 @@ def edge_cases():
             " { _ => 1 }" * n, "(a = " * n + "0" + ") => 0" * n, "if a then 1 else " * n + "2",
             "if " * n + "x" + " then 1 else 2" * n, "!" * n + "x")],
         # lookahead instead of speculation: lambdas, binds, letrec names, duplicates
+        "letrec f = (o) => o.let + 1 and add = (a, b) => 42; f({let: 1})", "c ? (a + 1) : y => y",
+        "c ? (a + 1) : (y) => y", "c ? (f(a)) : (y) => y", "c ? (a.b) : (y) => y", "(x): m?.T => x",
+        "let ap = (g: Fn<Int, Int>) => g(1); ap(x => x)", "(a = x < y, b) => a", "(a,) => a", "() => 1",
+        "(a, {b, c}: T = 1, [d], #t(e), some(f), -1, \"s\", _x) => a",
         "c ? (a): x<y>=z", "(a, a) => a", "(a = g(_)) => a", "let x: f(_) = 1; x", "let [a, a] = [1, 2]; a",
         "match {a: 1} { {a: x, a: y} => x }", "let r: {a: Int, a: Str} = {a: 1}; r", "xs |> take (5)",
         "let Null = Int; let x: null = null; x", "letrec add = x => x + 1 and g = 2; add(g)",

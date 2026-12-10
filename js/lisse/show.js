@@ -23,7 +23,7 @@
     if (depth > MAX_DEPTH || budget[0] <= 0) return "…";
     if (Array.isArray(v)) return "[" + _items(v, x => _show(x, depth + 1, budget), budget) + "]";
     if (v instanceof Map)
-      return "{" + _items(v, ([k, x]) => `${key(k)}: ${_show(x, depth + 1, budget)}`, budget) + "}";
+      return "{" + _items(v, ([k, x]) => `${_spend(key(k), budget)}: ${_show(x, depth + 1, budget)}`, budget) + "}";
     if (v instanceof Tagged) {
       const name = HELPERS.has(v.tag) ? v.tag : "#" + v.tag;
       if (!NAME.test(v.tag)) {                          // not writable as #name
@@ -39,7 +39,7 @@
     else if (typeof v === "boolean") s = v ? "true" : "false";
     else if (typeof v === "number") s = Number.isFinite(v) ? numstr(norm(v)) : "<Num>";
     else if (typeof v === "string") s = json_str(v);
-    else if (v instanceof Type) s = type_str(v);
+    else if (v instanceof Type) s = budget[0] === Infinity ? type_str(v) : type_str(v, Math.max(budget[0], 1));
     else if (v instanceof RefValue) s = `ref(${json_str(v.type)}, ${json_str(v.ref)})`;
     else s = `<${describe(v)}>`;
     return _spend(s, budget);
@@ -59,6 +59,8 @@
   }
 
   function _spend(s, budget) {
+    if (L.values.cp_len(s) > budget[0])        // a long string, key or type: cut it too
+      s = L.values.cp_slice(s, 0, Math.max(budget[0], 0)) + "…";
     budget[0] -= L.values.cp_len(s);
     return s;
   }
