@@ -267,6 +267,10 @@
       return p;
     }
 
+    /* {start, end}: the offsets of the oldest retained byte and of the next byte to be appended (what
+       std.stream:Retained's bounds() gives). */
+    bounds() { return new Map([["end", this.end], ["start", this.start]]); }
+
     /* A Reader from offset (default: the oldest retained byte). */
     reader(offset = null, follow = false, chunk = 65536) {
       return new _RetainedReader(this, offset === null || offset === undefined ? this.start : offset, follow, chunk);

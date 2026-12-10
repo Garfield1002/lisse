@@ -143,6 +143,13 @@ restrict itself declines with a fault. A provider's failure is a fault, never an
   execution (`closed` afterwards). `Bytes` is a value kind (`bytes.len/text/from_text/concat`).
 * **Retained** byte streams: `RetainedLog(retain)` (a provider's), `log.reader(offset, follow)`: items `{offset,
   data}`, and `#gap({from, to})` when data was dropped before the reader got to it.
+* **Stream interfaces** (behaviour beyond reading once, GROVY_PLAN §13): `stream.Replayable` (`{open: () =>
+  Extension<Reader>}`, every open a new reader of the same items), `stream.Seekable` (`{open_at: {offset} =>
+  Extension<Reader>}`) and `stream.Retained` (`{bounds: () => Extension<{start, end}>, tail: {offset, follow} =>
+  Extension<Reader>}`, the items above; `RetainedLog.bounds()` gives `bounds`). They are interface values (ids
+  `std.stream:Replayable`, `:Seekable`, `:Retained`) that providers implement for their resource types, or for
+  others' (open world), and consumers resolve: a generic consumer written against `Seekable` works on every provider
+  that implements it. Each open, read and `bounds` is decided like any invocation.
 
 ## 8. Provider SDK
 
@@ -182,5 +189,11 @@ Out of process: `lisse.sdk.serve(p)` (Python) or the Rust crate in `sdk/rust`, r
 * A provider's (or plain Host's) asynchronous handler under the synchronous `execute` is the fatal `internal` (the
   embedder chose the wrong driver: stage 4's rule); the standard operations that would wait give the catchable
   `unsupported` (the computation chose to wait).
+* GROVY_PLAN §16's suggested layout differs: there is no `stdlib/resource.lis` (`resource.ref`/`uri` are natives:
+  parsing and references live in the core) and no `known.lis` (`Known<T>` is a core type, spec/types.md); the
+  Python SDK is `lisse/sdk.py` (with `lisse/extension.py`), not `sdk/python/`; and `conformance/` has no extension
+  cases (an execution needs providers and contexts, which the JSON case format can't express): the Python and
+  JavaScript runtimes are compared by `tests/test_js_extension.py` instead.
+* The Rust SDK has no `RetainedLog`: a Rust provider implements `std.stream:Retained` with its own offsets and an `Out::Stream`.
 * Lisse-defined composite operations registered by a provider (`provider.composites = {name: source}`) are
   discoverable but undecided as a whole (each invocation inside is decided).

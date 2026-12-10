@@ -234,6 +234,11 @@ class RetainedLog:
             self._waiters.append(fut)
             await fut
 
+    def bounds(self):
+        """{start, end}: the offsets of the oldest retained byte and of the next byte to be appended (what
+        std.stream:Retained's bounds() gives)."""
+        return {"end": self.end, "start": self.start}
+
     def reader(self, offset=None, follow=False, chunk=65536):
         """A Reader from offset (default: the oldest retained byte)."""
         return _RetainedReader(self, self.start if offset is None else offset, follow, chunk)

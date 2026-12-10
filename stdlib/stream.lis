@@ -64,3 +64,21 @@ let map = s_map;
 let filter = s_filter;
 let take = s_take;
 let concat = s_concat;
+
+// Stream behaviours beyond reading once, as interfaces (GROVY_PLAN §13): a provider implements them for its
+// resource types (`provider.implements(type, "std.stream:Seekable", {open_at: op})`), for types it didn't define
+// too; a consumer resolves them for a reference (`interfaces.resolve(stream.Seekable, r)`). Resolving proves
+// nothing: every open, read and bound is decided like any invocation.
+// Replayable: every open() is a new reader of the same items from the beginning.
+let Replayable = {id: "std.stream:Replayable", shape: T => {open: Fn<[], Extension<Any>>}};
+// Seekable: open_at({offset}) is a reader from that position (items; bytes for a byte stream); at or past the end,
+// a reader that ends at once.
+let Seekable = {id: "std.stream:Seekable", shape: T => {open_at: Fn<{offset: Int}, Extension<Any>>}};
+// Retained: appended data of which a bounded suffix is kept. bounds() gives {start, end}: the offsets of the oldest
+// kept byte and of the next byte to be appended; tail({offset, follow}) is a reader of {offset, data} items, and of
+// #gap({from, to}) for data dropped before the reader got to it (never skipped silently); a following reader waits
+// for appended data instead of ending.
+let Retained = {id: "std.stream:Retained", shape: T => {
+  bounds: Fn<[], Extension<{start: Int, end: Int}>>,
+  tail: Fn<{offset: Int, follow: Bool}, Extension<Any>>
+}};

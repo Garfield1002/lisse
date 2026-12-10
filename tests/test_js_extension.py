@@ -22,7 +22,7 @@ from lisse.host import Host, RefValue, allow_all, read_type, REF
 from lisse.encoding import encode
 from lisse.values import Tagged, Extension, FUNCTIONS
 from lisse.extension import Handle
-from tests.test_extension import files_provider, mail_provider, ListReader, POLICY, SEARCH
+from tests.test_extension import files_provider, mail_provider, ListReader, POLICY, SEARCH, stream_world, FROM
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -196,19 +196,38 @@ SOURCES.update({
     "abortable": 'do Extension { _ <- async.spawn(Extension.flat_map(async.sleep(0.1), _ => logp.write({text: '
                  '"task"}))); _ <- async.sleep(0.2); <- logp.write({text: "main"}) }',
 })
+SOURCES.update({
+    "si_ids": "[stream.Replayable.id, stream.Seekable.id, stream.Retained.id]",
+    "si_replay": 'do Extension { d <- interfaces.resolve(stream.Replayable, ref("Blob", "a")); r1 <- d.open(); '
+                 'a <- stream.collect(r1); r2 <- d.open(); b <- stream.collect(r2); <- Extension.pure([a, b]) }',
+    "si_retained": 'do Extension { d <- interfaces.resolve(stream.Retained, ref("Log", "build")); b <- d.bounds(); '
+                   'r <- d.tail({offset: 0, follow: false}); xs <- stream.collect(r); '
+                   '<- Extension.pure({bounds: b, items: xs}) }',
+    "si_from_blob": f'({FROM})(ref("Blob", "a"), 2)',
+    "si_from_end": f'({FROM})(ref("Blob", "a"), 10)',
+    "si_from_log": f'({FROM})(ref("Log", "build"), 2)',
+    "si_hidden": 'do Extension { d <- interfaces.resolve(stream.Replayable, ref("Blob", "hidden")); r <- d.open(); '
+                 '<- stream.collect(r) }',
+    "si_from_hidden": f'({FROM})(ref("Blob", "hidden"), 0)',
+    "si_none": 'interfaces.resolve(stream.Retained, ref("Blob", "a"))',
+    "deny_hidden": 'r => if any(r.resources, x => x.ref == "hidden") then auth.deny else auth.allow',
+})
 for a in ("allow", "ask", "deny"):
     for b in ("allow", "ask", "deny"):
         SOURCES[f"x_{a}_{b}"] = f"auth.intersect(auth.{a}, auth.{b})"
 
 TYPE_SOURCES = ["{of: Ref<File>}", "Str", "{of: Ref<File>, text: Str}", "Null", "{query: Str}",
                 "List<{ref: Any, title: Str}>", "Any", "List<Any>", "{offset: Int, follow: Bool}", "{of: Ref<Session>}",
-                "{to: Any}", "{}", "{text: Str}", "Int", "{offset: Num}"]
+                "{to: Any}", "{}", "{text: Str}", "Int", "{offset: Num}",
+                "{of: Ref<Blob>}", "{of: Ref<Blob>, offset: Int}", "{of: Ref<Log>}", "{start: Int, end: Int}",
+                "{of: Ref<Log>, offset: Int, follow: Bool}", "{of: Ref<Log>, offset: Int}"]
 
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
 
 
 def encoded_types():
-    h = Host(authorize=allow_all, domain={"File": ["File"], "Session": ["Session"]})
+    h = Host(authorize=allow_all, domain={"File": ["File"], "Session": ["Session"], "Blob": ["Blob"],
+                                                "Log": ["Log"]})
     env = {"ref": REF, "Ref": h.values()["Ref"]}
     return {s: encode(read_type(s, s, env))["value"] for s in TYPE_SOURCES}
 
@@ -462,6 +481,18 @@ def scenarios():
             log2.append(b"cd")
             return [waiting, await task]
         return r + asyncio.run(scenario())
+
+    @sc
+    def stream_interfaces():
+        w = W()
+        build = lisse.RetainedLog(retain=8)
+        stream_world(w.rt, {"a": [1, 2, 3, 4], "hidden": [9]}, {"build": build}, w.log)
+        build.append(b"abcdef")
+        build.append(b"ghijkl")
+        r = [show(w.ev("si_ids"))] + [w.out(k) for k in ("si_replay", "si_retained", "si_from_blob", "si_from_end",
+                                                           "si_from_log", "si_none")]
+        w.ctx.set_policy(w.ev("deny_hidden"))
+        return r + [w.out("si_hidden"), w.out("si_from_hidden"), w.logs()]
 
     @sc
     def async_ops():

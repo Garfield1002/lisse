@@ -41,7 +41,7 @@ staged plan.
 5. (Done) Stage 5, modules and portability: `47fe528` encoding, `bd1210c` modules, `0663b18` conformance suite and
    Twig removed, then the JS implementation (written by three parallel agents porting module for module, then
    integrated: 0 disagreements). Decisions in OPEN-QUESTIONS.md ("Taken in stage 5").
-6. (Done, Python, branch `extension`, awaiting the user's review before merging into main) the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
+6. (Done, Python and JavaScript, branch `extension`, awaiting the user's review before merging into main) the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
    the report's stages 6–7: Extension (the successor of Plan), resources and interfaces, permissions (restrict,
    sudo), async and Watch, streams, provider SDK (Python, Rust), an independent demo, then a Grovy proposal.
    All eight steps built: spec/extension.md (with its deviations, §10), docs/PROTOCOL.md, docs/GROVY-PROPOSAL.md,
@@ -49,8 +49,10 @@ staged plan.
    Since ported to JavaScript in process (`js/lisse/extension.js`, `hosting.js`, generated `std.js`;
    `tests/test_js_extension.py` compares the two). Not done: the provider protocol in JavaScript; protocol
    cancellation; Stream/Watch type constructors.
-   Reviewed twice by fresh agents (`73682b4`: ten fixes; `009f854`: seven more, mostly the provider protocol's
-   callbacks), each fix with a regression test that fails on the code before it. Stage 5 had two review rounds too
+   The stream interfaces (Replayable, Seekable, Retained in `stdlib/stream.lis`) came after a check against
+   GROVY_PLAN, with the plan's §16 layout differences listed in spec §10.
+   Reviewed four times by fresh agents (`194a6de`: ten fixes; `009f854`: seven more, mostly the provider protocol's
+   callbacks; `fb7f97c`: the JavaScript port; `f2c7bbe`: the second pass on it), each fix with a regression test that fails on the code before it. Stage 5 had two review rounds too
    (`0f288d3`, `eae6f4b`, `55cad63`, then `77f95d7`), merged into main.
 
 ## Conventions the user asked for

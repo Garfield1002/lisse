@@ -344,6 +344,55 @@ S.retained = async () => {
   return r;
 };
 
+function stream_world(rt, blobs, logs, log) {
+  const b = new Provider("org.example.blobs", { namespace: "blobs" });
+  b.resource_type("Blob");
+  const blob_auth = { action: "blob.read", target: "of" };
+  b.effect("open", { input: ty("{of: Ref<Blob>}"), output: ty("Any"), authorization: blob_auth }, (ctx, a) => {
+    log.push(["blobs.open", a.get("of").ref]);
+    return new ListReader(blobs[a.get("of").ref]);
+  });
+  b.effect("open_at", { input: ty("{of: Ref<Blob>, offset: Int}"), output: ty("Any"), authorization: blob_auth }, (ctx, a) => {
+    log.push(["blobs.open_at", a.get("of").ref, a.get("offset")]);
+    return new ListReader(blobs[a.get("of").ref].slice(a.get("offset")));
+  });
+  b.implements("Blob", "std.stream:Replayable", { open: "open" });
+  b.implements("Blob", "std.stream:Seekable", { open_at: "open_at" });
+
+  const g = new Provider("org.example.builds", { namespace: "builds" });
+  g.resource_type("Log");
+  const log_auth = { action: "log.read", target: "of" };
+  g.effect("bounds", { input: ty("{of: Ref<Log>}"), output: ty("{start: Int, end: Int}"), authorization: log_auth }, (ctx, a) => {
+    log.push(["builds.bounds", a.get("of").ref]);
+    return logs[a.get("of").ref].bounds();
+  });
+  g.effect("tail", { input: ty("{of: Ref<Log>, offset: Int, follow: Bool}"), output: ty("Any"), authorization: log_auth }, (ctx, a) => {
+    log.push(["builds.tail", a.get("of").ref, a.get("offset")]);
+    return logs[a.get("of").ref].reader(a.get("offset"), a.get("follow"), 4);
+  });
+  g.implements("Log", "std.stream:Retained", { bounds: "bounds", tail: "tail" });
+
+  const k = new Provider("org.example.logseek", { namespace: "logseek" });
+  k.effect("seek", { input: ty("{of: Ref<Log>, offset: Int}"), output: ty("Any"), authorization: log_auth }, (ctx, a) => {
+    log.push(["logseek.seek", a.get("of").ref, a.get("offset")]);
+    return logs[a.get("of").ref].reader(a.get("offset"), false, 4);
+  });
+  k.implements("Log", "std.stream:Seekable", { open_at: "seek" });
+  for (const p of [b, g, k]) rt.register(p);
+}
+
+S.stream_interfaces = async () => {
+  const w = new W();
+  const build = new RetainedLog(8);
+  stream_world(w.rt, { a: [1, 2, 3, 4], hidden: [9] }, { build }, w.log);
+  build.append(enc("abcdef"));
+  build.append(enc("ghijkl"));
+  const r = [show(w.ev("si_ids"))].concat(["si_replay", "si_retained", "si_from_blob", "si_from_end", "si_from_log",
+    "si_none"].map(k => w.out(k)));
+  w.ctx.set_policy(w.ev("deny_hidden"));
+  return r.concat([w.out("si_hidden"), w.out("si_from_hidden"), w.logs()]);
+};
+
 S.async_ops = async () => {
   const w = new W();
   const r = [];

@@ -584,6 +584,114 @@ class Watches(World):
         self.assertEqual(cm.exception.code, "denied")
 
 
+def stream_world(rt, blobs, logs, log):
+    """Providers of the std.stream interfaces: blobs (Replayable and Seekable lists of items), build logs
+    (Retained) and, from a third provider, Seekable for logs, a type it didn't define. Accesses are logged."""
+    b = Provider("org.example.blobs", namespace="blobs")
+    b.resource_type("Blob")
+    blob_auth = {"action": "blob.read", "target": "of"}
+
+    @b.effect(input="{of: Ref<Blob>}", output="Any", authorization=blob_auth)
+    def open(ctx, of):
+        log.append(("blobs.open", of.ref))
+        return ListReader(blobs[of.ref])
+
+    @b.effect(input="{of: Ref<Blob>, offset: Int}", output="Any", authorization=blob_auth)
+    def open_at(ctx, of, offset):
+        log.append(("blobs.open_at", of.ref, offset))
+        return ListReader(blobs[of.ref][offset:])
+    b.implements("Blob", "std.stream:Replayable", {"open": "open"})
+    b.implements("Blob", "std.stream:Seekable", {"open_at": "open_at"})
+
+    g = Provider("org.example.builds", namespace="builds")
+    g.resource_type("Log")
+    log_auth = {"action": "log.read", "target": "of"}
+
+    @g.effect(input="{of: Ref<Log>}", output="{start: Int, end: Int}", authorization=log_auth)
+    def bounds(ctx, of):
+        log.append(("builds.bounds", of.ref))
+        return logs[of.ref].bounds()
+
+    @g.effect(input="{of: Ref<Log>, offset: Int, follow: Bool}", output="Any", authorization=log_auth)
+    def tail(ctx, of, offset, follow):
+        log.append(("builds.tail", of.ref, offset))
+        return logs[of.ref].reader(offset, follow, chunk=4)
+    g.implements("Log", "std.stream:Retained", {"bounds": "bounds", "tail": "tail"})
+
+    k = Provider("org.example.logseek", namespace="logseek")
+
+    @k.effect(input="{of: Ref<Log>, offset: Int}", output="Any", authorization=log_auth)
+    def seek(ctx, of, offset):
+        log.append(("logseek.seek", of.ref, offset))
+        return logs[of.ref].reader(offset, False, chunk=4)
+    k.implements("Log", "std.stream:Seekable", {"open_at": "seek"})
+    for p in (b, g, k):
+        rt.register(p)
+
+
+# a generic consumer, written once for any Seekable resource
+FROM = """(r, n) => do Extension {
+  d <- interfaces.resolve(stream.Seekable, r);
+  s <- d.open_at({offset: n});
+  <- stream.collect(s)
+}"""
+
+
+class StreamInterfaces(World):
+    """Replayable, Seekable and Retained as interfaces (GROVY_PLAN §13)."""
+
+    def setUp(self):
+        super().setUp()
+        self.blobs = {"a": [1, 2, 3, 4], "hidden": [9]}
+        self.build = lisse.RetainedLog(retain=8)
+        stream_world(self.rt, self.blobs, {"build": self.build}, self.log)
+
+    def items(self, v):
+        return Retained.items(self, v)
+
+    def test_interfaces_are_values_with_stable_ids(self):
+        self.assertEqual(self.rt.run('[stream.Replayable.id, stream.Seekable.id, stream.Retained.id]'),
+                         ["std.stream:Replayable", "std.stream:Seekable", "std.stream:Retained"])
+
+    def test_replayable_opens_the_same_items_each_time(self):
+        v = self.go('do Extension { d <- interfaces.resolve(stream.Replayable, ref("Blob", "a")); '
+                    'r1 <- d.open(); a <- stream.collect(r1); r2 <- d.open(); b <- stream.collect(r2); '
+                    '<- Extension.pure([a, b]) }')
+        self.assertEqual(v, [[1, 2, 3, 4], [1, 2, 3, 4]])
+        self.assertEqual(self.log, [("blobs.open", "a"), ("blobs.open", "a")])
+
+    def test_retained_bounds_tail_and_gaps(self):
+        self.build.append(b"abcdef")
+        self.build.append(b"ghijkl")                     # keeps the last 8: "efghijkl" from offset 4
+        v = self.go('do Extension { d <- interfaces.resolve(stream.Retained, ref("Log", "build")); '
+                    'b <- d.bounds(); r <- d.tail({offset: 0, follow: false}); xs <- stream.collect(r); '
+                    '<- Extension.pure({bounds: b, items: xs}) }')
+        self.assertEqual(v["bounds"], {"start": 4, "end": 12})
+        self.assertEqual(self.items(v["items"]), [("gap", 0, 4), (4, b"efgh"), (8, b"ijkl")])
+
+    def test_a_generic_consumer_works_on_every_seekable_provider(self):
+        self.build.append(b"abcdef")
+        self.assertEqual(self.go(f'({FROM})(ref("Blob", "a"), 2)'), [3, 4])
+        self.assertEqual(self.go(f'({FROM})(ref("Blob", "a"), 10)'), [])
+        v = self.go(f'({FROM})(ref("Log", "build"), 2)')            # implemented by logseek, not builds
+        self.assertEqual(self.items(v), [(2, b"cdef")])
+        self.assertEqual(self.log, [("blobs.open_at", "a", 2), ("blobs.open_at", "a", 10),
+                                    ("logseek.seek", "build", 2)])
+
+    def test_resolving_is_not_authorization(self):
+        self.ctx.set_policy(self.rt.run('r => if any(r.resources, x => x.ref == "hidden") then auth.deny '
+                                        'else auth.allow'))
+        f = self.fault('do Extension { d <- interfaces.resolve(stream.Replayable, ref("Blob", "hidden")); '
+                       'r <- d.open(); <- stream.collect(r) }')
+        self.assertEqual(f.code, "denied")
+        self.assertEqual(self.fault(f'({FROM})(ref("Blob", "hidden"), 0)').code, "denied")
+        self.assertEqual(self.log, [])                  # the provider never opened it
+
+    def test_a_type_without_the_interface_has_no_implementation(self):
+        f = self.fault('interfaces.resolve(stream.Retained, ref("Blob", "a"))')
+        self.assertEqual(f.code, "no_implementation")
+
+
 class Review1(World):
     """The first review of the extension library: regressions."""
 

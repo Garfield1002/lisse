@@ -50,4 +50,6 @@ prompts answered on the phone, "force" consents that last one moment.
 * The phone's approval of a `sudo` scope shows `effects` known statically; a dynamic continuation can do more
   within the policy's `ask` set. Is that the right granularity for Grovy users?
 * Live handles are host-local: the phone UI would observe Watches through the daemon's event stream, not hold them.
-* The JavaScript Lisse has no extension library yet: page extensions couldn't run Extensions in the browser.
+* The JavaScript Lisse has the extension library but not the provider protocol: page extensions could run
+  Extensions over in-browser providers, but reaching the daemon's providers would need a protocol transport in
+  JavaScript (e.g. over the daemon's HTTP API), which doesn't exist yet.
