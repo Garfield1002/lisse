@@ -168,7 +168,7 @@ class Watch(Handle):
     DESCRIBE = "Watch"
 
     def __init__(self, cell, auth=None):
-        self.cell, self.auth = cell, auth
+        self.cell, self.auth, self.closed = cell, auth, False
 
 
 class Reader:
@@ -282,8 +282,8 @@ class StreamHandle(Handle):
     (closed when the execution ends)."""
     DESCRIBE = "Stream"
 
-    def __init__(self, end, auth=None):
-        self.end, self.auth, self.closed = end, auth, False
+    def __init__(self, end, auth=None, direction="reader"):
+        self.end, self.auth, self.closed, self.direction = end, auth, False, direction
 
 
 # --------------------------------------------------------------------------------------------- operation metadata

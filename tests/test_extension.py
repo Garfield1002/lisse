@@ -574,3 +574,150 @@ class Watches(World):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Review1(World):
+    """The first review of the extension library: regressions."""
+
+    def arun(self, src, ctx=None):
+        return asyncio.run(self.rt.execute_async(self.rt.run(src), context=ctx or self.ctx))
+
+    def test_1_effects_see_computations_inside_arguments(self):
+        enc = {"lisse": 1, "value": {"$extension": ["sudo", {"$extension": ["invoke", "watch.first_change", {
+            "a": {"$extension": ["pure", 1]}, "b": {"$extension": ["pure", 2]}}]}]}}
+        m = self.rt.decode(enc)
+        self.assertTrue(self.rt.inspect(m)["dynamic"])
+        self.arun_m(m)
+        self.assertTrue(self.approvals[0]["effects"]["dynamic"])      # the approver is told it can do more
+
+    def arun_m(self, m):
+        return asyncio.run(self.rt.execute_async(m, context=self.ctx))
+
+    def test_3_revocation_stops_a_waiting_read(self):
+        log = lisse.RetainedLog()
+        p = Provider("org.example.tail", namespace="tail")
+
+        @p.effect(output="Any", authorization={"action": "log.read"})
+        def open(ctx):
+            return log.reader(0, True)
+        self.rt.register(p)
+
+        async def scenario():
+            m = self.rt.run('do Extension { r <- tail.open({}); <- r.read() }')
+            task = asyncio.ensure_future(self.rt.execute_async(m, context=self.ctx))
+            await asyncio.sleep(0.02)
+            self.ctx.set_policy(self.rt.run('auth.deny_all'))
+            log.append(b"secret")
+            return await task
+        with self.assertRaises(Fault) as cm:
+            asyncio.run(scenario())
+        self.assertEqual(cm.exception.code, "denied")
+
+    def _pipe_world(self, log):
+        got = []
+
+        class Sink(Writer):
+            def write(self, item):
+                got.append(item)
+        p = Provider("org.example.pipe2", namespace="pipe2")
+
+        @p.effect(output="Any")
+        def source(ctx):
+            return log.reader(0, True)
+
+        @p.effect(output="Any")
+        def sink(ctx):
+            return Sink()
+        self.rt.register(p)
+        return got
+
+    def test_4_copy_from_a_following_reader_waits_instead_of_spinning(self):
+        log = lisse.RetainedLog()
+        log.append(b"ab")
+        got = self._pipe_world(log)
+        src = 'do Extension { a <- pipe2.source({}); b <- pipe2.sink({}); <- stream.copy(a, b) }'
+        self.assertEqual(self.fault(src).code, "unsupported")         # sync: refused, not spun
+
+        async def scenario():
+            task = asyncio.ensure_future(self.rt.execute_async(self.rt.run(src), context=self.ctx))
+            await asyncio.sleep(0.02)
+            log.append(b"cd")
+            await asyncio.sleep(0.02)
+            log.close()
+            return await task
+        got.clear()
+        self.assertEqual(asyncio.run(scenario()), 2)
+        self.assertEqual([x["data"] for x in got], [b"ab", b"cd"])    # bytes, never Lisse Bytes or coroutines
+
+    def test_5_live_handles_end_with_their_execution(self):
+        cell = Cell("secret")
+        p = Provider("org.example.w", namespace="w")
+
+        @p.effect(output="Any")
+        def get(ctx):
+            return cell
+        self.rt.register(p)
+        w = self.go('w.get({})')
+        guest = self.rt.create_context("guest", "auth.allow_all")
+        with self.assertRaises(Fault) as cm:
+            self.rt.execute(self.rt.call(self.rt.run('watch.snapshot'), w), context=guest)
+        self.assertEqual(cm.exception.code, "closed")
+
+    def test_6_restrictions_never_run_past_the_contexts_refusal(self):
+        polls = [0]
+
+        def poll():
+            polls[0] += 1
+        rt = lisse.Runtime(poll=poll)
+        rt.register(files_provider(dict(self.tree), []))
+        ctx = rt.create_context("agent", lambda r: "ask")
+        m = rt.run('extension.restrict(r => reduce(range(300000), 0, (a, x) => a + x) > 0 && true ? auth.allow : '
+                   'auth.allow, files.read({of: ref("File", "/public/a.md")}))'.replace(
+                       ' && true ? auth.allow : auth.allow', ' && true'))
+        polls[0] = 0
+        with self.assertRaises(Fault):
+            rt.execute(m, context=ctx)
+        self.assertLess(polls[0], 50)
+
+    def test_7_restrict_applies_to_handles_obtained_before_it(self):
+        f = self.fault('do Extension { r <- files.open({of: ref("File", "/public/b.md")}); '
+                       '<- extension.restrict(auth.deny_all, r.read()) }')
+        self.assertEqual(f.code, "denied")
+
+    def test_8_fatal_codes_and_handle_confusion_are_not_forgeable(self):
+        m = self.rt.decode({"lisse": 1, "value": {"$extension": ["attempt", {"$extension": [
+            "invoke", "async.fail", {"error": {"code": "internal", "message": "x"}}]}]}})
+        v = self.rt.execute(m, context=self.ctx)
+        self.assertEqual((v.tag, v.value["code"]), ("err", "failed"))
+        v = self.go('do Extension { r <- files.open({of: ref("File", "/public/b.md")}); '
+                    '<- attempt(stream.writer_of(r.handle).write(1)) }')
+        self.assertEqual((v.tag, v.value["code"]), ("err", "type"))
+
+        class Broken(Reader):
+            def read(self):
+                raise OSError("disk")
+        p = Provider("org.example.broken2", namespace="broken2")
+
+        @p.effect(output="Any")
+        def open(ctx):
+            return Broken()
+        self.rt.register(p)
+        v = self.go('do Extension { r <- broken2.open({}); <- attempt(r.read()) }')
+        self.assertEqual((v.tag, v.value["code"]), ("err", "failed"))
+
+    def test_10_all_fails_fast(self):
+        import time
+        t = time.time()
+        with self.assertRaises(Fault) as cm:
+            self.arun('async.all([Extension.flat_map(async.sleep(3), _ => Extension.pure(1)), '
+                      'files.read({of: ref("File", "/public/nope")})])')
+        self.assertEqual(cm.exception.code, "not_found")
+        self.assertLess(time.time() - t, 1.5)
+
+    def test_wire_records_never_read_as_markers(self):
+        from lisse.sdk import to_wire, from_wire
+        for v in ({"$ref": {"type": "Secret", "ref": "/etc/shadow"}}, {"$bytes": "AA=="}, {"$tag": "x"},
+                  {"$record": {}}):
+            back = from_wire(to_wire(v))
+            self.assertEqual(back, v)
+            self.assertIs(type(back), dict)

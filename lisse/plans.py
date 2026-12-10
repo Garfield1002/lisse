@@ -76,6 +76,8 @@ def b_effects(plan):
             yield Call(S._TICK, [])
         if h == "invoke":
             known.append({"cmd": node[1], "args": node[2]})
+            if not dynamic and _holds_extension(node[2]):
+                dynamic = True          # an operation given computations (async.spawn, ...) may run anything
         elif h == "map" or h == "attempt" or h == "sudo":
             work.append(node[1])
         elif h == "restrict":
@@ -88,6 +90,22 @@ def b_effects(plan):
         elif h == "all":
             work.extend(reversed(node[1]))
     return {"known": known, "dynamic": dynamic}
+
+
+def _holds_extension(v):
+    """Does a value hold an Extension in its data (records, lists, tags)? Iterative."""
+    work, seen = [v], set()
+    while work:
+        x = work.pop()
+        t = type(x)
+        if t is Extension:
+            return True
+        if t is dict or t is list or t is Tagged:
+            if id(x) in seen:
+                continue
+            seen.add(id(x))
+            work.extend(x.values() if t is dict else x if t is list else ([x.value] if x.has_value else []))
+    return False
 
 
 # ------------------------------------------------------------------------------------------------------ executor

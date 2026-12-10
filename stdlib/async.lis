@@ -14,14 +14,10 @@ let race = ms => do Extension {
   <- await(tasks[i].promise)
 };
 
-// every result, in order; the first failure cancels the rest
+// every result, in order; the first failure (in time) cancels the rest and is the result
 let all = ms => do Extension {
   tasks <- traverse(ms, spawn, Extension);
-  r <- attempt(traverse(tasks, t => await(t.promise), Extension));
-  <- match r {
-    ok(xs) => Extension.pure(xs),
-    err(e) => Extension.flat_map(traverse(tasks, t => t.cancel(), Extension), _ => native.fail({error: e}))
-  }
+  <- native.join({promises: map(tasks, t => t.promise)})
 };
 
 // m's result, or the fault timeout after seconds

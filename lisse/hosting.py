@@ -59,7 +59,7 @@ class _State(Handle):
     DESCRIBE = "State"
 
     def __init__(self, value):
-        self.value = value
+        self.value, self.closed = value, False
 
 
 def _handle(v, cls, what):
@@ -75,12 +75,19 @@ def _op_state(rt, ex, st, a):
 
 @_std("std.get", "{state: Any}")
 def _op_get(rt, ex, st, a):
-    return _handle(a["state"], _State, "get").value
+    return _live_state(a["state"], "get").value
+
+
+def _live_state(v, what):
+    h = _handle(v, _State, what)
+    if h.closed:
+        raise Fault("closed", f"{what}: the state ended with its execution")
+    return h
 
 
 @_std("std.put", "{state: Any, value: Any}")
 def _op_put(rt, ex, st, a):
-    _handle(a["state"], _State, "put").value = a["value"]
+    _live_state(a["state"], "put").value = a["value"]
     return None
 
 
@@ -151,22 +158,28 @@ def _iface_id(i):
 
 # streams ----------------------------------------------------------------------------------------------------
 
-def _live_stream(v, what):
+def _live_stream(v, what, direction=None):
     h = _handle(v, StreamHandle, what)
     if h.closed:
         raise Fault("closed", f"{what}: the stream is closed")
+    if direction is not None and h.direction != direction:
+        raise Fault("type", f"{what}: this stream is a {h.direction}, not a {direction}")
     return h
 
 
-def _reauthorize(rt, h, what):
-    """A live handle is used: decide again under its context's current policy and its scopes now (revocation and
-    ended elevation stop it)."""
+def _reauthorize(rt, h, what, st=None):
+    """A live handle is used: decide again, under its context's current policy, the restrictions and scopes it was
+    obtained under and those around this use (revocation, ended elevation and a later restrict all stop it)."""
+    if getattr(h, "closed", False):
+        raise Fault("closed", f"{what}: the handle ended with its execution")
     if h.auth is None:
         return
     au = h.auth
-    d = rt._decide(au.context, au.state, au.op, au.args[0], au.args[1])
+    state = au.state if st is None else State(tuple(au.state.restrictions) + tuple(st.restrictions),
+                                              tuple(au.state.scopes) + tuple(st.scopes))
+    d = rt._decide(au.context, state, au.op, au.args[0], au.args[1])
     if d != "allow":
-        raise Fault("denied", f"{what}: no longer allowed ({'elevation ended' if d == 'ask' else 'revoked'})")
+        raise Fault("denied", f"{what}: no longer allowed ({'elevation ended or needed' if d == 'ask' else 'denied'})")
 
 
 def _item_in(rt, x):
@@ -182,35 +195,68 @@ def _item_in(rt, x):
 
 
 def _item_out(x):
-    return x.data if isinstance(x, Bytes) else to_host(x)
+    """An item for a provider's writer: Bytes as bytes, records with Bytes inside likewise, the rest a host copy."""
+    if isinstance(x, Bytes):
+        return x.data
+    if isinstance(x, (bytes, bytearray)):
+        return bytes(x)
+    if type(x) is dict:
+        return {k: _item_out(v) for k, v in x.items()}
+    return to_host(x)
+
+
+def _provider_call(what, f, *args):
+    """Call a provider's stream method: its faults read as host faults, its exceptions as `failed`."""
+    from .runtime import host_fault
+    try:
+        return f(*args)
+    except Fault as e:
+        raise host_fault(e) from None
+    except Exception as e:
+        raise Fault("failed", f"{what} failed: {type(e).__name__}: {e}") from e
+
+
+async def _provider_await(what, r):
+    from .runtime import host_fault
+    try:
+        return await r
+    except Fault as e:
+        raise host_fault(e) from None
+    except Exception as e:
+        raise Fault("failed", f"{what} failed: {type(e).__name__}: {e}") from e
+
+
+def _maybe_await(ex, what, r, then):
+    """then(result) now, or a coroutine doing it after awaiting r (an asynchronous provider). Under a synchronous
+    execution an awaitable is refused (closed, never left pending)."""
+    if inspect.isawaitable(r):
+        if not ex.is_async:
+            if hasattr(r, "close"):
+                r.close()
+            raise Fault("unsupported", f"{what} would wait: it needs an asynchronous execution (execute_async)")
+
+        async def fin():
+            return then(await _provider_await(what, r))
+        return fin()
+    return then(r)
 
 
 @_std("stream.read", "{stream: Any}")
 def _op_read(rt, ex, st, a):
-    h = _live_stream(a["stream"], "read")
-    _reauthorize(rt, h, "read")
-    r = h.end.read()
-    if inspect.isawaitable(r):
-        async def fin():
-            return _read_result(rt, await r)
-        return fin()
-    return _read_result(rt, r)
+    h = _live_stream(a["stream"], "read", "reader")
+    _reauthorize(rt, h, "read", st)
 
-
-def _read_result(rt, x):
-    return NONE if x is END else Tagged("some", _item_in(rt, x))
+    def done(x):
+        _reauthorize(rt, h, "read", st)          # again after any wait: nothing is delivered after revocation
+        return NONE if x is END else Tagged("some", _item_in(rt, x))
+    return _maybe_await(ex, "read", _provider_call("read", h.end.read), done)
 
 
 @_std("stream.write", "{stream: Any, item: Any}")
 def _op_write(rt, ex, st, a):
-    h = _live_stream(a["stream"], "write")
-    _reauthorize(rt, h, "write")
-    r = h.end.write(_item_out(a["item"]))
-    if inspect.isawaitable(r):
-        async def fin():
-            await r
-        return fin()
-    return None
+    h = _live_stream(a["stream"], "write", "writer")
+    _reauthorize(rt, h, "write", st)
+    return _maybe_await(ex, "write", _provider_call("write", h.end.write, _item_out(a["item"])), lambda _: None)
 
 
 @_std("stream.close", "{stream: Any}")
@@ -219,89 +265,98 @@ def _op_close(rt, ex, st, a):
     if h.closed:
         return None
     h.closed = True
-    r = h.end.close()
-    if inspect.isawaitable(r):
-        async def fin():
-            await r
-        return fin()
-    return None
+    return _maybe_await(ex, "close", _provider_call("close", h.end.close), lambda _: None)
 
 
 @_std("stream.pipe", "{source: Any, sink: Any}")
 def _op_pipe(rt, ex, st, a):
-    """Native copy between two host streams: items go from reader to writer without becoming Lisse values. Each
-    item is still authorized (revocation stops the copy). Closes both ends; gives the item count."""
-    src, dst = _live_stream(a["source"], "copy"), _live_stream(a["sink"], "copy")
+    """Native copy between two host streams: items go from reader to writer without becoming Lisse values (Bytes as
+    bytes). Every item is authorized after it is read and before it is written (revocation stops the copy). Closes
+    both ends; gives the item count. A provider that waits needs an asynchronous execution."""
+    src = _live_stream(a["source"], "copy", "reader")
+    dst = _live_stream(a["sink"], "copy", "writer")
 
-    def done(n):
+    def check():
+        _reauthorize(rt, src, "copy", st)
+        _reauthorize(rt, dst, "copy", st)
+
+    def close_both():
         src.closed = dst.closed = True
-        rs = [src.end.close(), dst.end.close()]
-        return n, [r for r in rs if inspect.isawaitable(r)]
-    if _is_async(src.end.read) or _is_async(dst.end.write):
-        async def run():
-            n = 0
-            while True:
-                _reauthorize(rt, src, "copy")
-                _reauthorize(rt, dst, "copy")
-                x = src.end.read()
-                if inspect.isawaitable(x):
-                    x = await x
-                if x is END:
-                    break
-                w = dst.end.write(x)
-                if inspect.isawaitable(w):
-                    await w
-                n += 1
-            n, pend = done(n)
-            for p in pend:
-                await p
-            return n
-        return run()
-    n = 0
-    while True:
-        _reauthorize(rt, src, "copy")
-        _reauthorize(rt, dst, "copy")
-        if rt.poll is not None:
-            rt.poll()
-        x = src.end.read()
-        if x is END:
-            break
-        dst.end.write(x)
-        n += 1
-    n, pend = done(n)
-    for p in pend:
-        p.close()
-    return n
+        return [_provider_call("close", src.end.close), _provider_call("close", dst.end.close)]
 
+    def step_sync():
+        n = 0
+        while True:
+            check()
+            if rt.poll is not None:
+                rt.poll()
+            x = _provider_call("copy", src.end.read)
+            if inspect.isawaitable(x):
+                if hasattr(x, "close"):
+                    x.close()
+                raise Fault("unsupported", "copy would wait: it needs an asynchronous execution (execute_async)")
+            if x is END:
+                break
+            check()
+            w = _provider_call("copy", dst.end.write, _item_out(x))
+            if inspect.isawaitable(w):
+                if hasattr(w, "close"):
+                    w.close()
+                raise Fault("unsupported", "copy would wait: it needs an asynchronous execution (execute_async)")
+            n += 1
+        for r in close_both():
+            if inspect.isawaitable(r) and hasattr(r, "close"):
+                r.close()
+        return n
 
-def _is_async(f):
-    return inspect.iscoroutinefunction(f)
+    async def step_async():
+        n = 0
+        while True:
+            check()
+            if rt.poll is not None:
+                rt.poll()
+            x = _provider_call("copy", src.end.read)
+            if inspect.isawaitable(x):
+                x = await _provider_await("copy", x)
+            if x is END:
+                break
+            check()
+            w = _provider_call("copy", dst.end.write, _item_out(x))
+            if inspect.isawaitable(w):
+                await _provider_await("copy", w)
+            n += 1
+            await asyncio.sleep(0)               # let other tasks run between items
+        for r in close_both():
+            if inspect.isawaitable(r):
+                await _provider_await("close", r)
+        return n
+    return step_async() if ex.is_async else step_sync()
 
 
 # watches -----------------------------------------------------------------------------------------------------
 
-def _state_of(rt, w, what):
-    _reauthorize(rt, w, what)
+def _state_of(rt, w, what, st):
+    _reauthorize(rt, w, what, st)
     return {"revision": w.cell.revision, "value": from_host(rt.machine, w.cell.value, T.ANY, what)}
 
 
 @_std("watch.snapshot", "{watch: Any}")
 def _op_snapshot(rt, ex, st, a):
-    return _state_of(rt, _handle(a["watch"], Watch, "watch.snapshot"), "watch.snapshot")
+    return _state_of(rt, _handle(a["watch"], Watch, "watch.snapshot"), "watch.snapshot", st)
 
 
 @_std("watch.next", "{watch: Any, after: Int}")
 def _op_next(rt, ex, st, a):
     w = _handle(a["watch"], Watch, "watch.next")
-    _reauthorize(rt, w, "watch.next")
+    _reauthorize(rt, w, "watch.next", st)
     if w.cell.revision > a["after"]:
-        return _state_of(rt, w, "watch.next")
+        return _state_of(rt, w, "watch.next", st)
     if not ex.is_async:
         raise Fault("unsupported", "watch.next would wait: it needs an asynchronous execution (execute_async)")
 
     async def wait():
         await w.cell.changed(a["after"])
-        return _state_of(rt, w, "watch.next")      # decided again at delivery: revocation stops buffered changes
+        return _state_of(rt, w, "watch.next", st)  # decided again at delivery: revocation stops buffered changes
     return wait()
 
 
@@ -309,6 +364,9 @@ def _op_next(rt, ex, st, a):
 def _op_first_change(rt, ex, st, a):
     """Run two Extensions concurrently; the first to finish wins, the other is cancelled."""
     _need_async(ex, "watch.next on a zip")
+    for k in ("a", "b"):
+        if type(a[k]) is not Extension:
+            raise Fault("type", f"watch.first_change: {k} is an Extension, got {describe(a[k])}")
 
     async def run():
         pa, pb = rt._spawn(ex, a["a"], st), rt._spawn(ex, a["b"], st)
@@ -395,6 +453,31 @@ def _op_await_any(rt, ex, st, a):
     return run()
 
 
+@_std("async.join", "{promises: List<Any>}")
+def _op_join(rt, ex, st, a):
+    """Every promise's value, in order; the first failure (in time) cancels the others and is the result."""
+    ps = [_handle(p, Promise, "async.all") for p in a["promises"]]
+    _need_async(ex, "async.all")
+
+    async def run():
+        pending = [p for p in ps if p.outcome is None]
+        while pending:
+            failed = next((p for p in ps if p.outcome is not None and p.outcome[0] != "ok"), None)
+            if failed is not None:
+                break
+            await asyncio.wait([p.task for p in pending], return_when=asyncio.FIRST_COMPLETED)
+            pending = [p for p in ps if p.outcome is None]
+        failed = next((p for p in ps if p.outcome is not None and p.outcome[0] != "ok"), None)
+        if failed is not None:
+            for p in ps:
+                if p.outcome is None:
+                    p.settle(("cancelled",))
+                    p.task.cancel()
+            return _outcome(failed)
+        return [_outcome(p) for p in ps]
+    return run()
+
+
 @_std("async.sleep", "{seconds: Num}")
 def _op_sleep(rt, ex, st, a):
     _need_async(ex, "async.sleep")
@@ -405,8 +488,9 @@ def _op_sleep(rt, ex, st, a):
 
 @_std("async.fail", "{error: Any}")
 def _op_fail(rt, ex, st, a):
+    from .values import FATAL
     e = a["error"]
-    if type(e) is dict and type(e.get("code")) is str and e["code"]:
+    if type(e) is dict and type(e.get("code")) is str and e["code"] and e["code"] not in FATAL:
         raise Fault(e["code"], e.get("message") if type(e.get("message")) is str else "")
     raise Fault("failed", "a task failed")
 
@@ -660,9 +744,9 @@ class Hosting:
         request = {"action": action or op.action, "args": args, "elevated": elevated, "operation": op.name,
                    "principal": principal, "provider": op.provider, "resources": list(resources)}
         d = "allow"
-        for p in policies:
+        for p in policies:          # the context's own policy first: past a refusal, no restriction sees the request
             d = intersect(d, evaluate_policy(self.machine, p, request))
-            if d == "deny":
+            if d == "deny" or (d == "ask" and not elevated):
                 return d
         if d == "ask" and elevated:
             return "allow"
@@ -707,7 +791,9 @@ class Hosting:
             if p.task is not None and not p.task.done():
                 p.task.cancel()
         for h in ex.handles:
-            if isinstance(h, StreamHandle) and not h.closed:
+            if not isinstance(h, StreamHandle):
+                h.closed = True             # watches and state end with their execution too
+            elif not h.closed:
                 h.closed = True
                 try:
                     r = h.end.close()
@@ -884,7 +970,7 @@ class Hosting:
         if live is not None:
             ex, auth = live
             if isinstance(r, (Reader, Writer)):
-                h = ex.own(StreamHandle(r, auth))
+                h = ex.own(StreamHandle(r, auth, "reader" if isinstance(r, Reader) else "writer"))
                 fn = self._std_env["stream"]["reader_of" if isinstance(r, Reader) else "writer_of"]
                 return self.machine.call(fn, [h])
             if isinstance(r, Cell):

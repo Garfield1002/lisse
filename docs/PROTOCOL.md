@@ -37,7 +37,11 @@ Provider to host:
 | `{"call": k, "method": "allows", "action": A, "ref": {"type": T, "ref": ID}}` | may the current context do A on this resource? (domain operations restrict themselves with it) |
 
 Values cross as JSON. A resource reference is `{"$ref": {"type": T, "ref": ID}}`, binary data inside JSON is
-`{"$bytes": base64}`, a tagged value `{"$tag": name, "value"?: V}`.
+`{"$bytes": base64}`, a tagged value `{"$tag": name, "value"?: V}`, and a record with any key starting with `$` is
+escaped as `{"$record": {...}}` (so a record can never be read as a reference, bytes or a tag).
+
+A request made to a provider while it is answering one of its own callbacks (a policy calling that provider's pure
+function during `allows`) is refused (fault `failed`): the protocol is not reentrant.
 
 ## Manifest
 

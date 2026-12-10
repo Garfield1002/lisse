@@ -67,7 +67,9 @@ A **Decision** is one of the tags `auth.allow`, `auth.ask`, `auth.deny`. A **Pol
 refuses, is denied before any policy runs); the handler receives the same canonical references.
 
 The decision for an invocation is the **intersection** of the context's policy and every `restrict` around it
-(deny wins, then ask; table in GROVY_PLAN §8). Anything that isn't exactly a Decision, and any fault in a policy, is
+(deny wins, then ask; table in GROVY_PLAN §8). The context's policy is evaluated first; once it refuses (deny, or
+ask outside an elevation) no restriction runs, so a computation's own policies never see requests the context
+already refuses (they could time them: an enumeration oracle). Anything that isn't exactly a Decision, and any fault in a policy, is
 deny (fail closed; fatal faults like `cancelled` still stop the execution). `allow` runs; `deny` is the fault
 `denied`; `ask` runs only inside an approved, active elevation scope, else `denied` (**E3**: one code; the message
 says elevation is needed).
@@ -119,7 +121,7 @@ restrict itself declines with a fault. A provider's failure is a fault, never an
 * **async** (needs `execute_async`; under `execute` the fault `unsupported`): `spawn(m)` gives a task `{promise,
   cancel}`; `await(p)`, `poll(p)` (`#pending`, `ok(v)`, `err(fault record)`, `#cancelled`), `cancel(task)`,
   `sleep(s)`, and in Lisse `race(ms)`, `all(ms)`, `timeout(m, s)`. A promise settles once; awaiting a cancelled one
-  is the fault `task_cancelled`. Tasks run in the spawning point's context (same restrictions and scopes, so they
+  is the fault `task_cancelled`; `all` fails as soon as any task fails, cancelling the others. Tasks run in the spawning point's context (same restrictions and scopes, so they
   can't outlive an elevation) and are cancelled when the execution ends (structured).
 * **Watch**: a provider returns a `Cell` (it `publish`es values; revisions grow); the computation gets a `Watch`
   handle. `watch.snapshot(w)` and `watch.next(w, after)` (Extensions giving `{value, revision}`; `next` returns at
@@ -130,8 +132,10 @@ restrict itself declines with a fault. A provider's failure is a fault, never an
   close}`. A provider returns a `Reader`/`Writer` object; the computation gets the dictionary (with its `handle`).
   `stream.map`, `filter` (pure, incremental), `take`, `concat`, `of_list` (Extensions: their position is
   host-held state), `collect`, `copy` (natively between two host streams: bulk bytes never become Lisse values).
-  End is `none`, distinct from failure. Each read is decided again; streams are closed when the execution ends and
-  refuse use after (`closed`). `Bytes` is a value kind (`bytes.len/text/from_text/concat`).
+  End is `none`, distinct from failure. Each read and write is decided again, after any wait too, under the
+  restrictions around the use as well as those it was obtained under; a reader can't be written (or a writer
+  read); a provider's stream failure is the fault `failed`. Streams, watches and state handles end with their
+  execution (`closed` afterwards). `Bytes` is a value kind (`bytes.len/text/from_text/concat`).
 * **Retained** byte streams: `RetainedLog(retain)` (a provider's), `log.reader(offset, follow)`: items `{offset,
   data}`, and `#gap({from, to})` when data was dropped before the reader got to it.
 
@@ -168,5 +172,8 @@ Out of process: `lisse.sdk.serve(p)` (Python) or the Rust crate in `sdk/rust`, r
 * `Bytes` and live handles (promises, watches, streams, state) are not encodable (`unencodable`).
 * Live handle output types are declared `Any` (no `Stream<T>`/`Watch<T>` type constructors yet).
 * The protocol runs one request at a time per provider and has no cancel (docs/PROTOCOL.md).
+* A provider's (or plain Host's) asynchronous handler under the synchronous `execute` is the fatal `internal` (the
+  embedder chose the wrong driver: stage 4's rule); the standard operations that would wait give the catchable
+  `unsupported` (the computation chose to wait).
 * Lisse-defined composite operations registered by a provider (`provider.composites = {name: source}`) are
   discoverable but undecided as a whole (each invocation inside is decided).

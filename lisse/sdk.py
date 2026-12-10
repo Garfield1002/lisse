@@ -45,7 +45,9 @@ def to_wire(v):
     if isinstance(v, Tagged):
         return {"$tag": v.tag, "value": to_wire(v.value)} if v.has_value else {"$tag": v.tag}
     if isinstance(v, dict):
-        return {k: to_wire(x) for k, x in v.items()}
+        out = {k: to_wire(x) for k, x in v.items()}
+        # a record whose keys look like markers is escaped, so it never reads as a reference, bytes or a tag
+        return {"$record": out} if any(isinstance(k, str) and k.startswith("$") for k in v) else out
     if isinstance(v, (list, tuple)):
         return [to_wire(x) for x in v]
     return v
@@ -54,6 +56,8 @@ def to_wire(v):
 def from_wire(v):
     from .host import RefValue
     if isinstance(v, dict):
+        if len(v) == 1 and "$record" in v and isinstance(v["$record"], dict):
+            return {k: from_wire(x) for k, x in v["$record"].items()}
         if len(v) == 1 and "$ref" in v and isinstance(v["$ref"], dict):
             r = v["$ref"]
             if isinstance(r.get("type"), str) and r["type"] and isinstance(r.get("ref"), str):
@@ -84,6 +88,7 @@ class ProcessProvider(Provider):
             raise TypeError("argv is a list of arguments")
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
         self.lock = threading.Lock()
+        self._serving = None
         self.next_id = 0
         kind, man = self._call({"method": "describe"}, None)
         if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
@@ -125,35 +130,46 @@ class ProcessProvider(Provider):
         return msg
 
     def _call(self, msg, ectx):
-        """Send a request and wait for its answer, answering the provider's calls (allows) meanwhile."""
+        """Send a request and wait for its answer, answering the provider's calls (allows) meanwhile. One request at
+        a time: a request made while answering one of this provider's callbacks (a policy calling the provider's
+        pure function, say) is refused (fault failed), never left to deadlock."""
+        if self._serving == threading.get_ident():
+            raise Fault("failed", f"provider {getattr(self, 'id', '?')} is busy with a request (a reentrant call)")
         with self.lock:
-            self.next_id += 1
-            rid = self.next_id
-            self._send(dict(msg, id=rid))
-            while True:
-                m = self._line()
-                if "call" in m:
-                    self._send({"reply": m["call"], "result": self._answer(m, ectx)})
-                    continue
-                if m.get("id") != rid:
-                    raise Fault("failed", f"provider answered request {m.get('id')!r}, expected {rid}")
-                if "error" in m:
-                    e = m["error"] if isinstance(m["error"], dict) else {}
-                    code = e.get("code") if isinstance(e.get("code"), str) and e.get("code") else "failed"
-                    raise Fault(code, str(e.get("message", "")))
-                if "bytes" in m:
-                    n = m["bytes"]
-                    if type(n) is not int or n < 0:
-                        raise Fault("failed", "a byte frame's length is a non-negative int")
-                    data = self._read_exact(n)
-                    return ("bytes", data)
-                if "stream" in m:
-                    return ("stream", m["stream"])
-                if m.get("end") is True:
-                    return ("end", None)
-                if "item" in m:
-                    return ("item", m["item"])
-                return ("result", m.get("result"))
+            self._serving = threading.get_ident()
+            try:
+                return self._call_locked(msg, ectx)
+            finally:
+                self._serving = None
+
+    def _call_locked(self, msg, ectx):
+        self.next_id += 1
+        rid = self.next_id
+        self._send(dict(msg, id=rid))
+        while True:
+            m = self._line()
+            if "call" in m:
+                self._send({"reply": m["call"], "result": self._answer(m, ectx)})
+                continue
+            if m.get("id") != rid:
+                raise Fault("failed", f"provider answered request {m.get('id')!r}, expected {rid}")
+            if "error" in m:
+                e = m["error"] if isinstance(m["error"], dict) else {}
+                code = e.get("code") if isinstance(e.get("code"), str) and e.get("code") else "failed"
+                raise Fault(code, str(e.get("message", "")))
+            if "bytes" in m:
+                n = m["bytes"]
+                if type(n) is not int or n < 0:
+                    raise Fault("failed", "a byte frame's length is a non-negative int")
+                data = self._read_exact(n)
+                return ("bytes", data)
+            if "stream" in m:
+                return ("stream", m["stream"])
+            if m.get("end") is True:
+                return ("end", None)
+            if "item" in m:
+                return ("item", m["item"])
+            return ("result", m.get("result"))
 
     def _read_exact(self, n):
         out = bytearray()

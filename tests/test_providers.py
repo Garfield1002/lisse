@@ -163,3 +163,24 @@ def _describe(pp):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Reentrancy(unittest.TestCase):
+    def test_2_a_policy_calling_the_provider_mid_callback_doesnt_deadlock(self):
+        import threading
+        rt = lisse.Runtime()
+        vault = ProcessProvider([sys.executable, os.path.join(HERE, "providers", "vault.py")])
+        try:
+            rt.register(vault)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            m = rt.run('extension.restrict(r => if len(r.resources) == 0 then auth.allow else '
+                       '(if vault.shout("a") == "A" then auth.allow else auth.deny), vault.search({query: "q"}))')
+            out = []
+            t = threading.Thread(target=lambda: out.append(rt.execute(m, context=ctx)), daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "deadlocked")
+            self.assertEqual(out, [[]])          # the reentrant call failed: the policy denied, fail closed
+            self.assertEqual(rt.execute(rt.run('vault.search({query: "q"})'), context=ctx), ["a", "b"])
+        finally:
+            vault.close()
