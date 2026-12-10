@@ -778,7 +778,8 @@ class Review2(World):
         import time
         p = Provider("org.example.mailer", namespace="mailer")
 
-        @p.effect(input="{to: List<Str>}", output="Null")
+        # Any: a List<Str> contract would check the shared list once per call (the test's cost, not effects')
+        @p.effect(input="{to: Any}", output="Null")
         def send(ctx, to):
             return None
         self.rt.register(p)
