@@ -139,7 +139,7 @@ passes through no closure's captures (a list containing itself) is refused.
 Decoding validates everything and is safe on untrusted input: a malformed encoding is the fault `bad_value`, never
 another error. Values are rebuilt through the language's own checks:
 
-* `shared` holds only what the encoder shares: each entry is a `$fn`, `$partial`, `$contract`, `$plan`, or a `$type`
+* `shared` holds only what the encoder shares: each entry is a `$fn`, `$partial`, `$contract`, `$extension`, or a `$type`
   whose type has no equality, and each is referred to; anything else is `bad_value` (data in `shared` could make
   a small encoding stand for an exponentially large value);
 * a closure's AST is validated as canonical (spec/core.md); its captured names are valid binding names;

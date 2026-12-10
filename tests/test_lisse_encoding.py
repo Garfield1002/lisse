@@ -334,7 +334,7 @@ class LetrecGen:
             return "(() => " + self.expr(names, depth + 1) + ")"
         if r < 0.92:
             return f"check((() => {self.expr(names, depth + 1)}), Fn([], Any))"
-        return f"Plan.pure({self.expr(names, depth + 1)})"
+        return f"Extension.pure({self.expr(names, depth + 1)})"
 
     def program(self):
         names = [f"v{i}" for i in range(self.r.randint(1, 4))]
