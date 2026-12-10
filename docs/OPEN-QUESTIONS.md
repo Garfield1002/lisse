@@ -115,3 +115,19 @@ names resolve in the decoder's library.)
 * Watch/Promise are specified, not implemented (`await` needs a host with promises).
 * `matches`, `glob`, `duration`, `bytes` from v1 not ported; no `to_text` printer.
 * No cancellation mechanism yet (the `cancelled` fault code is reserved and fatal).
+
+## Extension standard library (GROVY_PLAN.md), provisional
+
+Taken without the user (overnight); each can be reversed. Details in spec/extension.md.
+
+* **E1** `Plan` is renamed `Extension` everywhere (type, dictionary, value kind, `$extension`); no `Plan` alias.
+* **E2** Execution contexts are opaque host objects: no Lisse value holds or encodes one, so a serialized Extension
+  carries no authority and no elevation.
+* **E3** One fault code `denied` for deny and for unapproved ask (the message says which); `ask` outside an approved
+  sudo scope never prompts by itself.
+* **E4** Several implementations of one interface for one resource type: `ambiguous` unless the administrator set a
+  preference; registration order never decides.
+* **E5** `sudo` asks the host's `approve` hook once per scope, with what `effects()` knows statically; no hook means
+  refused.
+* **Open**: should `ask` inside a domain operation (discovery, search) be visible to the user as "more results need
+  elevation"? Currently silent (§9: broad discovery must not request elevation).
