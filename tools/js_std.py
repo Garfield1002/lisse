@@ -14,7 +14,7 @@ sys.path.insert(0, ROOT)
 
 import lisse  # noqa: E402
 from lisse import hosting  # noqa: E402
-from lisse.desugar import parse_module  # noqa: E402
+from lisse.parser import parse_module  # noqa: E402
 from lisse.encoding import encode  # noqa: E402
 from lisse.host import read_type  # noqa: E402
 

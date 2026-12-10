@@ -421,7 +421,7 @@ class ReviewFixes(unittest.TestCase):
 
     # 5. DirectoryLoader reads no more than the source limit allows
     def test_directory_loader_reads_at_most_the_limit(self):
-        from lisse.syntax import MAX_SOURCE
+        from lisse.parser import MAX_SOURCE
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "huge.lis"), "w") as f:
                 f.write("let x = 1;" + " " * (MAX_SOURCE * 4))
@@ -430,16 +430,15 @@ class ReviewFixes(unittest.TestCase):
 
     # 6. linear costs: declarations in a module, a long dependency chain, a wide namespace
     def test_many_declarations_desugar_linearly(self):
-        from lisse.syntax import Parser
-        from lisse.desugar import Desugar
-        decls = []
-        for part in range(4):
-            src = "".join(f"let v{part}_{i} = {i};" for i in range(3000))
-            decls += Parser(src).module()[1]
-        t = time.time()
-        e = Desugar().module(decls)
-        self.assertLess(time.time() - t, 3)
-        self.assertEqual(len(e[1]), 1)
+        import lisse.parser as P
+        src = "".join(f"let v{i} = {i};" for i in range(12000))
+        old, P.MAX_SOURCE = P.MAX_SOURCE, len(src)
+        try:
+            t = time.time()
+            e = P.parse_module(src)
+            self.assertLess(time.time() - t, 3)
+        finally:
+            P.MAX_SOURCE = old
         self.assertEqual(len(rt({}).evaluate(e)), 12000)
 
     def test_long_dependency_chain_is_linear(self):

@@ -621,7 +621,7 @@ def std_env():
     if "env" in _STD_CACHE:
         return _STD_CACHE["env"]
     import lisse
-    from .desugar import parse_module
+    from .parser import parse_module
     from .core import prepare
     from .machine import Env
     natives = _natives()

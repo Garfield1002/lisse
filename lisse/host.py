@@ -143,7 +143,7 @@ def allow_all(call):
 
 def _check_name(name):
     import re
-    from .syntax import KEYWORDS
+    from .parser import KEYWORDS
     from .core import SPECIAL
     if not isinstance(name, str) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", seg) and seg not in KEYWORDS
                                             and seg not in SPECIAL and seg != "_" for seg in name.split(".")):

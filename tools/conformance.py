@@ -25,7 +25,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 import lisse  # noqa: E402
 from lisse.host import fixture_host  # noqa: E402
-from lisse.desugar import parse_module  # noqa: E402
+from lisse.parser import parse_module  # noqa: E402
 
 DIR = os.path.join(ROOT, "conformance")
 STEP_CAP = 4000          # polls (of POLL_EVERY steps each): a case past it is too slow for the suite

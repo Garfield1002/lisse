@@ -11,7 +11,7 @@ from .machine import Machine, Env
 from . import stdlib as _stdlib
 from . import plans as _plans      # noqa: F401  (registers effects)
 from . import encoding as _encoding  # noqa: F401  (registers encode)
-from .syntax import ParseError
+from .parser import ParseError
 from .host import Host, HostCall, MockHost, allow_all
 from .runtime import Runtime
 from .modules import DictLoader, DirectoryLoader
@@ -78,7 +78,7 @@ def _load_prelude():
 
 def parse(src):
     """Surface source -> canonical AST."""
-    from .desugar import parse as _parse
+    from .parser import parse as _parse
     return _parse(src)
 
 

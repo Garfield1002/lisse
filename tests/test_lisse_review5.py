@@ -6,7 +6,7 @@ import unittest
 
 import lisse
 from lisse import Fault, evaluate, parse
-from lisse.syntax import ParseError
+from lisse import ParseError
 
 
 def ev(src, **kw):

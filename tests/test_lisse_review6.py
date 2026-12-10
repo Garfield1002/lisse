@@ -4,7 +4,7 @@ import time
 import unittest
 
 from lisse import Fault, evaluate, parse
-from lisse.syntax import ParseError
+from lisse import ParseError
 
 
 def ev(src, **kw):
@@ -29,8 +29,9 @@ class Review6(unittest.TestCase):
         self.assertIn("250 statements", str(cm.exception))
 
     def test_3_host_stack_parse_errors_have_a_position(self):
+        self.assertEqual(ev(" + ".join(["1"] * 5000)), 5000)      # a long chain is a loop, not nesting
         with self.assertRaises(ParseError) as cm:
-            parse(" + ".join(["1"] * 5000))
+            parse("(" * 5000 + "1" + ")" * 5000)
         self.assertNotEqual((cm.exception.line, cm.exception.col), (0, 0))
 
     def test_4_list_sequence_linear_in_lists(self):

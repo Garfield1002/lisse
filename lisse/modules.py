@@ -12,7 +12,7 @@ import re
 from .values import Fault
 from .core import Global, prepare, CoreError, VERSION, is_version, SPECIAL
 from .machine import POLL_EVERY
-from .syntax import KEYWORDS, MAX_SOURCE
+from .parser import KEYWORDS, MAX_SOURCE
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 MAX_NAME = 1024          # characters in a module name: a longer path is read as fields, never asked of a loader
@@ -172,8 +172,8 @@ class Modules:
             return e
         src = self.sources[name]
         if isinstance(src, str):
-            from .desugar import parse_module
-            from .syntax import ParseError
+            from .parser import parse_module
+            from .parser import ParseError
             try:
                 ast = parse_module(src)
             except ParseError as ex:
