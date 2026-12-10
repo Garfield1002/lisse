@@ -12,6 +12,8 @@
   const { Fault, Global, cp_compare } = L.values;
   const { prepare, CoreError, VERSION } = L.core;
   const { is_rec, rec_keys, rec_has, rec_get } = L.plans.H;
+  // read at load time: init.js later replaces L.machine (the module) by the API's machine() function
+  const { POLL_EVERY } = L.machine;
 
   const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const MAX_NAME = 1024;     // characters in a module name: a longer path is read as fields, never asked of a loader
@@ -128,7 +130,7 @@
 
     tick() {
       this.ticks += 1;
-      if (this.poll !== null && this.ticks % L.machine.POLL_EVERY === 0) this.poll();
+      if (this.poll !== null && this.ticks % POLL_EVERY === 0) this.poll();
     }
 
     exists(name) {

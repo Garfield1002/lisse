@@ -42,13 +42,16 @@ the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` i
 * `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total); it is returned
   **wrapped**: each call checks the arguments against `params` and the result against `R` (a higher-order
   contract). A function's conformance to a function type is never "proved", only enforced at each call. A function
-  already wrapped by the same contract (an equal type, or the very same one, and the same blame label) is returned
-  as it is: wrapping it again would check the same things twice.
+  already wrapped by the same contract (the same type, and the same blame label) is returned as it is: wrapping it
+  again would check the same things twice. Two types are the same when they are the very same value, or have the
+  same constructor and pairwise the same arguments, where a part without equality (a refinement, a `Lazy` type, a
+  function) is the same only as the very same value: `Fn([P], P)` built twice from one refinement `P` is the same.
 * `Lazy(thunk)`: the thunk is called (once per top-level check) and its result checked against. A fault raised
   by the thunk propagates like a predicate's. A recursive type that needs itself to check the same value (e.g.
   `Lazy(() => Union(T, Int))`) makes no progress: fault `type`.
 * One top-level check memoises (value, type) results, so a union of recursive types checks each part once (a
-  result that wraps a function is checked again at each position, so its blame label names that position).
+  result that needed an `Fn` check, even one that left the function as it was, is checked again at each position,
+  so its blame label names that position).
   Shared parts of a value or type (a DAG) are checked and compared once, so sharing never costs exponential time.
 * `@` on a function wrapped by an `Fn` contract checks the bound values against the contract's parameter types.
 * `nominal(id, T)`: only values made by calling the type conform. `N(v)` checks `v` against `T` and brands it;

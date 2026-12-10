@@ -121,24 +121,27 @@ class Branded:
 class Contracted:
     """A function wrapped by an Fn contract: checks its arguments when called and its result when it returns."""
     KIND = "function"
-    __slots__ = ("fn", "type", "label")
+    __slots__ = ("fn", "type", "label", "ps")
 
     def __init__(self, fn, type_, label):
-        self.fn, self.type, self.label = fn, type_, label
+        self.fn, self.type, self.label, self.ps = fn, type_, label, None
 
     def apply(self, machine, args, named):
         return TailCall(CALL_CONTRACTED, [self, list(args), named or {}])
 
     def params_of(self):
-        """Its Fn type's parameters, named after the wrapped function's. Iterative over layers of contracts (and
-        partials of them): a function checked against Fn many times doesn't grow the host's stack."""
+        """Its Fn type's parameters, named after the wrapped function's. Computed once per layer (from the inner
+        layer's, cached the same way), so N layers cost O(N) to build and to call. Iterative over uncached layers of
+        contracts (and partials of them): a function checked against Fn many times doesn't grow the host's stack."""
+        if self.ps is not None:
+            return list(self.ps)
         from .stdlib import params_of
         from .values import Partial
         layers, f = [], self
-        while type(f) is Contracted or (type(f) is Partial and type(f.fn) is Contracted):
+        while (type(f) is Contracted and f.ps is None) or (type(f) is Partial and type(f.fn) is Contracted):
             layers.append(f)
             f = f.fn
-        cur = params_of(f)
+        cur = f.ps if type(f) is Contracted else params_of(f)
         for layer in reversed(layers):
             if type(layer) is Partial:
                 cur = [(n, r) for n, r in cur if n not in layer.bound]
@@ -147,8 +150,8 @@ class Contracted:
             # a host command's own parameters are its record's fields, not its one positional argument
             names = [] if hasattr(base, "field_types") else [n for n, _ in cur]
             k = len(layer.type.args[0])
-            cur = [(names[i] if i < len(names) else f"arg{i}", True) for i in range(k)]
-        return cur
+            cur = layer.ps = tuple((names[i] if i < len(names) else f"arg{i}", True) for i in range(k))
+        return list(cur)
 
 
 def _subtypes(t):
@@ -456,12 +459,13 @@ def plain_check(v, t, path=None):
 
 
 class Ctx:
-    """One top-level check: its label, memoised (value, type) results, forced Lazy types."""
-    __slots__ = ("label", "memo", "forced")
+    """One top-level check: its label, memoised (value, type) results, forced Lazy types, and a count of the Fn
+    checks made so far (a result that needed one names its position in its contracts: it is never reused)."""
+    __slots__ = ("label", "memo", "forced", "fns")
     KIND = "internal"
 
     def __init__(self, label):
-        self.label, self.memo, self.forced = label, {}, {}
+        self.label, self.memo, self.forced, self.fns = label, {}, {}, 0
 
 
 BUSY, DONE, BAD = 0, 1, 2
@@ -501,6 +505,7 @@ def check_in_gen(value, t, ctx, path):
         # a wrapped result (a function under an Fn contract) names its position: check again for this one
         del ctx.memo[key]
     e = ctx.memo[key] = [value, t, BUSY, None]        # holds value and t: their ids stay theirs
+    fns = ctx.fns
     try:
         r = yield from _check_body(value, t, ctx, path)
     except Fault as f:
@@ -509,7 +514,12 @@ def check_in_gen(value, t, ctx, path):
         else:
             del ctx.memo[key]
         raise
-    e[2], e[3] = DONE, r
+    if ctx.fns != fns:
+        # its result depends on the path (an Fn contract's label), even when it is the value itself (already wrapped
+        # by a contract with this very label): met again elsewhere, it is checked again. Plain data stays linear.
+        del ctx.memo[key]
+    else:
+        e[2], e[3] = DONE, r
     return r
 
 
@@ -567,6 +577,7 @@ def _check_body(value, t, ctx, path):
                       ("" if required == len(ps) else f" to {len(ps)}"))
             f.mismatch = True
             raise f
+        ctx.fns += 1
         label = ctx.label + path_str(path)
         if type(value) is Contracted and value.label == label and _same_type(value.type, t):
             return value            # already wrapped by this very contract: wrapping it again checks nothing more
@@ -649,14 +660,39 @@ def _check_body(value, t, ctx, path):
 
 
 def _same_type(a, b):
-    if a is b:
-        return True
-    try:
-        return equal(a, b)
-    except Fault as f:
-        if f.code == "no_equality":
+    """Do types a and b check exactly the same thing? Identical, or the same constructor with pairwise-same
+    arguments; a part without equality (a refinement, a Lazy type, a function) is the same only as the very same
+    object. So Fn([P], P) built twice from the same P is the same type. Iterative: types nest to any depth."""
+    work = [(a, b)]
+    while work:
+        x, y = work.pop()
+        if x is y:
+            continue
+        if isinstance(x, Type):
+            if not isinstance(y, Type) or x.ctor != y.ctor or x.ctor in ("Refine", "Lazy"):
+                return False
+            work.append((x.args, y.args))
+            continue
+        tx = type(x)
+        if tx is not type(y):
             return False
-        raise
+        if tx is tuple or tx is list:
+            if len(x) != len(y):
+                return False
+            work.extend(zip(x, y))
+        elif tx is MappingProxyType or tx is dict:
+            if len(x) != len(y) or not all(k in y for k in x):
+                return False
+            work.extend((x[k], y[k]) for k in x)
+        elif tx is frozenset or tx is set:
+            if not all(type(e) is str for e in x) or x != y:        # names: sets of anything else only identical
+                return False
+        elif tx is str or tx is bool or tx is int or tx is float:
+            if x != y:
+                return False
+        else:
+            return False                                             # a function, or anything else: identity only
+    return True
 
 
 def ref_ok(v, t):

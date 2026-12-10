@@ -242,7 +242,7 @@ def _type_parts(t):
     if c in PRIMS or c == "Ref":
         return []
     if c == "Record":
-        return [a[0][k] for k in sorted(a[0])]
+        return [a[0][k] for k in _keys(a[0])]
     if c == "Tag":
         return [] if a[1] is None else [a[1]]
     if c == "Fn":
@@ -262,11 +262,14 @@ def _type_build(t, ps):
     if c in PRIMS:
         return c
     if c == "Ref":
-        return ["Ref"] if a[0] is None else ["Ref", a[0]]
+        return ["Ref"] if a[0] is None else ["Ref", well_formed(a[0])]
+    # the names in a type, as any string from the host: a lone surrogate becomes U+FFFD (fields that are then the same
+    # name can't be encoded)
     if c == "Record":
-        return ["Record", dict(zip(sorted(a[0]), d)), {"open": a[2], "optional": sorted(a[1])}]
+        return ["Record", dict(zip(map(well_formed, _keys(a[0])), d)),
+                {"open": a[2], "optional": sorted(map(well_formed, a[1]))}]
     if c == "Tag":
-        return ["Tag", a[0]] + d
+        return ["Tag", well_formed(a[0])] + d
     if c == "Fn":
         return ["Fn", d[:-1], d[-1]]
     if c == "Refine":
@@ -274,7 +277,7 @@ def _type_build(t, ps):
     if c == "Lazy":
         return ["Lazy", ps[0]]
     if c == "Nominal":
-        return ["Nominal", a[0], d[0]]
+        return ["Nominal", well_formed(a[0]), d[0]]
     return [c] + d
 
 
@@ -373,7 +376,9 @@ def encode_gen(v, tick):
                 if indeg[k] == 0:
                     ready.append(k)
     if done != n:
-        raise Fault("internal", "a cycle that passes through no value with identity")
+        # Lisse data is immutable, so it has no cycle of its own: host data that contains itself
+        raise Fault("unencodable", "a value that contains itself through data only (host data with a cycle) can't "
+                                   "be encoded")
 
     # Pass 3: write. Data is written where it occurs (each node once: the JSON shares it); a value with identity that
     # occurs more than once is written in `shared`, in the order first met, and referred to by index.
@@ -575,6 +580,7 @@ class _Dec:
         # only what the encoder shares: a function, a plan, or a type without equality (data is written in place)
         _need(type(body) is dict and len(body) == 1 and next(iter(body)) in SHARED_MARKERS,
               "an entry of shared is a function, a plan or a type that holds a function")
+        _need(type(body.get("$type")) is not dict, "an entry of shared is a type, not an alias of another entry")
         if "$fn" in body:
             c = self.closure(body["$fn"])        # allocated now, completed later: a cycle through it closes
             self.memo[v] = c

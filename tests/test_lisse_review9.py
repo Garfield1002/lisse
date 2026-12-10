@@ -21,7 +21,8 @@ def js_eval(ast):
 
 class Review9(unittest.TestCase):
     def test_1_nested_fn_contracts_dont_recurse(self):
-        src = "let d = reduce(range(8000), x => x, (a, i) => check(a, Fn([Any], Any))); d(1)"
+        # distinct labels: 8000 real layers (with one label, checking an already wrapped function again is a no-op)
+        src = 'let d = reduce(range(8000), x => x, (a, i) => check(a, Fn([Any], Any), "L" + str(i))); d(1)'
         self.assertEqual(lisse.Runtime().run(src), 1)
         if shutil.which("node"):
             self.assertEqual(js_eval(lisse.parse(src)), "1")

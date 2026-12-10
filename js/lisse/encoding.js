@@ -251,7 +251,7 @@
   function _type_parts(t) {
     const c = t.ctor, a = t.args;
     if (PRIMS.has(c) || c === "Ref") return [];
-    if (c === "Record") return sorted(rec_keys(a[0])).map(k => rec_get(a[0], k));
+    if (c === "Record") return _keys(a[0]).map(k => rec_get(a[0], k));
     if (c === "Tag") return a[1] === null || a[1] === undefined ? [] : [a[1]];
     if (c === "Fn") return Array.from(a[0]).concat([a[1]]);
     if (c === "Refine") return [a[0], a[1]];
@@ -264,17 +264,19 @@
     const c = t.ctor, a = t.args;
     const d = ps.map(_desc);
     if (PRIMS.has(c)) return c;
-    if (c === "Ref") return a[0] === null || a[0] === undefined ? ["Ref"] : ["Ref", a[0]];
+    if (c === "Ref") return a[0] === null || a[0] === undefined ? ["Ref"] : ["Ref", well_formed(a[0])];
+    // the names in a type, as any string from the host: a lone surrogate becomes U+FFFD (fields that are then the same
+    // name can't be encoded)
     if (c === "Record") {
-      const keys = sorted(rec_keys(a[0]));
+      const keys = _keys(a[0]).map(well_formed);
       return ["Record", new Map(keys.map((k, i) => [k, d[i]])),
-        obj([["open", a[2]], ["optional", sorted(a[1])]])];
+        obj([["open", a[2]], ["optional", sorted(Array.from(a[1], well_formed))]])];
     }
-    if (c === "Tag") return ["Tag", a[0]].concat(d);
+    if (c === "Tag") return ["Tag", well_formed(a[0])].concat(d);
     if (c === "Fn") return ["Fn", d.slice(0, -1), d[d.length - 1]];
     if (c === "Refine") return ["Refine", d[0], ps[1]];
     if (c === "Lazy") return ["Lazy", ps[0]];
-    if (c === "Nominal") return ["Nominal", a[0], d[0]];
+    if (c === "Nominal") return ["Nominal", well_formed(a[0]), d[0]];
     return [c].concat(d);
   }
 
@@ -370,7 +372,10 @@
         if (indeg[k] === 0) ready.push(k);
       }
     }
-    if (done !== n) throw new Fault("internal", "a cycle that passes through no value with identity");
+    // Lisse data is immutable, so it has no cycle of its own: host data that contains itself
+    if (done !== n)
+      throw new Fault("unencodable", "a value that contains itself through data only (host data with a cycle) " +
+        "can't be encoded");
 
     // Pass 3: write. Data is written where it occurs (each node once: the JSON shares it); a value with identity that
     // occurs more than once is written in `shared`, in the order first met, and referred to by index.
@@ -573,6 +578,8 @@
       // only what the encoder shares: a function, a plan, or a type without equality (data is written in place)
       _need(_plain_json(body) && rec_keys(body).length === 1 && SHARED_MARKERS.includes(rec_keys(body)[0]),
         "an entry of shared is a function, a plan or a type that holds a function");
+      _need(!rec_has(body, "$type") || !_plain_json(rec_get(body, "$type")),
+        "an entry of shared is a type, not an alias of another entry");
       if (_plain_json(body) && _same_keys(body, ["$fn"])) {
         const c = this.closure(rec_get(body, "$fn"));    // allocated now, completed later: a cycle through it closes
         this.memo.set(v, c);

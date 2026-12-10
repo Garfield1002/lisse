@@ -57,9 +57,10 @@ e.g. a host command. Encoding a function that captures a name not yet initialize
 faults `uninitialized`.
 
 **Nothing else is encoded.** An interpreter-internal function, an environment, a host object passed in as a value, a
-host record whose keys are not all strings: the fault `unencodable` (catchable: `attempt(() => encode(v))`). Strings
-from the host are made well-formed as everywhere else (a lone surrogate becomes U+FFFD; two record keys that become
-the same string are `unencodable`).
+host record whose keys are not all strings, host data that contains itself (a list or record holding itself): the fault
+`unencodable` (catchable: `attempt(() => encode(v))`). Strings from the host are made well-formed as everywhere else (a
+lone surrogate becomes U+FFFD, also in the names inside a type: two record keys or Record type fields that become the
+same string are `unencodable`).
 
 ## 3. Type descriptors
 

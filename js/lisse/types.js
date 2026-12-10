@@ -142,6 +142,7 @@
       this.fn = fn;
       this.type = type_;
       this.label = label;
+      this.ps = null;
     }
 
     apply(machine, args, named) {
@@ -149,16 +150,18 @@
     }
 
     params_of() {
-      // iterative over layers of contracts (and partials of them), like the Python
+      // computed once per layer (from the inner layer's, cached the same way), so N layers cost O(N) to build and to
+      // call; iterative over uncached layers of contracts (and partials of them), like the Python
+      if (this.ps !== null) return this.ps.map(p => [p[0], p[1]]);
       const params_of = L.stdlib.params_of;
       const Partial = L.values.Partial;
       const layers = [];
       let f = this;
-      while (f instanceof Contracted || (f instanceof Partial && f.fn instanceof Contracted)) {
+      while ((f instanceof Contracted && f.ps === null) || (f instanceof Partial && f.fn instanceof Contracted)) {
         layers.push(f);
         f = f.fn;
       }
-      let cur = params_of(f);
+      let cur = f instanceof Contracted ? f.ps : params_of(f);
       for (let j = layers.length - 1; j >= 0; j--) {
         const layer = layers[j];
         if (layer instanceof Partial) {
@@ -172,10 +175,10 @@
           : cur.map(p => p[0]);
         const n = layer.type.args[0].length;
         const out = [];
-        for (let i = 0; i < n; i++) out.push([i < names.length ? names[i] : `arg${i}`, true]);
-        cur = out;
+        for (let i = 0; i < n; i++) out.push(Object.freeze([i < names.length ? names[i] : `arg${i}`, true]));
+        cur = layer.ps = Object.freeze(out);
       }
-      return cur;
+      return cur.map(p => [p[0], p[1]]);
     }
   }
   Contracted.KIND = Contracted.prototype.KIND = "function";
@@ -490,11 +493,13 @@
   }
 
   class Ctx {
-    /* One top-level check: its label, memoised (value, type) results, forced Lazy types. */
+    /* One top-level check: its label, memoised (value, type) results, forced Lazy types, and a count of the Fn
+       checks made so far (a result that needed one names its position in its contracts: it is never reused). */
     constructor(label) {
       this.label = label;
       this.memo = new Map();          // value -> Map(type -> [value, type, state, result or fault])
       this.forced = new Map();        // Lazy type -> its forced descriptor
+      this.fns = 0;
     }
   }
   Ctx.KIND = Ctx.prototype.KIND = "internal";
@@ -551,6 +556,7 @@
     }
     e = [value, t, BUSY, null];
     memo_set(ctx, value, t, e);
+    const fns = ctx.fns;
     let r;
     try {
       r = yield* _check_body(value, t, ctx, path);
@@ -564,8 +570,14 @@
       }
       throw f;
     }
-    e[2] = DONE;
-    e[3] = r;
+    if (ctx.fns !== fns) {
+      // its result depends on the path (an Fn contract's label), even when it is the value itself (already wrapped
+      // by a contract with this very label): met again elsewhere, it is checked again. Plain data stays linear.
+      memo_del(ctx, value, t);
+    } else {
+      e[2] = DONE;
+      e[3] = r;
+    }
     return r;
   }
 
@@ -625,6 +637,7 @@
         f.mismatch = true;
         throw f;
       }
+      ctx.fns++;
       const label = ctx.label + path_str(path);
       if (value instanceof Contracted && value.label === label && _same_type(value.type, t))
         return value;           // already wrapped by this very contract: wrapping it again checks nothing more
@@ -705,13 +718,33 @@
   }
 
   function _same_type(a, b) {
-    if (a === b) return true;
-    try {
-      return equal(a, b);
-    } catch (f) {
-      if (f instanceof Fault && f.code === "no_equality") return false;
-      throw f;
+    /* Do types a and b check exactly the same thing? Identical, or the same constructor with pairwise-same
+       arguments; a part without equality (a refinement, a Lazy type, a function) is the same only as the very same
+       object. So Fn([P], P) built twice from the same P is the same type. Iterative: types nest to any depth. */
+    const work = [[a, b]];
+    while (work.length) {
+      const [x, y] = work.pop();
+      if (x === y) continue;
+      if (x instanceof Type) {
+        if (!(y instanceof Type) || x.ctor !== y.ctor || x.ctor === "Refine" || x.ctor === "Lazy") return false;
+        work.push([x.args, y.args]);
+      } else if (Array.isArray(x)) {
+        if (!Array.isArray(y) || x.length !== y.length) return false;
+        for (let i = 0; i < x.length; i++) work.push([x[i], y[i]]);
+      } else if (x instanceof Map) {
+        if (!(y instanceof Map) || x.size !== y.size) return false;
+        for (const [k, v] of x) {
+          if (!y.has(k)) return false;
+          work.push([v, y.get(k)]);
+        }
+      } else if (x instanceof Set) {
+        // names: sets of anything else are the same only when identical
+        if (!(y instanceof Set) || ![...x].every(e => typeof e === "string") || !set_eq(x, y)) return false;
+      } else {
+        return false;           // unequal strings, numbers, null, a function or anything else: identity only
+      }
     }
+    return true;
   }
 
   function ref_ok(v, t) {

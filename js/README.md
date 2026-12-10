@@ -40,10 +40,11 @@ easy to carry to the other:
 })();
 ```
 
-Load order: values, core, machine, types, stdlib, plans, encoding, host, runtime, modules, prelude, init. A file
-may destructure at load time only from files earlier in that order; anything later is reached at call time
-(`L.stdlib.LIB`), as the Python code does with its function-level imports. Names stay as in Python (`well_formed`,
-`check_gen`, `TypeCtor`) so a reader can grep both.
+Load order: values, core, machine, types, stdlib, plans, encoding, host, runtime, modules, prelude, init. A file may
+destructure at load time only from files earlier in that order; anything later is reached at call time
+(`L.stdlib.LIB`), as the Python code does with its function-level imports. `L.machine` is the exception: init.js
+replaces it by the API's `machine()` function, so read the machine module's names (`POLL_EVERY`, ...) at load time.
+Names stay as in Python (`well_formed`, `check_gen`, `TypeCtor`) so a reader can grep both.
 
 **Values.**
 

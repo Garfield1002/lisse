@@ -276,33 +276,59 @@ class ReviewFixes(unittest.TestCase):
         self.assertLess(r[1], 3000)
         self.assertEqual(r[2:], [512, 1023])
 
+    # Planning polls on its own, not only before each call to the loader: counted on a second plan of the same
+    # program, when every name is already known (no loader call, so no poll from exists()). free_paths ticks at least
+    # once per node (3 per `a.k`: the get, its chain step, its head) and the trie walk once per trie node.
+    PLAN_N = 30000
+
     def test_planning_polls(self):
-        asked = []
+        from lisse.core import prepare
+        from lisse.machine import POLL_EVERY
+        n, asked = [0], []
 
         def poll():
-            raise Fault("cancelled", "stop")
-        rt = Runtime(poll=poll, modules=lambda n: asked.append(n))
-        self.assertEqual(code(lambda: rt.evaluate(["list"] + [f"n{i}" for i in range(5000)])), "cancelled")
-        self.assertLess(len(asked), 5000)
-        asked.clear()
-        n = [0]
-
-        def poll2():
             n[0] += 1
-        rt = Runtime(poll=poll2, modules=lambda n: asked.append(n))
-        code(lambda: rt.evaluate(chain("a", ["b"] * 5000)))
-        self.assertGreaterEqual(n[0], len(asked))        # at least once per call to the loader
+        rt = Runtime(poll=poll, modules=lambda name: asked.append(name))
+        e = prepare(["list"] + list(range(self.PLAN_N)))            # free_paths only: no free name, no trie
+        rt.modules.plan(e)
+        self.assertEqual(asked, [])
+        self.assertGreaterEqual(n[0], self.PLAN_N // POLL_EVERY - 1)
+        e = prepare(["list"] + [chain("a", [f"k{i}"]) for i in range(self.PLAN_N)])
+        n[0] = 0
+        rt.modules.plan(e)
+        self.assertEqual(len(asked), self.PLAN_N + 1)
+        self.assertGreaterEqual(n[0], len(asked))                  # at least once per call to the loader
+        n[0] = 0
+        rt.modules.plan(e)                                         # no loader call now: free_paths and the trie walk
+        self.assertEqual(len(asked), self.PLAN_N + 1)
+        self.assertGreaterEqual(n[0], (3 * self.PLAN_N + self.PLAN_N) // POLL_EVERY - 1)
 
     @unittest.skipIf(NODE is None, "node is not installed")
     def test_js_planning_polls(self):
         r = js("""
+          const N = %d, res = [];
+          let n = 0;
           const asked = [];
-          const rt = new L.runtime.Runtime(null, {poll: () => { throw new Fault("cancelled", "stop"); },
-                                                  modules: n => { asked.push(n); return null; }});
-          const e = ["list"]; for (let i = 0; i < 5000; i++) e.push("n" + i);
-          return [code(() => rt.evaluate(e)), asked.length];""")
-        self.assertEqual(r[0], "cancelled")
-        self.assertLess(r[1], 5000)
+          const rt = new L.runtime.Runtime(null, {poll: () => { n++; }, modules: k => { asked.push(k); return null; }});
+          const ints = ["list"]; for (let i = 0; i < N; i++) ints.push(i);
+          rt.modules.plan(L.core.prepare(ints));
+          res.push(asked.length, n);
+          const e = ["list"]; for (let i = 0; i < N; i++) e.push(["get", "a", ["quote", "k" + i]]);
+          const p = L.core.prepare(e);
+          n = 0;
+          rt.modules.plan(p);
+          res.push(asked.length, n);
+          n = 0;
+          rt.modules.plan(p);
+          res.push(asked.length, n);
+          return res;""" % self.PLAN_N)
+        every = 1024
+        self.assertEqual(r[0], 0)
+        self.assertGreaterEqual(r[1], self.PLAN_N // every - 1)
+        self.assertEqual(r[2], self.PLAN_N + 1)
+        self.assertGreaterEqual(r[3], r[2])
+        self.assertEqual(r[4], self.PLAN_N + 1)
+        self.assertGreaterEqual(r[5], (3 * self.PLAN_N + self.PLAN_N) // every - 1)
 
     # 3. a path stops at the first key that is no name segment
     def test_paths_stop_at_a_key_that_is_no_name(self):
