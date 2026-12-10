@@ -1,0 +1,28 @@
+// Generic consumers: written once against interfaces, never against a provider. Installing a provider that
+// implements Searchable or Readable extends them; none of them handles permissions.
+
+let searchable = "std.search:Searchable";
+let readable = "std.content:Readable";
+
+// every result of every provider this context may search
+let search = query => do Extension {
+  providers <- interfaces.discover(searchable, {query: query});
+  results <- traverse(providers, p => p.search({query: query}), Extension);
+  <- Extension.pure(flat_map(results, rs => rs))
+};
+
+// the text of a resource, whoever provides it
+let read = r => do Extension {
+  d <- interfaces.resolve(readable, r);
+  <- d.get()
+};
+
+// the first lines of every search result that can be read (a result that can't be read is reported, not hidden)
+let preview = query => do Extension {
+  hits <- search(query);
+  texts <- traverse(hits, h => attempt(read(ref(h.ref.type, h.ref.ref))), Extension);
+  <- Extension.pure(map(zip(hits, texts), p => match p {
+    [h, ok(t)] => {title: h.title, text: t},
+    [h, err(e)] => {title: h.title, error: e.code}
+  }))
+};

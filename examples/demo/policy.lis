@@ -1,0 +1,10 @@
+// The administrator's policy for the agent: files under /shared are readable, writing asks, work mail asks,
+// personal mail is never searched, notes are readable unless private.
+r =>
+  if r.provider == "org.example.mail.personal" then auth.deny
+  else if r.provider == "org.example.mail.work" then auth.ask
+  else if r.action == "content.write" then auth.ask
+  else if r.action == "content.read" then
+    (if all(r.resources, x => starts_with(x.ref, "/shared/") || (x.type == "Note" && not(starts_with(x.ref, "private"))))
+     then auth.allow else auth.deny)
+  else auth.allow
