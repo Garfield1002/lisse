@@ -12,7 +12,7 @@ easy to carry to the other:
 
 | file | mirrors | what |
 |---|---|---|
-| `lisse/values.js` | `lisse/values.py` | Fault, Tagged, Param, Closure, Native, Partial, Plan, kind, describe, numbers (`norm`, `numstr`), `equal`, `dumps`, `loads` |
+| `lisse/values.js` | `lisse/values.py` | Fault, Tagged, Param, Closure, Native, Partial, Extension, kind, describe, numbers (`norm`, `numstr`), `equal`, `dumps`, `loads` |
 | `lisse/core.js` | `lisse/core.py` | `prepare` (validation, key order, Global marking), `free_vars`, `load_program` |
 | `lisse/machine.js` | `lisse/machine.py` | Env, `lookup`, requests (Call, Eval, TailCall, TailEval), Machine (the explicit-stack evaluator) |
 | `lisse/types.js` | `lisse/types.py` | Type, NominalType, Branded, Contracted, TypeCtor, checks and contracts |

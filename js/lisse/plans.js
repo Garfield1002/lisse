@@ -15,7 +15,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NOPAY, NONE, Plan, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
+  const { Fault, Tagged, NOPAY, NONE, Extension, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
   const { Call, TailCall, POLL_EVERY } = L.machine;
   const S = L.stdlib;
   const T = L.types;
@@ -109,7 +109,7 @@
     for (const [k, v] of rec) merged.set(k, v);
     let full = new Map(Array.from(merged.keys()).sort(cp_compare).map(k => [k, merged.get(k)]));
     full = yield new Call(T.CHECK, [full, cmd.input, `${cmd.name}: input`]);
-    return new Plan(["invoke", cmd.name, full]);
+    return new Extension(["invoke", cmd.name, full]);
   }
 
   const INVOKE = new Native("invoke", [["command", true], ["args", true], ["named", true]], _invoke_gen, true);
@@ -119,7 +119,7 @@
   /* {known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
      dynamic is true when a continuation may add more (a flat_map: what it does depends on a result). */
   function* b_effects(plan) {
-    if (!(plan instanceof Plan)) throw new Fault("type", `effects: expected a Plan, got ${describe(plan)}`);
+    if (!(plan instanceof Extension)) throw new Fault("type", `effects: expected an Extension, got ${describe(plan)}`);
     const known = [];
     let dynamic = false;
     const work = [plan];
@@ -142,7 +142,7 @@
     return new Map([["known", known], ["dynamic", dynamic]]);
   }
 
-  lib_set("effects", new Native("effects", [["plan", true]], b_effects, true));
+  lib_set("effects", new Native("effects", [["m", true]], b_effects, true));
 
   // ------------------------------------------------------------------------------------------------------ executor
 
@@ -158,7 +158,7 @@
      command's output type) or throws its fault in. Returns the plan's result. A failure stops the plan at once (no
      rollback, no later effect) unless an `attempt` node encloses it. */
   function* steps(machine, plan) {
-    if (!(plan instanceof Plan)) throw new Fault("type", `execute: expected a Plan, got ${describe(plan)}`);
+    if (!(plan instanceof Extension)) throw new Fault("type", `execute: expected an Extension, got ${describe(plan)}`);
     const stack = [];   // frames: ["map", f] ["bind", f] ["attempt"] ["check", T, label] ["all", plans, i, acc]
     let p = plan, val = null, running = true;
     const poll = machine.poll;
@@ -205,7 +205,7 @@
             val = machine.call(fr[1], [val]);
           } else if (h === "bind") {
             const q = machine.call(fr[1], [val]);
-            if (!(q instanceof Plan)) throw new Fault("context", `a Plan continuation gave ${describe(q)}, not a Plan`);
+            if (!(q instanceof Extension)) throw new Fault("context", `an Extension continuation gave ${describe(q)}, not an Extension`);
             p = q;
             running = true;
           } else if (h === "all") {
@@ -239,7 +239,7 @@
   // ------------------------------------------------------------------------------------------- host boundary codec
 
   const HOST_DEPTH = 256;   // a codec limit on host JSON nesting (fault `limit`), not a language limit
-  const ENCODED = ["$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract", "$plan", "$context",
+  const ENCODED = ["$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract", "$extension", "$context",
     "$namespace", "$ref", "$handle", "$type", "$brand"];
   const _CLAIMS = { Known: ["Known"], Option: ["Option", "Null"], Result: ["Result"] };
 
@@ -280,7 +280,7 @@
       } else if (Array.isArray(x)) c = parts;
       else if (x instanceof Tagged) c = parts.length ? new Tagged(x.tag, parts[0]) : new Tagged(x.tag);
       else if (x instanceof T.Branded) c = new T.Branded(x.type, parts[0]);
-      else if (x instanceof Plan) c = new Plan(parts);
+      else if (x instanceof Extension) c = new Extension(parts);
       memo.set(x, c);
       vals.push(c);
     }
@@ -292,7 +292,7 @@
     if (Array.isArray(x)) return x;
     if (x instanceof Tagged) return x.value !== NOPAY ? [x.value] : [];
     if (x instanceof T.Branded) return [x.value];
-    if (x instanceof Plan) return Array.from(x.node);   // its name, data, sub-plans, lists of plans
+    if (x instanceof Extension) return Array.from(x.node);   // its name, data, sub-plans, lists of plans
     return null;
   }
 

@@ -2,7 +2,7 @@
 
 **A functional language for seamless composition.** Small, embeddable, pure by default: programs compute values,
 and effects are **plans** (descriptions) that the embedding host executes, authorizing every command. Types are
-values, contracts are checked at runtime, computational dictionaries (Option, Result, List, Plan, your own) drive
+values, contracts are checked at runtime, computational dictionaries (Option, Result, List, Extension, your own) drive
 `do` blocks, and every value — closures included — has a portable JSON encoding.
 
 Two implementations agree on one canonical JSON AST: Python (`lisse/`, with the surface parser) and JavaScript
@@ -20,7 +20,7 @@ def read(call):
     return open(call.args["path"]).read()
 
 rt = Runtime(host)
-plan = rt.run('do { t <- files.read({path: "notes.md"}); <- Plan.pure(upper(t)) }')   # performs nothing
+plan = rt.run('do { t <- files.read({path: "notes.md"}); <- Extension.pure(upper(t)) }')   # performs nothing
 rt.inspect(plan)                         # the invocations it shows
 rt.execute(plan, context="alice")        # runs it, every invocation authorized
 rt.encode(plan)                          # portable JSON (spec/values.md)

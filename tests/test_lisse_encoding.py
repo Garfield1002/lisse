@@ -9,7 +9,7 @@ import unittest
 
 import lisse
 from lisse import Fault, MockHost, Runtime
-from lisse.values import Tagged, Plan, Closure
+from lisse.values import Tagged, Extension, Closure
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 NODE = shutil.which("node")
@@ -96,9 +96,9 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(self.rt.call(d, 4), 7)
 
     def test_library_functions_are_named(self):
-        _, e, d = self.trip("[map, Option.flat_map, List, Plan.pure]")
+        _, e, d = self.trip("[map, Option.flat_map, List, Extension.pure]")
         self.assertEqual(e["value"], [{"$lib": "map"}, {"$lib": "Option.flat_map"}, {"$lib": "List"},
-                                      {"$lib": "Plan.pure"}])
+                                      {"$lib": "Extension.pure"}])
 
     def test_recursive_closure(self):
         _, e, d = self.trip("letrec fact = n => if n == 0 then 1 else n * fact(n - 1); fact")
@@ -132,7 +132,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(c.exception.code, "contract")
         for src in ["List<Int>", "{a: Int, b?: Str, ...}", "Result<Int, Str>", "Fn([Int, Str], Bool)",
                     "Tag(\"some\", Int)", "Tag(\"none\")", "[Int, Str]", "Union(Int, Str)", "Any", "Type",
-                    "Option", "refine(Int, x => x > 0)", "Plan<Int>"]:
+                    "Option", "refine(Int, x => x > 0)", "Extension<Int>"]:
             with self.subTest(src=src):
                 self.trip(src)
 
@@ -149,8 +149,8 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(c.exception.code, "contract")
 
     def test_plans(self):
-        _, e, d = self.trip("Plan.pure(1) |> Plan.flat_map(x => Plan.pure(x + 1))")
-        self.assertEqual(e["value"]["$plan"][0], "bind")
+        _, e, d = self.trip("Extension.pure(1) |> Extension.flat_map(x => Extension.pure(x + 1))")
+        self.assertEqual(e["value"]["$extension"][0], "bind")
         self.assertEqual(self.rt.execute(d), 2)
 
     def test_encode_in_lisse(self):
@@ -217,8 +217,8 @@ class Malformed(unittest.TestCase):
             {"$type": ["Record", {"a": "Int"}, {"open": False, "optional": ["b"]}]},
             {"$type": ["Refine", "Int", 1]}, {"$type": ["Ref", "content"]}, {"$type": ["Nominal", "", "Int"]},
             {"$brand": {"type": "Int", "value": 1}},
-            {"$plan": ["nope"]}, {"$plan": ["map", {"$plan": ["pure", 1]}, 1]}, {"$plan": ["attempt", 1]},
-            {"$plan": ["invoke", "c", 1]}, {"$plan": ["all", [1]]},
+            {"$extension": ["nope"]}, {"$extension": ["map", {"$extension": ["pure", 1]}, 1]}, {"$extension": ["attempt", 1]},
+            {"$extension": ["invoke", "c", 1]}, {"$extension": ["all", [1]]},
             "\ud800", {"\ud800": 1}, float("inf"), 2 ** 2000, object(),
         ]
         for v in cases:
@@ -282,7 +282,7 @@ class Deep(unittest.TestCase):
         while type(x) is list:
             x, depth = x[0], depth + 1
         self.assertEqual(depth, n)
-        p = rt.run("reduce(range(20000), Plan.pure(0), (p, i) => p |> Plan.map(x => x + 1))")
+        p = rt.run("reduce(range(20000), Extension.pure(0), (p, i) => p |> Extension.map(x => x + 1))")
         d = rt.decode(rt.encode(p))
         self.assertEqual(rt.execute(d), 20000)
 

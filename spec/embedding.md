@@ -15,7 +15,7 @@ def read(call):                         # call.name, call.args (a copy of plain 
 
 rt = Runtime(host)
 ast = rt.parse('do { t <- files.read({path: "notes.md"}); upper(t) }')    # surface -> canonical AST
-plan = rt.evaluate(ast)                 # pure: a Plan, nothing performed
+plan = rt.evaluate(ast)                 # pure: an Extension, nothing performed
 rt.inspect(plan)                        # {"known": [...], "dynamic": True}
 rt.execute(plan, context={"user": "alice"})            # runs it
 await rt.execute_async(plan, context={"user": "alice"})  # the same, awaiting coroutine handlers

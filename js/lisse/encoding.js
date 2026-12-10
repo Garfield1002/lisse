@@ -16,7 +16,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NOPAY, Closure, Native, Partial, Plan, ABSENT, norm, describe, cp_compare, well_formed } =
+  const { Fault, Tagged, NOPAY, Closure, Native, Partial, Extension, ABSENT, norm, describe, cp_compare, well_formed } =
     L.values;
   const { Global, CoreError, prepare, free_vars, _ident, VERSION } = L.core;
   const { Env, UNINIT, make_closure, POLL_EVERY, Call } = L.machine;
@@ -25,12 +25,12 @@
   const { is_rec, rec_keys, rec_has, rec_get, js_type, lib_get, lib_has, lib_names } = H;
 
   const ENTER = 0, EXIT = 1;
-  const SHARABLE = [Closure, Partial, T.Contracted, Plan];       // values with identity (no equality)
+  const SHARABLE = [Closure, Partial, T.Contracted, Extension];       // values with identity (no equality)
   const MARKERS = ["$record", "$tag", "$shared", "$fn", "$lib", "$host", "$command", "$ref", "$partial", "$contract",
-    "$type", "$brand", "$plan"];
+    "$type", "$brand", "$extension"];
   const PRIMS = new Set(T.PRIMS);
-  const UNARY = ["List", "Map", "Option", "Known", "Plan"];
-  const SHARED_MARKERS = ["$fn", "$partial", "$contract", "$plan", "$type"];   // what an entry of `shared` may be
+  const UNARY = ["List", "Map", "Option", "Known", "Extension"];
+  const SHARED_MARKERS = ["$fn", "$partial", "$contract", "$extension", "$type"];   // what an entry of `shared` may be
   const NOPARTS = Object.freeze({ noparts: true });   // leaf(): "this value has parts" (null is a leaf: null)
 
   function sorted(keys) { return Array.from(keys).sort(cp_compare); }
@@ -138,7 +138,7 @@
       if (x instanceof T.Contracted) return [x.fn, x.type];
       if (x instanceof T.Type) return _type_parts(x);
       if (x instanceof T.Branded) return [x.type, x.value];
-      if (x instanceof Plan) {
+      if (x instanceof Extension) {
         const n = x.node;
         const h = n[0];
         if (h === "pure") return [n[1]];
@@ -199,15 +199,15 @@
         return obj([["$contract", obj([["fn", ps[0]], ["label", well_formed(x.label)], ["type", _desc(ps[1])]])]]);
       if (x instanceof T.Type) return obj([["$type", _type_build(x, ps)]]);
       if (x instanceof T.Branded) return obj([["$brand", obj([["type", _desc(ps[0])], ["value", ps[1]]])]]);
-      if (x instanceof Plan) {
+      if (x instanceof Extension) {
         const n = x.node;
         const h = n[0];
-        if (h === "pure") return obj([["$plan", ["pure", ps[0]]]]);
-        if (h === "invoke") return obj([["$plan", ["invoke", n[1], ps[0]]]]);
-        if (h === "map" || h === "bind") return obj([["$plan", [h, ps[0], ps[1]]]]);
-        if (h === "all") return obj([["$plan", ["all", ps]]]);
-        if (h === "attempt") return obj([["$plan", ["attempt", ps[0]]]]);
-        return obj([["$plan", ["check", _desc(ps[0]), ps[1], well_formed(n[3])]]]);
+        if (h === "pure") return obj([["$extension", ["pure", ps[0]]]]);
+        if (h === "invoke") return obj([["$extension", ["invoke", n[1], ps[0]]]]);
+        if (h === "map" || h === "bind") return obj([["$extension", [h, ps[0], ps[1]]]]);
+        if (h === "all") return obj([["$extension", ["all", ps]]]);
+        if (h === "attempt") return obj([["$extension", ["attempt", ps[0]]]]);
+        return obj([["$extension", ["check", _desc(ps[0]), ps[1], well_formed(n[3])]]]);
       }
       throw new Fault("internal", `can't build ${js_type(x)}`);
     }
@@ -709,38 +709,38 @@
       work.push([ENTER, new Map([["$type", rec_get(v, "type")]]), null]);
     }
 
-    m_plan(x, v, vals, work) {
+    m_extension(x, v, vals, work) {
       const { is_fn } = L.stdlib;
-      this.only(x, ["$plan"], "$plan");
-      _need(Array.isArray(v) && v.length > 0 && typeof v[0] === "string", "a $plan is a node [head, ...]");
+      this.only(x, ["$extension"], "$extension");
+      _need(Array.isArray(v) && v.length > 0 && typeof v[0] === "string", "a $extension is a node [head, ...]");
       const h = v[0], n = v.length;
       const plan = p => {
-        _need(p instanceof Plan, "a plan's part is a plan");
+        _need(p instanceof Extension, "a plan's part is a plan");
         return p;
       };
       if (h === "pure" && n === 2) {
-        this.sub(work, [v[1]], ps => new Plan(["pure", ps[0]]));
+        this.sub(work, [v[1]], ps => new Extension(["pure", ps[0]]));
       } else if (h === "invoke" && n === 3) {
         const name = _str(v[1], "a command name");
         _need(name !== "", "a command name is non-empty");
         this.sub(work, [v[2]], ps => {
           _need(ps[0] instanceof Map, "an invocation's arguments are a record");
-          return new Plan(["invoke", name, ps[0]]);
+          return new Extension(["invoke", name, ps[0]]);
         });
       } else if ((h === "map" || h === "bind") && n === 3) {
         this.sub(work, [v[1], v[2]], ps => {
           _need(is_fn(ps[1]), `a ${h} node's continuation is a function`);
-          return new Plan([h, plan(ps[0]), ps[1]]);
+          return new Extension([h, plan(ps[0]), ps[1]]);
         });
       } else if (h === "all" && n === 2 && Array.isArray(v[1])) {
-        this.sub(work, v[1], ps => new Plan(["all", ps.map(plan)]));
+        this.sub(work, v[1], ps => new Extension(["all", ps.map(plan)]));
       } else if (h === "attempt" && n === 2) {
-        this.sub(work, [v[1]], ps => new Plan(["attempt", plan(ps[0])]));
+        this.sub(work, [v[1]], ps => new Extension(["attempt", plan(ps[0])]));
       } else if (h === "check" && n === 4) {
         const label = _str(v[3], "a check's label");
         this.sub(work, [new Map([["$type", v[1]]]), v[2]], ps => {
           _need(ps[0] instanceof T.Type, "a check node's type is a type");
-          return new Plan(["check", ps[0], plan(ps[1]), label]);
+          return new Extension(["check", ps[0], plan(ps[1]), label]);
         });
       } else {
         throw bad(`a malformed plan node ${_repr(String(h).slice(0, 40))}`);

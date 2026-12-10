@@ -1,0 +1,22 @@
+// watch: observable current values (spec/extension.md §7). A Watch is a host handle, or a description derived from
+// watches (map, zip), built purely. snapshot and next are Extensions giving {value, revision}.
+
+let map = (w, f) => tag("watch_map", {source: w, f: f});
+let zip = (a, b) => tag("watch_zip", {a: a, b: b});
+
+letrec snapshot = w => match w {
+  #watch_map(d) => Extension.map(snapshot(d.source), s => {value: d.f(s.value), revision: s.revision}),
+  #watch_zip(d) => Extension.flat_map(snapshot(d.a), x => Extension.map(snapshot(d.b), y =>
+    {value: [x.value, y.value], revision: {a: x.revision, b: y.revision}})),
+  _ => native.snapshot({watch: w})
+};
+
+// the first state with a revision after `after` (at once if there is one already: no change is missed between a
+// snapshot and the next call). Changes may be coalesced: it gives the latest.
+letrec next = (w, after) => match w {
+  #watch_map(d) => Extension.map(next(d.source, after), s => {value: d.f(s.value), revision: s.revision}),
+  #watch_zip(d) => Extension.flat_map(snapshot(w), s =>
+    if s.revision.a > after.a || s.revision.b > after.b then Extension.pure(s)
+    else Extension.flat_map(native.first_change({a: next(d.a, after.a), b: next(d.b, after.b)}), _ => snapshot(w))),
+  _ => native.next({watch: w, after: after})
+};

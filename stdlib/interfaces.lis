@@ -1,0 +1,12 @@
+// interfaces: semantic contracts over dictionaries of operations (spec/extension.md §4). An interface is a stable
+// identity and a shape (a function from a resource type to the dictionary's record type). Registration is the
+// host's; resolve and discover are Extensions.
+
+let interface = (id, shape) => {id: id, shape: shape};
+
+// the implementation for a reference's resource type, its operations bound to the reference
+let resolve = (i, ref) => native.resolve({interface: i, ref: ref});
+
+// the implementations whose operations this context allows for args (never asks; an actual invocation is still
+// decided again)
+let discover = (i, args = {}) => native.discover({interface: i, args: args});

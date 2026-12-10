@@ -23,14 +23,14 @@ BUILTINS = {
     "lower", "upper", "trim", "split", "join", "contains", "starts_with", "ends_with", "replace", "str",
     "round", "floor", "ceil", "abs", "clamp",
     "sig", "id", "compose", "encode",
-    "Option", "Result", "Known", "List", "Plan",
+    "Option", "Result", "Known", "List", "Extension",
 }
 # a built-in's function parameters, by position (the receiver / piped value is 0): `_` expands there
 FN_PARAMS = {"map": (1,), "filter": (1,), "flat_map": (1,), "sort_by": (1,), "any": (1,), "all": (1,),
              "count": (1,), "group_by": (1,), "find": (1,), "reduce": (2,), "traverse": (1,), "compose": (0, 1)}
 TAG_HELPERS = {"some", "ok", "err", "known", "unknown"}   # name(p) in a pattern is a tag pattern; `none` too
 TYPE_NAMES = {"Type", "Any", "Null", "Bool", "Num", "Int", "Str", "List", "Map", "Option", "Result", "Known", "Fn",
-              "Callable", "Plan", "Ref", "Watch", "Promise", "Stream"}
+              "Extension", "Ref", "Watch", "Promise", "Stream"}
 KEYWORDS = {"let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do", "strict"}
 
 
@@ -865,7 +865,7 @@ class Parser:
         self.i += 1
         ctx = None
         if self.tok.kind == "name" and not self.at("{"):
-            ctx = self.name("a context (Option, Result, Known, List, Plan)")
+            ctx = self.name("a context (Option, Result, Known, List, Extension)")
         elif self.at("("):
             self.i += 1
             ctx = self.expr()
@@ -1132,8 +1132,7 @@ class Parser:
 def _type_ctor(p, t, args):
     name = t.value
     arity = {"Type": 0, "Any": 0, "Null": 0, "Bool": 0, "Num": 0, "Int": 0, "Str": 0, "Stream": 0, "List": 1, "Map": 1,
-             "Option": 1, "Known": 1, "Plan": 1, "Watch": 1, "Promise": 1, "Ref": 1, "Result": 2, "Fn": 2,
-             "Callable": 2}[name]
+             "Option": 1, "Known": 1, "Extension": 1, "Watch": 1, "Promise": 1, "Ref": 1, "Result": 2, "Fn": 2}[name]
     if len(args) > arity:
         p.err(f"{name} takes {arity} type parameter{'s' if arity != 1 else ''}", t)
     args = args + ["Any"] * (arity - len(args))
@@ -1146,8 +1145,6 @@ def _type_ctor(p, t, args):
         return ["Ref", "Any" if a == "Any" else p.err("Ref<...> takes an interface name (Ref<content>) or Any", t)]
     if name == "Fn":
         return ["Fn", [args[0]], args[1]]
-    if name == "Callable":
-        return ["Fn", [args[0]], ["Plan", args[1]]]
     return [name] + args
 
 

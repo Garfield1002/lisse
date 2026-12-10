@@ -1,0 +1,12 @@
+// extension: the Extension computation (spec/extension.md §1). The same operations as the Extension dictionary,
+// lower case, so `do Extension { ... }` and `extension.flat_map(m, f)` are one thing.
+
+let pure = x => Extension.pure(x);
+let map = (m, f) => Extension.map(m, f);
+let flat_map = (m, f) => Extension.flat_map(m, f);
+let sequence = ms => Extension.sequence(ms);
+let restrict = (policy, m) => Extension.restrict(policy, m);
+let sudo = m => Extension.sudo(m);
+
+// m, then k (when m's result doesn't matter)
+let seq = (m, k) => Extension.flat_map(m, _ => k);

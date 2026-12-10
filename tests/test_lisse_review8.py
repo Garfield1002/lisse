@@ -82,7 +82,7 @@ class MutationTest(unittest.TestCase):
         h.command("c.get", "{of: Str}", "Str", lambda call: call.args["of"])
         rt = Runtime(h)
         out = rt.execute(rt.run('let p = c.get({of: "a"}); let t = Option<{a: Int}>; '
-                                'do { _ <- c.put({p: p, t: t}); r <- p; <- Plan.pure([r, conforms(some({a: 1}), t)]) }'))
+                                'do { _ <- c.put({p: p, t: t}); r <- p; <- Extension.pure([r, conforms(some({a: 1}), t)]) }'))
         self.assertEqual(out, ["a", True])
 
     def test_domain_cannot_be_changed_through_a_type(self):             # finding 4
@@ -95,7 +95,7 @@ class MutationTest(unittest.TestCase):
         h.command("c.log", "{t: Any}", "Null", evil)
         rt = Runtime(h)
         out = rt.execute(rt.run('do { _ <- c.log({t: Ref<content>}); '
-                                '<- Plan.pure(conforms(ref("sys:secret", "k"), Ref<content>)) }'))
+                                '<- Extension.pure(conforms(ref("sys:secret", "k"), Ref<content>)) }'))
         self.assertIs(out, False)
 
     def test_results_given_to_the_embedder_are_copies(self):            # finding 7

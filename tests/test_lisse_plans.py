@@ -6,7 +6,7 @@ import unittest
 import lisse
 from lisse import Fault, Host, MockHost, Runtime, allow_all
 from lisse.plans import steps, Invocation
-from lisse.values import Tagged, Plan
+from lisse.values import Tagged, Extension
 
 
 def store_host(log=None, grants=None):
@@ -140,14 +140,14 @@ class ExecutionTest(unittest.TestCase):
     def test_plan_contracts(self):
         h, _ = store_host()
         rt = Runtime(h)
-        good = rt.run('let f = (p: Plan<{content: Str}>) => p; f(content.get({of: "a"}))')
+        good = rt.run('let f = (p: Extension<{content: Str}>) => p; f(content.get({of: "a"}))')
         self.assertEqual(rt.execute(good, "u"), {"content": "hello"})
-        bad = rt.run('let f = (p: Plan<Int>) => p; f(content.get({of: "a"}))')
+        bad = rt.run('let f = (p: Extension<Int>) => p; f(content.get({of: "a"}))')
         with self.assertRaises(Fault) as cm:
             rt.execute(bad, "u")
         self.assertEqual(cm.exception.code, "contract")
         with self.assertRaises(Fault) as cm:
-            rt.run('let f = (p: Plan<Int>) => p; f(3)')
+            rt.run('let f = (p: Extension<Int>) => p; f(3)')
         self.assertEqual(cm.exception.code, "contract")
 
     def test_plans_have_no_equality(self):
@@ -158,23 +158,23 @@ class ExecutionTest(unittest.TestCase):
 
     def test_plan_dictionary(self):
         rt = Runtime()
-        self.assertEqual(rt.execute(rt.run('do Plan { 7 }')), 7)
-        self.assertEqual(rt.execute(rt.run('sequence([], Plan)')), [])
-        self.assertEqual(rt.execute(rt.run('traverse([1, 2, 3], x => Plan.pure(x * 2))')), [2, 4, 6])
-        self.assertEqual(rt.execute(rt.run('apply(Plan.pure(x => x + 1), Plan.pure(41))')), 42)
-        self.assertEqual(rt.execute(rt.run('lift2((a, b) => a - b, Plan.pure(5), Plan.pure(2))')), 3)
+        self.assertEqual(rt.execute(rt.run('do Extension { 7 }')), 7)
+        self.assertEqual(rt.execute(rt.run('sequence([], Extension)')), [])
+        self.assertEqual(rt.execute(rt.run('traverse([1, 2, 3], x => Extension.pure(x * 2))')), [2, 4, 6])
+        self.assertEqual(rt.execute(rt.run('apply(Extension.pure(x => x + 1), Extension.pure(41))')), 42)
+        self.assertEqual(rt.execute(rt.run('lift2((a, b) => a - b, Extension.pure(5), Extension.pure(2))')), 3)
         with self.assertRaises(Fault) as cm:
-            rt.run('Plan.map(Plan.pure(1), 5)')
+            rt.run('Extension.map(Extension.pure(1), 5)')
         self.assertEqual(cm.exception.code, "type")
 
     def test_monad_laws_by_execution(self):
         h, _ = store_host()
         f = 'x => content.get({of: x})'
-        g = 'r => Plan.pure(r.content)'
+        g = 'r => Extension.pure(r.content)'
         pairs = [
-            (f'flat_map(Plan.pure("a"), {f})', f'({f})("a")'),
-            ('flat_map(content.get({of: "b"}), Plan.pure)', 'content.get({of: "b"})'),
-            (f'flat_map(flat_map(Plan.pure("a"), {f}), {g})', f'flat_map(Plan.pure("a"), x => flat_map(({f})(x), {g}))'),
+            (f'flat_map(Extension.pure("a"), {f})', f'({f})("a")'),
+            ('flat_map(content.get({of: "b"}), Extension.pure)', 'content.get({of: "b"})'),
+            (f'flat_map(flat_map(Extension.pure("a"), {f}), {g})', f'flat_map(Extension.pure("a"), x => flat_map(({f})(x), {g}))'),
         ]
         for left, right in pairs:
             with self.subTest(left):
@@ -188,12 +188,12 @@ class ExecutionTest(unittest.TestCase):
     def test_deep_plans_use_no_host_stack(self):
         rt = Runtime()
         # 20k left-nested binds and maps, and a 20k-long chain of dependent steps (Python's stack holds ~1000)
-        left = rt.run('fold_m(range(20000), 0, (acc, x) => Plan.pure(acc + x), Plan)')
+        left = rt.run('fold_m(range(20000), 0, (acc, x) => Extension.pure(acc + x), Extension)')
         self.assertEqual(rt.execute(left), sum(range(20000)))
-        p = rt.run('reduce(range(20000), Plan.pure(0), (p, x) => p |> flat_map(a => Plan.pure(a + 1)))')
+        p = rt.run('reduce(range(20000), Extension.pure(0), (p, x) => p |> flat_map(a => Extension.pure(a + 1)))')
         self.assertEqual(rt.execute(p), 20000)
         self.assertEqual(rt.inspect(p)["dynamic"], True)
-        m = rt.run('reduce(range(20000), Plan.pure(0), (p, x) => p |> map(a => a + 1))')
+        m = rt.run('reduce(range(20000), Extension.pure(0), (p, x) => p |> map(a => a + 1))')
         self.assertEqual(rt.execute(m), 20000)
 
 
@@ -206,7 +206,7 @@ class LimitsTest(unittest.TestCase):
             if n[0] > 50:
                 raise Fault("cancelled", "stop")
         rt = Runtime(poll=poll)
-        plan = Runtime().run('attempt(reduce(range(200000), Plan.pure(0), (p, x) => p |> map(a => a + 1)))')
+        plan = Runtime().run('attempt(reduce(range(200000), Extension.pure(0), (p, x) => p |> map(a => a + 1)))')
         with self.assertRaises(Fault) as cm:
             rt.execute(plan)
         self.assertEqual(cm.exception.code, "cancelled")
@@ -273,7 +273,7 @@ class BoundaryTest(unittest.TestCase):
             return None
         h.command("c", "{xs: List<Int>}", "Null", evil)
         rt = Runtime(h)
-        out = rt.execute(rt.run('let xs = [1, 2]; do { _ <- c({xs: xs}); <- Plan.pure(xs) }'))
+        out = rt.execute(rt.run('let xs = [1, 2]; do { _ <- c({xs: xs}); <- Extension.pure(xs) }'))
         self.assertEqual(out, [1, 2])
 
     def test_handler_exceptions(self):
@@ -312,7 +312,7 @@ class EmbeddingTest(unittest.TestCase):
         rt = Runtime(host=host)
         program = rt.parse('do { text <- files.read({path: "notes.md"}); upper(text) }')
         plan = rt.evaluate(program)
-        self.assertIsInstance(plan, Plan)
+        self.assertIsInstance(plan, Extension)
         self.assertEqual(rt.execute(plan, context={"user": "me"}), "# NOTES")
 
     def test_async_handlers(self):

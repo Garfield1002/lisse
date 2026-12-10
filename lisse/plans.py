@@ -10,7 +10,7 @@ Continuations (`map`, `flat_map`) are pure Lisse functions, run by the machine o
 depth, or any number of dependent steps, never grows Python's stack.
 """
 
-from .values import Fault, Tagged, NONE, Plan, Native, describe, norm, quote, well_formed, equal
+from .values import Fault, Tagged, NONE, Extension, Native, describe, norm, quote, well_formed, equal
 from .machine import Call, TailCall, POLL_EVERY
 from . import stdlib as S
 from . import types as T
@@ -52,7 +52,7 @@ def _invoke_gen(cmd, args, named):
             raise Fault("rebind", f"{quote(k)} is already bound")
     full = dict(sorted({**named, **rec}.items()))
     full = yield Call(T.CHECK, [full, cmd.input, f"{cmd.name}: input"])
-    return Plan(("invoke", cmd.name, full))
+    return Extension(("invoke", cmd.name, full))
 
 
 INVOKE = Native("invoke", [("command", True), ("args", True), ("named", True)], _invoke_gen, True)
@@ -60,12 +60,12 @@ INVOKE = Native("invoke", [("command", True), ("args", True), ("named", True)], 
 
 # ---------------------------------------------------------------------------------------------------- inspection
 
-@S.native("effects", "plan")
+@S.native("effects", "m")
 def b_effects(plan):
     """{known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
     dynamic is true when a continuation may add more (a flat_map: what it does depends on a result)."""
-    if type(plan) is not Plan:
-        raise Fault("type", f"effects: expected a Plan, got {describe(plan)}")
+    if type(plan) is not Extension:
+        raise Fault("type", f"effects: expected an Extension, got {describe(plan)}")
     known, dynamic = [], False
     work, n = [plan], 0
     while work:
@@ -76,8 +76,10 @@ def b_effects(plan):
             yield Call(S._TICK, [])
         if h == "invoke":
             known.append({"cmd": node[1], "args": node[2]})
-        elif h == "map" or h == "attempt":
+        elif h == "map" or h == "attempt" or h == "sudo":
             work.append(node[1])
+        elif h == "restrict":
+            work.append(node[2])
         elif h == "check":
             work.append(node[2])
         elif h == "bind":
@@ -91,92 +93,160 @@ def b_effects(plan):
 # ------------------------------------------------------------------------------------------------------ executor
 
 class Invocation:
-    """What the executor asks its driver to perform: one command invocation (input already checked)."""
-    __slots__ = ("name", "args")
+    """What the executor asks its driver to perform: one invocation (input already checked), in `state` (the
+    restrictions and elevation scopes around it: see extension.py)."""
+    __slots__ = ("name", "args", "state")
 
-    def __init__(self, name, args):
-        self.name, self.args = name, args
+    def __init__(self, name, args, state=None):
+        self.name, self.args, self.state = name, args, state
 
 
-def steps(machine, plan):
-    """Run a plan: yields Invocation requests; the driver sends back each result (already read and checked against
-    the command's output type) or throws its fault in. Returns the plan's result. A failure stops the plan at once
-    (no rollback, no later effect) unless an `attempt` node encloses it."""
-    if type(plan) is not Plan:
-        raise Fault("type", f"execute: expected a Plan, got {describe(plan)}")
-    stack = []          # frames: ("map", f) ("bind", f) ("attempt",) ("check", T, label) ["all", plans, i, acc]
+class Approval:
+    """What the executor asks its driver when it reaches sudo(m): may m run elevated? The driver sends back True or
+    False (anything else is False)."""
+    __slots__ = ("plan", "state")
+
+    def __init__(self, plan, state):
+        self.plan, self.state = plan, state
+
+
+class State:
+    """The part of the execution context a computation itself changes: restrictions (policies pushed by restrict,
+    innermost last) and elevation scopes (pushed by approved sudos). Immutable: restrict and sudo make new ones."""
+    __slots__ = ("restrictions", "scopes")
+
+    def __init__(self, restrictions=(), scopes=()):
+        self.restrictions, self.scopes = restrictions, scopes
+
+    def restrict(self, policy):
+        return State(self.restrictions + (policy,), self.scopes)
+
+    def elevate(self, scope):
+        return State(self.restrictions, self.scopes + (scope,))
+
+    def elevated(self):
+        """True when an approved elevation scope encloses this point and hasn't ended."""
+        return any(sc.active for sc in self.scopes)
+
+
+class Scope:
+    """An approved elevation. Active from approval until its sudo's computation completes, fails or is cancelled;
+    whatever holds it afterwards (a task, a handle, a continuation run later) sees it ended."""
+    __slots__ = ("active", "principal")
+
+    def __init__(self, principal=None):
+        self.active, self.principal = True, principal
+
+    def end(self):
+        self.active = False
+
+
+def steps(machine, plan, state=None):
+    """Run a plan: yields Invocation and Approval requests; the driver sends back each result (an invocation's
+    already read and checked against the command's output type) or throws its fault in. Returns the plan's result.
+    A failure stops the plan at once (no rollback, no later effect) unless an `attempt` node encloses it. Every
+    elevation scope opened here ends when its sudo node is left, however it is left (a result, a fault, the driver
+    closing this generator)."""
+    if type(plan) is not Extension:
+        raise Fault("type", f"execute: expected an Extension, got {describe(plan)}")
+    stack = []          # frames: ("map", f) ("bind", f) ("attempt", state) ("check", T, label) ["all", plans, i, acc]
+    #                             ("ctx", saved_state, scope|None)
+    cur = state if state is not None else State()
     p, val, running = plan, None, True
     poll = machine.poll
-    while True:
-        try:
-            while True:
-                machine.steps += 1          # plan steps and continuation steps share the machine's poll counter
-                if poll is not None and machine.steps % POLL_EVERY == 0:
-                    poll()
-                if running:
-                    node = p.node
-                    h = node[0]
-                    if h == "pure":
-                        val, running = node[1], False
-                    elif h == "invoke":
-                        val = yield Invocation(node[1], node[2])
-                        running = False
-                    elif h == "map" or h == "bind":
-                        stack.append((h, node[2]))
-                        p = node[1]
-                    elif h == "all":
-                        if node[1]:
-                            stack.append(["all", node[1], 1, []])
-                            p = node[1][0]
+    try:
+        while True:
+            try:
+                while True:
+                    machine.steps += 1      # plan steps and continuation steps share the machine's poll counter
+                    if poll is not None and machine.steps % POLL_EVERY == 0:
+                        poll()
+                    if running:
+                        node = p.node
+                        h = node[0]
+                        if h == "pure":
+                            val, running = node[1], False
+                        elif h == "invoke":
+                            val = yield Invocation(node[1], node[2], cur)
+                            running = False
+                        elif h == "map" or h == "bind":
+                            stack.append((h, node[2]))
+                            p = node[1]
+                        elif h == "all":
+                            if node[1]:
+                                stack.append(["all", node[1], 1, []])
+                                p = node[1][0]
+                            else:
+                                val, running = [], False
+                        elif h == "attempt":
+                            stack.append(("attempt", cur))
+                            p = node[1]
+                        elif h == "check":
+                            stack.append(("check", node[1], node[3]))
+                            p = node[2]
+                        elif h == "restrict":
+                            stack.append(("ctx", cur, None))
+                            cur = cur.restrict(node[1])
+                            p = node[2]
+                        elif h == "sudo":
+                            ok = yield Approval(node[1], cur)
+                            if ok is not True:
+                                raise Fault("denied", "elevation (sudo) was not approved")
+                            scope = Scope()
+                            stack.append(("ctx", cur, scope))
+                            cur = cur.elevate(scope)
+                            p = node[1]
                         else:
-                            val, running = [], False
+                            raise Fault("internal", f"unknown plan node {h}")
+                        continue
+                    if not stack:
+                        return val
+                    fr = stack.pop()
+                    h = fr[0]
+                    if h == "map":
+                        val = machine.call(fr[1], [val])
+                    elif h == "bind":
+                        q = machine.call(fr[1], [val])
+                        if type(q) is not Extension:
+                            raise Fault("context", f"an Extension continuation gave {describe(q)}, not an Extension")
+                        p, running = q, True
+                    elif h == "all":
+                        fr[3].append(val)
+                        if fr[2] < len(fr[1]):
+                            p, running = fr[1][fr[2]], True
+                            fr[2] += 1
+                            stack.append(fr)
+                        else:
+                            val = fr[3]
                     elif h == "attempt":
-                        stack.append(("attempt",))
-                        p = node[1]
-                    elif h == "check":
-                        stack.append(("check", node[1], node[3]))
-                        p = node[2]
+                        val = Tagged("ok", val)
+                    elif h == "ctx":
+                        cur = fr[1]
+                        if fr[2] is not None:
+                            fr[2].end()
                     else:
-                        raise Fault("internal", f"unknown plan node {h}")
-                    continue
+                        val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"])
+            except Fault as fault:
+                if fault.fatal:
+                    raise
+                while stack and stack[-1][0] != "attempt":
+                    fr = stack.pop()
+                    if fr[0] == "ctx" and fr[2] is not None:
+                        fr[2].end()
                 if not stack:
-                    return val
-                fr = stack.pop()
-                h = fr[0]
-                if h == "map":
-                    val = machine.call(fr[1], [val])
-                elif h == "bind":
-                    q = machine.call(fr[1], [val])
-                    if type(q) is not Plan:
-                        raise Fault("context", f"a Plan continuation gave {describe(q)}, not a Plan")
-                    p, running = q, True
-                elif h == "all":
-                    fr[3].append(val)
-                    if fr[2] < len(fr[1]):
-                        p, running = fr[1][fr[2]], True
-                        fr[2] += 1
-                        stack.append(fr)
-                    else:
-                        val = fr[3]
-                elif h == "attempt":
-                    val = Tagged("ok", val)
-                else:
-                    val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"])
-        except Fault as fault:
-            if fault.fatal:
-                raise
-            while stack and stack[-1][0] != "attempt":
-                stack.pop()
-            if not stack:
-                raise
-            stack.pop()
-            val, running = Tagged("err", fault.as_record()), False
+                    raise
+                cur = stack.pop()[1]
+                val, running = Tagged("err", fault.as_record()), False
+    finally:
+        for fr in stack:                # however the generator ends: no scope outlives it
+            if fr[0] == "ctx" and fr[2] is not None:
+                fr[2].end()
 
 
 # ------------------------------------------------------------------------------------------- host boundary codec
 
 HOST_DEPTH = 256        # a codec limit on host JSON nesting (fault `limit`), not a language limit
-ENCODED = ("$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract", "$plan", "$context", "$namespace",
+ENCODED = ("$tag", "$record", "$fn", "$builtin", "$cmd", "$partial", "$contract", "$extension", "$context", "$namespace",
            "$ref", "$handle", "$type", "$brand")
 _CLAIMS = {"Known": ("Known",), "Option": ("Option", "Null"), "Result": ("Result",)}
 
@@ -220,8 +290,8 @@ def to_host(v, poll=None):
             c = Tagged(x.tag, parts[0]) if parts else Tagged(x.tag)
         elif t is T.Branded:
             c = T.Branded(x.type, parts[0])
-        elif t is Plan:
-            c = Plan(tuple(parts))
+        elif t is Extension:
+            c = Extension(tuple(parts))
         memo[id(x)] = c
         vals.append(c)
     return vals[0]
@@ -236,7 +306,7 @@ def _parts(x, t):
         return [x.value] if x.has_value else []
     if t is T.Branded:
         return [x.value]
-    if t is Plan:
+    if t is Extension:
         return list(x.node)          # its name, data, sub-plans, lists of plans; functions and types pass through
     return None
 
@@ -529,4 +599,4 @@ def _legacy(j, key):
     return type(j) is dict and len(j) == 1 and key in j
 
 
-__all__ = ["Command", "INVOKE", "steps", "Invocation", "from_host", "to_host"]
+__all__ = ["Command", "INVOKE", "steps", "Invocation", "Approval", "State", "Scope", "from_host", "to_host"]

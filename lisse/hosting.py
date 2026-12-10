@@ -1,0 +1,921 @@
+"""The hosting API for the extension library (spec/extension.md): what `Runtime` does with providers, contexts,
+interfaces, live handles and the standard operations. Mixed into Runtime (runtime.py).
+
+    rt = Runtime()
+    rt.register(files)                                   # administrative
+    ctx = rt.create_context("agent", policy, approve=ask_the_user)
+    m = rt.run('files.read({of: ref("File", "/notes/a.md")})')
+    rt.execute(m, context=ctx)                           # every protected invocation decided by ctx
+"""
+
+import asyncio
+import inspect
+import os
+import urllib.parse
+
+from .values import Fault, Tagged, NONE, Extension, Partial, Native, describe, quote, well_formed
+from . import types as T
+from . import stdlib as S
+from .plans import Command, Invocation, Approval, State, steps, from_host, to_host, _Reader
+from .extension import (Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader,
+                        Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect)
+
+STD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
+STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream")
+
+
+# --------------------------------------------------------------------------------------- standard operations
+
+class StdOp:
+    """An operation the runtime performs itself (trusted): handler(runtime, execution, state, args) -> a Lisse value
+    or a coroutine giving one. Visible to Lisse only through the standard modules' `native` records."""
+    __slots__ = ("command", "handler")
+
+    def __init__(self, command, handler):
+        self.command, self.handler = command, handler
+
+
+STD_OPS = {}
+_STD_DECL = []
+
+
+def _std(name, input_):
+    def reg(fn):
+        _STD_DECL.append((name, input_, fn))
+        return fn
+    return reg
+
+
+def _std_ops():
+    """Build the standard operations' commands (once: their types are parsed, which needs the whole library)."""
+    if not STD_OPS:
+        from .host import read_type
+        for name, input_, fn in _STD_DECL:
+            STD_OPS[name] = StdOp(Command(name, read_type(input_, name), T.ANY), fn)
+    return STD_OPS
+
+
+class _State(Handle):
+    DESCRIBE = "State"
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _handle(v, cls, what):
+    if not isinstance(v, cls):
+        raise Fault("type", f"{what}: expected a {cls.DESCRIBE}, got {describe(v)}")
+    return v
+
+
+@_std("std.state", "{initial: Any}")
+def _op_state(rt, ex, st, a):
+    return ex.own(_State(a["initial"]))
+
+
+@_std("std.get", "{state: Any}")
+def _op_get(rt, ex, st, a):
+    return _handle(a["state"], _State, "get").value
+
+
+@_std("std.put", "{state: Any, value: Any}")
+def _op_put(rt, ex, st, a):
+    _handle(a["state"], _State, "put").value = a["value"]
+    return None
+
+
+@_std("interfaces.resolve", "{interface: Any, ref: Any}")
+def _op_resolve(rt, ex, st, a):
+    from .host import RefValue
+    iface = _iface_id(a["interface"])
+    ref = a["ref"]
+    if not isinstance(ref, RefValue):
+        raise Fault("type", f"interfaces.resolve: expected a Ref, got {describe(ref)}")
+    found = rt.registry.find(iface, ref.type)
+    if found is None:
+        raise Fault("no_implementation", f"nothing implements {iface} for {ref.type}")
+    provider, ops = found
+    out = {}
+    for k, opname in sorted(ops.items()):
+        op = rt.ops[opname]
+        if op.command is None:          # a composite operation: a Lisse function, given the reference first
+            out[k] = _bind_first(rt, op.handler, ref)
+        elif op.targets:
+            out[k] = Partial(op.command, {op.targets[0]: ref})
+        else:
+            out[k] = op.command
+    return out
+
+
+def _bind_first(rt, fn, ref):
+    return rt.machine.call(rt._std_env["extension"]["_bind1"], [fn, ref])
+
+
+@_std("interfaces.discover", "{interface: Any, args: Any}")
+def _op_discover(rt, ex, st, a):
+    iface = _iface_id(a["interface"])
+    args = a["args"]
+    if type(args) is not dict:
+        raise Fault("type", f"interfaces.discover: the arguments are a record, got {describe(args)}")
+    out = []
+    for rtype, provider, ops in rt.registry.all_of(iface):
+        ok = True
+        for k, opname in sorted(ops.items()):
+            op = rt.ops[opname]
+            if op.command is None:
+                continue                # composite: decided invocation by invocation
+            try:
+                full = rt.machine.call(T.CHECK, [args, op.command.input, f"{op.name}: input"])
+                full, resources = rt._targets(op, full)
+            except Fault as f:
+                if f.fatal:
+                    raise
+                ok = False              # not applicable to these arguments
+                break
+            if rt._decide(ex, st, op, full, resources) != "allow":
+                ok = False
+                break
+        if ok:
+            out.append({k: rt.ops[n].command if rt.ops[n].command is not None else rt.ops[n].handler
+                        for k, n in sorted(ops.items())})
+    return out
+
+
+def _iface_id(i):
+    if type(i) is str and i:
+        return i
+    if type(i) is dict and type(i.get("id")) is str and i["id"]:
+        return i["id"]
+    raise Fault("type", f"an interface is its id or a record {{id, shape}}, got {describe(i)}")
+
+
+# streams ----------------------------------------------------------------------------------------------------
+
+def _live_stream(v, what):
+    h = _handle(v, StreamHandle, what)
+    if h.closed:
+        raise Fault("closed", f"{what}: the stream is closed")
+    return h
+
+
+def _reauthorize(rt, h, what):
+    """A live handle is used: decide again under its context's current policy and its scopes now (revocation and
+    ended elevation stop it)."""
+    if h.auth is None:
+        return
+    au = h.auth
+    d = rt._decide(au.context, au.state, au.op, au.args[0], au.args[1])
+    if d != "allow":
+        raise Fault("denied", f"{what}: no longer allowed ({'elevation ended' if d == 'ask' else 'revoked'})")
+
+
+def _item_in(rt, x):
+    if isinstance(x, (bytes, bytearray)):
+        return Bytes(x)
+    if isinstance(x, (Bytes, Handle)):
+        return x
+    return from_host(rt.machine, x, T.ANY, "stream item")
+
+
+def _item_out(x):
+    return x.data if isinstance(x, Bytes) else to_host(x)
+
+
+@_std("stream.read", "{stream: Any}")
+def _op_read(rt, ex, st, a):
+    h = _live_stream(a["stream"], "read")
+    _reauthorize(rt, h, "read")
+    r = h.end.read()
+    if inspect.isawaitable(r):
+        async def fin():
+            return _read_result(rt, await r)
+        return fin()
+    return _read_result(rt, r)
+
+
+def _read_result(rt, x):
+    return NONE if x is END else Tagged("some", _item_in(rt, x))
+
+
+@_std("stream.write", "{stream: Any, item: Any}")
+def _op_write(rt, ex, st, a):
+    h = _live_stream(a["stream"], "write")
+    _reauthorize(rt, h, "write")
+    r = h.end.write(_item_out(a["item"]))
+    if inspect.isawaitable(r):
+        async def fin():
+            await r
+        return fin()
+    return None
+
+
+@_std("stream.close", "{stream: Any}")
+def _op_close(rt, ex, st, a):
+    h = _handle(a["stream"], StreamHandle, "close")
+    if h.closed:
+        return None
+    h.closed = True
+    r = h.end.close()
+    if inspect.isawaitable(r):
+        async def fin():
+            await r
+        return fin()
+    return None
+
+
+@_std("stream.pipe", "{source: Any, sink: Any}")
+def _op_pipe(rt, ex, st, a):
+    """Native copy between two host streams: items go from reader to writer without becoming Lisse values. Each
+    item is still authorized (revocation stops the copy). Closes both ends; gives the item count."""
+    src, dst = _live_stream(a["source"], "copy"), _live_stream(a["sink"], "copy")
+
+    def done(n):
+        src.closed = dst.closed = True
+        rs = [src.end.close(), dst.end.close()]
+        return n, [r for r in rs if inspect.isawaitable(r)]
+    if _is_async(src.end.read) or _is_async(dst.end.write):
+        async def run():
+            n = 0
+            while True:
+                _reauthorize(rt, src, "copy")
+                _reauthorize(rt, dst, "copy")
+                x = src.end.read()
+                if inspect.isawaitable(x):
+                    x = await x
+                if x is END:
+                    break
+                w = dst.end.write(x)
+                if inspect.isawaitable(w):
+                    await w
+                n += 1
+            n, pend = done(n)
+            for p in pend:
+                await p
+            return n
+        return run()
+    n = 0
+    while True:
+        _reauthorize(rt, src, "copy")
+        _reauthorize(rt, dst, "copy")
+        if rt.poll is not None:
+            rt.poll()
+        x = src.end.read()
+        if x is END:
+            break
+        dst.end.write(x)
+        n += 1
+    n, pend = done(n)
+    for p in pend:
+        p.close()
+    return n
+
+
+def _is_async(f):
+    return inspect.iscoroutinefunction(f)
+
+
+# watches -----------------------------------------------------------------------------------------------------
+
+def _state_of(rt, w, what):
+    _reauthorize(rt, w, what)
+    return {"revision": w.cell.revision, "value": from_host(rt.machine, w.cell.value, T.ANY, what)}
+
+
+@_std("watch.snapshot", "{watch: Any}")
+def _op_snapshot(rt, ex, st, a):
+    return _state_of(rt, _handle(a["watch"], Watch, "watch.snapshot"), "watch.snapshot")
+
+
+@_std("watch.next", "{watch: Any, after: Int}")
+def _op_next(rt, ex, st, a):
+    w = _handle(a["watch"], Watch, "watch.next")
+    _reauthorize(rt, w, "watch.next")
+    if w.cell.revision > a["after"]:
+        return _state_of(rt, w, "watch.next")
+    if not ex.is_async:
+        raise Fault("unsupported", "watch.next would wait: it needs an asynchronous execution (execute_async)")
+
+    async def wait():
+        await w.cell.changed(a["after"])
+        return _state_of(rt, w, "watch.next")      # decided again at delivery: revocation stops buffered changes
+    return wait()
+
+
+@_std("watch.first_change", "{a: Any, b: Any}")
+def _op_first_change(rt, ex, st, a):
+    """Run two Extensions concurrently; the first to finish wins, the other is cancelled."""
+    _need_async(ex, "watch.next on a zip")
+
+    async def run():
+        pa, pb = rt._spawn(ex, a["a"], st), rt._spawn(ex, a["b"], st)
+        try:
+            await asyncio.wait([pa.task, pb.task], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for p in (pa, pb):
+                p.task.cancel()
+        return None
+    return run()
+
+
+# async ---------------------------------------------------------------------------------------------------------
+
+def _need_async(ex, what):
+    if not ex.is_async:
+        raise Fault("unsupported", f"{what} needs an asynchronous execution (execute_async)")
+
+
+@_std("async.spawn", "{computation: Any}")
+def _op_spawn(rt, ex, st, a):
+    _need_async(ex, "async.spawn")
+    if type(a["computation"]) is not Extension:
+        raise Fault("type", f"async.spawn: expected an Extension, got {describe(a['computation'])}")
+    p = rt._spawn(ex, a["computation"], st)
+    return {"cancel": Partial(STD_OPS["async.cancel"].command, {"promise": p}), "promise": p}
+
+
+@_std("async.await", "{promise: Any}")
+def _op_await(rt, ex, st, a):
+    p = _handle(a["promise"], Promise, "async.await")
+    _need_async(ex, "async.await")
+
+    async def run():
+        if p.outcome is None:
+            await asyncio.wait([p.task])
+        return _outcome(p)
+    return run()
+
+
+def _outcome(p):
+    o = p.outcome
+    if o is None or o[0] == "cancelled":
+        raise Fault("task_cancelled", "the task was cancelled")
+    if o[0] == "err":
+        raise o[1]
+    return o[1]
+
+
+@_std("async.poll", "{promise: Any}")
+def _op_poll(rt, ex, st, a):
+    p = _handle(a["promise"], Promise, "async.poll")
+    o = p.outcome
+    if o is None:
+        return Tagged("pending")
+    if o[0] == "ok":
+        return Tagged("ok", o[1])
+    if o[0] == "err":
+        return Tagged("err", o[1].as_record())
+    return Tagged("cancelled")
+
+
+@_std("async.cancel", "{promise: Any}")
+def _op_cancel(rt, ex, st, a):
+    p = _handle(a["promise"], Promise, "async.cancel")
+    if p.outcome is None:
+        p.settle(("cancelled",))
+        if p.task is not None:
+            p.task.cancel()
+    return None
+
+
+@_std("async.await_any", "{promises: List<Any>}")
+def _op_await_any(rt, ex, st, a):
+    ps = [_handle(p, Promise, "async.race") for p in a["promises"]]
+    if not ps:
+        raise Fault("arg", "async.race: no computations")
+    _need_async(ex, "async.race")
+
+    async def run():
+        while not any(p.outcome is not None for p in ps):
+            await asyncio.wait([p.task for p in ps], return_when=asyncio.FIRST_COMPLETED)
+        return next(i for i, p in enumerate(ps) if p.outcome is not None)
+    return run()
+
+
+@_std("async.sleep", "{seconds: Num}")
+def _op_sleep(rt, ex, st, a):
+    _need_async(ex, "async.sleep")
+    if a["seconds"] < 0:
+        raise Fault("arg", "async.sleep: seconds can't be negative")
+    return asyncio.sleep(a["seconds"])
+
+
+@_std("async.fail", "{error: Any}")
+def _op_fail(rt, ex, st, a):
+    e = a["error"]
+    if type(e) is dict and type(e.get("code")) is str and e["code"]:
+        raise Fault(e["code"], e.get("message") if type(e.get("message")) is str else "")
+    raise Fault("failed", "a task failed")
+
+
+@_std("async.timeout", "{seconds: Num}")
+def _op_timeout(rt, ex, st, a):
+    raise Fault("timeout", f"the computation took more than {a['seconds']} s")
+
+
+# --------------------------------------------------------------------------------------------- pure natives
+
+def _p_len(b):
+    return len(_bytes(b, "bytes.len").data)
+
+
+def _bytes(b, what):
+    if not isinstance(b, Bytes):
+        raise Fault("type", f"{what}: expected Bytes, got {describe(b)}")
+    return b
+
+
+def _p_text(b):
+    try:
+        return _bytes(b, "bytes.text").data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fault("arg", "bytes.text: not UTF-8") from None
+
+
+def _p_from_text(s):
+    if type(s) is not str:
+        raise Fault("type", f"bytes.from_text: expected a Str, got {describe(s)}")
+    return Bytes(s.encode("utf-8", "surrogatepass"))
+
+
+def _p_concat(bs):
+    if type(bs) is not list:
+        raise Fault("type", f"bytes.concat: expected a list of Bytes, got {describe(bs)}")
+    return Bytes(b"".join(_bytes(b, "bytes.concat").data for b in bs))
+
+
+def _p_uri(text):
+    """A URI's parts (pure): {scheme, authority, path, query, fragment}, or err(message). Naming isn't existence,
+    validity or authority."""
+    if type(text) is not str:
+        raise Fault("type", f"resource.uri: expected a Str, got {describe(text)}")
+    try:
+        u = urllib.parse.urlsplit(text)
+    except ValueError as ex:
+        return Tagged("err", str(ex))
+    if not u.scheme:
+        return Tagged("err", "a URI needs a scheme (scheme://authority/path)")
+    return Tagged("ok", {"authority": u.netloc, "fragment": u.fragment, "path": urllib.parse.unquote(u.path),
+                         "query": u.query, "scheme": u.scheme.lower()})
+
+
+def _natives():
+    from .host import REF
+    n = lambda name, params, fn: Native(name, [(p, True) for p in params.split()], fn, False)
+    out = {ns: {} for ns in STD_NAMESPACES}
+    out["bytes"] = {"len": n("bytes.len", "b", _p_len), "text": n("bytes.text", "b", _p_text),
+                    "from_text": n("bytes.from_text", "s", _p_from_text), "concat": n("bytes.concat", "bs", _p_concat)}
+    out["resource"] = {"uri": n("resource.uri", "text", _p_uri), "ref": REF}
+    return out
+
+
+# --------------------------------------------------------------------------------------------- the std env
+
+_STD_CACHE = {}
+
+
+def std_env():
+    """The standard extension namespaces (Lisse records): natives, plus the modules in stdlib/*.lis, evaluated once
+    per process (their values are immutable and hold no runtime)."""
+    if "env" in _STD_CACHE:
+        return _STD_CACHE["env"]
+    import lisse
+    from .desugar import parse_module
+    from .core import prepare
+    from .machine import Env
+    natives = _natives()
+    _std_ops()
+    prim = {}                                   # per namespace: its std operations (the `native` record)
+    for name, op in STD_OPS.items():
+        ns, local = name.split(".", 1)
+        prim.setdefault({"std": "stream"}.get(ns, ns), {})[local] = op.command
+    prim["stream"].update({k: STD_OPS["std." + k].command for k in ("state", "get", "put")})
+    prim.setdefault("watch", {})["first_change"] = STD_OPS["watch.first_change"].command
+    env = {}
+    for ns in STD_NAMESPACES:
+        record = dict(natives.get(ns, {}))
+        path = os.path.join(STD_DIR, ns + ".lis")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                e = prepare(parse_module(fh.read()))
+            m = lisse.machine(env)
+            mod = m.run(e, Env({"native": prim.get(ns, {})}, m.globals, top=True))
+            record.update(mod)
+        env[ns] = record
+    env["extension"]["_bind1"] = lisse.machine(env).run(prepare(lisse.parse("(f, x) => () => f(x)")))
+    _STD_CACHE["env"] = env
+    return env
+
+
+# -------------------------------------------------------------------------------------------- the mixin
+
+class Hosting:
+    """Providers, contexts and execution with policies. Runtime.__init__ calls _hosting_init."""
+
+    def _hosting_init(self, host):
+        self.providers, self.ops, self.registry, self.rtypes = {}, {}, Registry(), {}
+        self._own_host = host is None
+        self._std_env = std_env()
+
+    # ----------------------------------------------------------------------------------- administration
+    def register(self, provider):
+        """Install a provider (trusted, administrative): its operations appear in its namespace, its resource types
+        join the domain, its implementations join the registry. Registering resets loaded modules."""
+        from .host import Host, allow_all
+        if not isinstance(provider, Provider) and not hasattr(provider, "manifest"):
+            raise TypeError("register takes a lisse.Provider (or a process provider)")
+        if not self._own_host:
+            raise TypeError("this runtime was made with its own Host: providers need Runtime() without one")
+        if provider.id in self.providers:
+            raise ValueError(f"provider {provider.id!r} is already registered")
+        if provider.namespace in STD_NAMESPACES:
+            raise ValueError(f"provider {provider.id!r}: {provider.namespace!r} is a standard namespace")
+        for p in self.providers.values():
+            if p.namespace == provider.namespace:
+                raise ValueError(f"providers {p.id!r} and {provider.id!r} both use the namespace {p.namespace!r}")
+        for rt in provider.resource_types:
+            if rt in self.rtypes:
+                raise ValueError(f"resource type {rt!r} is already defined by {self.rtypes[rt][0]}")
+        self.providers[provider.id] = provider
+        try:
+            self._rebuild()
+        except Exception:
+            del self.providers[provider.id]
+            self._rebuild()
+            raise
+
+    def prefer(self, interface, resource_type, provider_id):
+        """Where several providers implement interface for resource_type: use this one (administrative)."""
+        self.registry.prefer[(interface, resource_type)] = provider_id
+
+    def create_context(self, principal, policy, approve=None):
+        """An execution context (administrative): principal (a str), policy (a Lisse function or a Python callable:
+        request -> allow | ask | deny; Lisse source text is evaluated here), approve(request) -> bool asked when a
+        computation reaches sudo (None: elevation is never approved)."""
+        if isinstance(policy, str):
+            policy = self.run(policy)
+        return Context(self, principal, policy, approve)
+
+    def _rebuild(self):
+        from .host import Host, allow_all
+        domain = {}
+        for p in self.providers.values():
+            for rt, info in p.resource_types.items():
+                domain[rt] = sorted(set(info["interfaces"]) | {rt})
+        for p in self.providers.values():
+            for rtype, iface, _ in p.implementations:
+                if rtype in domain:
+                    domain[rtype] = sorted(set(domain[rtype]) | {iface})
+        host = Host(authorize=allow_all, domain=domain or None)
+        ops, rtypes, registry = {}, {}, Registry()
+        registry.prefer = self.registry.prefer
+        pure_env = {}
+        for p in sorted(self.providers.values(), key=lambda p: p.id):
+            for rt, info in p.resource_types.items():
+                rtypes[rt] = (p.id, info["canonicalize"])
+            for n, e in sorted(p.effects.items()):
+                full = f"{p.namespace}.{n}"
+                host.command(full, e["input"], e["output"], handler=_never)
+                ops[full] = Operation(full, p.id, e["action"], e["targets"], e["domain"], e["handler"],
+                                      host.command_named(full), p.version, e["doc"], local=n)
+            for n, e in sorted(p.pures.items()):
+                pure_env.setdefault(p.namespace, {})[n] = _pure_native(f"{p.namespace}.{n}", e, host)
+        self.host, self.ops, self.rtypes, self.registry = host, ops, rtypes, registry
+        self._env = host.values()
+        for ns, fns in pure_env.items():
+            self._env.setdefault(ns, {}).update(fns)
+        for ns, rec in self._std_env.items():
+            if ns in self._env:
+                raise ValueError(f"{ns!r} is a standard namespace")
+            self._env[ns] = rec
+        import lisse
+        from .modules import Modules
+        self.machine = lisse.machine(self._env, self.poll)
+        if self.modules is not None:
+            self.modules = Modules(self.modules.loader, self._reserved, self._eval_module)
+        for p in sorted(self.providers.values(), key=lambda p: p.id):     # composites see the whole environment
+            for n, src in sorted(getattr(p, "composites", {}).items()):
+                full = f"{p.namespace}.{n}"
+                fn = self.run(src)
+                self._env[p.namespace][n] = fn
+                ops[full] = Operation(full, p.id, full, (), False, fn, None, p.version, "", local=n)
+        for p in sorted(self.providers.values(), key=lambda p: p.id):
+            for rtype, iface, opmap in p.implementations:
+                resolved = {}
+                for k, local in opmap.items():
+                    full = f"{p.namespace}.{local}"
+                    if full not in ops:
+                        raise ValueError(f"{p.id}: implements {iface} with {local!r}, which it doesn't declare")
+                    resolved[k] = full
+                registry.add(iface, rtype, p.id, resolved)
+
+    # ----------------------------------------------------------------------------------------- deciding
+    def _canonical(self, ref):
+        """A reference's validated identity: its type must be a known resource type, its id what that type's
+        provider says is canonical. Anything else is refused (fault denied: fail closed)."""
+        from .host import RefValue
+        entry = self.rtypes.get(ref.type)
+        if entry is None:
+            raise Fault("denied", f"{quote(ref.type)} is not a resource type of this host")
+        canon = entry[1]
+        if canon is None:
+            return ref
+        try:
+            out = canon(ref.ref)
+        except Exception as ex:
+            raise Fault("denied", f"the reference {quote(ref.ref)} isn't a valid {ref.type}: {ex}") from None
+        if type(out) is not str:
+            raise Fault("denied", f"the reference {quote(ref.ref)} has no canonical {ref.type}")
+        return RefValue(ref.type, well_formed(out))
+
+    def _targets(self, op, args):
+        """args with the operation's target references replaced by their canonical identities, and those identities
+        (what a policy sees and the handler receives)."""
+        from .host import RefValue
+        if not op.targets:
+            return args, []
+        args = dict(args)
+        out = []
+        for t in op.targets:
+            v = args.get(t)
+            if not isinstance(v, RefValue):
+                raise Fault("type", f"{op.name}: {t} names the resource it acts on: a Ref, got {describe(v)}")
+            v = self._canonical(v)
+            args[t] = v
+            out.append(v)
+        return args, out
+
+    def _decide(self, ex, state, op, args, resources, action=None):
+        """allow | ask | deny for one actual invocation: every policy of the context and every restriction around it,
+        intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope."""
+        ctx = ex.context if isinstance(ex, Execution) else ex
+        policies = ([ctx.policy] if isinstance(ctx, Context) else []) + list(state.restrictions if state else ())
+        if not policies:
+            return "allow"
+        elevated = bool(state and state.elevated())
+        principal = ctx.principal if isinstance(ctx, Context) else (ctx if type(ctx) is str else None)
+        request = {"action": action or op.action, "args": args, "elevated": elevated, "operation": op.name,
+                   "principal": principal, "provider": op.provider, "resources": list(resources)}
+        d = "allow"
+        for p in policies:
+            d = intersect(d, evaluate_policy(self.machine, p, request))
+            if d == "deny":
+                return d
+        if d == "ask" and elevated:
+            return "allow"
+        return d
+
+    # ---------------------------------------------------------------------------------------- execution
+    def execute(self, plan, context=None, max_effects=None):
+        """Run an Extension for `context` (a Context from create_context, or, for a plain Host, any value passed to
+        its authorize). Returns its result or raises the Fault that stopped it. Asynchronous operations and handlers
+        need execute_async."""
+        ex = self._execution(context, max_effects, False)
+        try:
+            return to_host(self._drive_sync(steps(self.machine, plan), ex), self.poll)
+        finally:
+            self._end(ex)
+
+    async def execute_async(self, plan, context=None, max_effects=None):
+        """execute, awaiting asynchronous handlers and operations (tasks spawned by the computation run concurrently;
+        all of them end with the execution)."""
+        ex = self._execution(context, max_effects, True)
+        try:
+            return to_host(await self._drive_async(steps(self.machine, plan), ex), self.poll)
+        finally:
+            self._end(ex)
+            pending = [p.task for p in ex.tasks if p.task is not None and not p.task.done()]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    def _execution(self, context, max_effects, is_async):
+        from .runtime import _limit
+        if context is not None and isinstance(context, Context) and context._runtime is not self:
+            raise TypeError("this context belongs to another runtime")
+        ex = Execution(context, _limit(max_effects))
+        ex.is_async = is_async
+        return ex
+
+    def _end(self, ex):
+        ex.done = True
+        for p in ex.tasks:
+            if p.outcome is None:
+                p.settle(("cancelled",))
+            if p.task is not None and not p.task.done():
+                p.task.cancel()
+        for h in ex.handles:
+            if isinstance(h, StreamHandle) and not h.closed:
+                h.closed = True
+                try:
+                    r = h.end.close()
+                    if inspect.isawaitable(r) and hasattr(r, "close"):
+                        r.close()
+                except Exception:
+                    pass
+
+    def _spawn(self, ex, m, state):
+        p = Promise(ex)
+        ex.tasks.append(p)
+
+        async def run():
+            try:
+                v = await self._drive_async(steps(self.machine, m, state), ex)
+                p.settle(("ok", v))
+            except Fault as f:
+                p.settle(("err", f))
+            except asyncio.CancelledError:
+                p.settle(("cancelled",))
+        p.task = asyncio.get_running_loop().create_task(run())
+        return p
+
+    def _drive_sync(self, gen, ex):
+        from .runtime import _advance, _Done, _internal
+        send = throw = None
+        while True:
+            req = _advance(gen, send, throw)
+            if isinstance(req, _Done):
+                return req.value
+            send = throw = None
+            try:
+                try:
+                    if isinstance(req, Approval):
+                        r = self._approve(req, ex)
+                    else:
+                        r = self._request(req, ex)
+                    if inspect.isawaitable(r):
+                        if hasattr(r, "close"):
+                            r.close()
+                        raise Fault("unsupported", f"{getattr(req, 'name', 'sudo')} is asynchronous: use "
+                                    "execute_async")
+                    send = r
+                except Fault:
+                    raise
+                except Exception as e:
+                    raise _internal(e) from e
+            except Fault as f:
+                throw = f
+
+    async def _drive_async(self, gen, ex):
+        from .runtime import _advance, _Done, _internal
+        send = throw = None
+        try:
+            while True:
+                req = _advance(gen, send, throw)
+                if isinstance(req, _Done):
+                    return req.value
+                send = throw = None
+                try:
+                    try:
+                        if isinstance(req, Approval):
+                            r = self._approve(req, ex)
+                        else:
+                            r = self._request(req, ex)
+                        if inspect.isawaitable(r):
+                            r = await r
+                        send = r
+                    except Fault:
+                        raise
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        raise _internal(e) from e
+                except Fault as f:
+                    throw = f
+        finally:
+            gen.close()
+
+    def _approve(self, req, ex):
+        ctx = ex.context
+        if not isinstance(ctx, Context) or ctx.approve is None:
+            return False
+        try:
+            effects = to_host(self.machine.call(S.LIB["effects"], [req.plan]), self.poll)
+        except Fault as f:
+            if f.fatal:
+                raise
+            effects = {"known": [], "dynamic": True}
+        request = {"principal": ctx.principal, "operation": "sudo", "effects": effects}
+        try:
+            r = ctx.approve(request)
+        except Exception:
+            return False
+        if inspect.isawaitable(r):
+            async def fin():
+                try:
+                    return (await r) is True
+                except Exception:
+                    return False
+            return fin()
+        return r is True
+
+    def _request(self, req, ex):
+        """One invocation: budget, poll, then a standard operation, a provider's operation (decided by the context)
+        or a plain Host's command. Returns the result or a coroutine giving it."""
+        from .runtime import host_fault
+        from .host import HostCall
+        if ex.done:
+            raise Fault("cancelled", "the execution has ended")
+        ex.count += 1
+        if ex.max is not None and ex.count > ex.max:
+            raise Fault("effects", f"the plan tried more than {ex.max} invocations (the embedder's limit)")
+        if self.poll is not None:
+            self.poll()
+        std = STD_OPS.get(req.name)
+        if std is not None:
+            args = self.machine.call(T.CHECK, [req.args, std.command.input, f"{req.name}: input"])
+            return std.handler(self, ex, req.state, args)
+        cmd = self.host.command_named(req.name) if self.host is not None else None
+        if cmd is None:
+            raise Fault("no_command", f"this host has no command {req.name}")
+        args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
+        op = self.ops.get(req.name)
+        if op is None:                                  # a plain Host's command
+            op = Operation(req.name, "", req.name, (), False, None, cmd)
+            from .host import RefValue
+            resources = [v for _, v in sorted(args.items()) if isinstance(v, RefValue)]
+            self._check(ex, req.state, op, args, resources)
+            try:
+                r = self.host.invoke(HostCall(req.name, to_host(args, self.poll), ex.context))
+            except Fault as f:
+                raise host_fault(f) from None
+            return self._finish(cmd, r, req.name, None, ex)
+        args, resources = self._targets(op, args)
+        self._check(ex, req.state, op, args, resources)
+        kwargs = {k: v.data if isinstance(v, Bytes) else to_host(v, self.poll) for k, v in args.items()}
+        auth = Auth(op, (args, resources), req.state, ex.context)
+        ectx = EffectContext(self, ex, op, req.state)
+        try:
+            r = op.handler(ectx, **kwargs)
+        except Fault as f:
+            raise host_fault(f) from None
+        except Exception as e:
+            raise Fault("failed", f"{req.name} failed: {type(e).__name__}: {e}") from e
+        return self._finish(cmd, r, req.name, (ex, auth), ex)
+
+    def _check(self, ex, state, op, args, resources):
+        d = self._decide(ex, state, op, args, resources)
+        if d == "deny":
+            raise Fault("denied", f"{op.name} is denied by the policy")
+        if d == "ask":
+            raise Fault("denied", f"{op.name} needs approved elevation (sudo)")
+
+    def _finish(self, cmd, r, name, live, ex):
+        from .runtime import host_fault
+        if inspect.isawaitable(r) and not ex.is_async:
+            if hasattr(r, "close"):
+                r.close()
+            raise Fault("internal", f"{name}'s handler is asynchronous: use execute_async")
+        if inspect.isawaitable(r):
+            async def fin():
+                try:
+                    v = await r
+                except Fault as f:
+                    raise host_fault(f) from None
+                except Exception as e:
+                    raise Fault("failed", f"{name} failed: {type(e).__name__}: {e}") from e
+                return self._result(cmd, v, live)
+            return fin()
+        return self._result(cmd, r, live)
+
+    def _result(self, cmd, r, live):
+        if live is not None:
+            ex, auth = live
+            if isinstance(r, (Reader, Writer)):
+                h = ex.own(StreamHandle(r, auth))
+                fn = self._std_env["stream"]["reader_of" if isinstance(r, Reader) else "writer_of"]
+                return self.machine.call(fn, [h])
+            if isinstance(r, Cell):
+                return ex.own(Watch(r, auth))
+            if isinstance(r, (bytes, bytearray)):
+                r = Bytes(r)
+            if isinstance(r, Bytes):
+                return self.machine.call(T.CHECK, [r, cmd.output, f"{cmd.name}: output (the host's fault)"])
+        v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
+        return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
+
+
+def _never(call):
+    raise Fault("internal", "a provider's operation is run by the runtime, not through the Host")
+
+
+def _pure_native(name, e, host):
+    from .host import read_type
+    env = {"ref": host.values().get("ref"), "Ref": host.values().get("Ref")} if host.domain else None
+    it = read_type(e["input"], f"{name}: input", env)
+    ot = read_type(e["output"], f"{name}: output", env)
+    fn = e["handler"]
+    fields = list(it.args[0]) if it.ctor == "Record" else []
+
+    def gen(*args):
+        from .machine import Call
+        rec = dict(zip(fields, args))
+        rec = yield Call(T.CHECK, [rec, it, f"{name}: input"])
+        try:
+            out = fn(**{k: to_host(v) for k, v in rec.items()})
+        except Fault:
+            raise
+        except Exception as ex:
+            raise Fault("failed", f"{name} failed: {type(ex).__name__}: {ex}") from ex
+        v = _Reader(None, name).any(out, f"{name}: output", 0) if not isinstance(out, (bytes, Bytes)) else \
+            (out if isinstance(out, Bytes) else Bytes(out))
+        return (yield Call(T.CHECK, [v, ot, f"{name}: output"]))
+    return Native(name, [(f, k not in it.args[1]) for f, k in zip(fields, fields)], gen, True)

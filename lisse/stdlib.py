@@ -7,7 +7,7 @@ generator yielding Call requests to the machine (see machine.py), so it never re
 import inspect
 import math
 
-from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Plan, FUNCTIONS, describe, is_num,
+from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, FUNCTIONS, describe, is_num,
                      is_int, norm, equal, numstr, quote, SAFE)
 from .machine import Call, Eval, TailCall, Env, fn_name
 from .core import prepare
@@ -336,7 +336,7 @@ def b_compose(f, g):
 @native("attempt", "action")
 def b_attempt(action):
     """attempt(() => e): ok(value), or err({code, message}) for a catchable fault. attempt(plan): a plan whose
-    failures, when it runs, become err(...) (Plan<Result>)."""
+    failures, when it runs, become err(...) (Extension<Result>)."""
     hook = ATTEMPT_HOOKS.get(type(action))
     if hook is not None:
         return hook(action)
@@ -500,43 +500,58 @@ def register_dict(name, impls):
 
 
 def _plan_dict():
-    """Plan: each operation builds a node; nothing runs until a host executes the plan (spec/effects.md)."""
+    """Extension: each operation builds a node; nothing runs until a host executes the plan (spec/effects.md)."""
     def pure(value):
-        return Plan(("pure", value))
+        return Extension(("pure", value))
 
     def map_(m, f):
-        need(m, "Plan", "Plan.map")
-        return Plan(("map", m, _fn("Plan.map", f)))
+        need(m, "Extension", "Extension.map")
+        return Extension(("map", m, _fn("Extension.map", f)))
 
     def flat_map(m, f):
-        need(m, "Plan", "Plan.flat_map")
-        return Plan(("bind", m, _fn("Plan.flat_map", f)))
+        need(m, "Extension", "Extension.flat_map")
+        return Extension(("bind", m, _fn("Extension.flat_map", f)))
 
     def product(a, b):
-        need(a, "Plan", "Plan.product")
-        need(b, "Plan", "Plan.product")
-        return Plan(("all", [a, b]))
+        need(a, "Extension", "Extension.product")
+        need(b, "Extension", "Extension.product")
+        return Extension(("all", [a, b]))
 
     def sequence(ms):
         if type(ms) is not list:
-            raise Fault("type", f"Plan.sequence: expected a list of plans, got {describe(ms)}")
+            raise Fault("type", f"Extension.sequence: expected a list of plans, got {describe(ms)}")
         for m in ms:
-            need(m, "Plan", "Plan.sequence")
-        return Plan(("all", list(ms)))
+            need(m, "Extension", "Extension.sequence")
+        return Extension(("all", list(ms)))
 
     def has(value):
-        return type(value) is Plan
-    return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "sequence": sequence, "has": has}
+        return type(value) is Extension
+
+    def restrict(policy, m):
+        """m, run under the current context intersected with policy (a Request -> Decision function): it can only
+        remove authority (spec/extension.md §3)."""
+        need(m, "Extension", "Extension.restrict")
+        return Extension(("restrict", _fn("Extension.restrict", policy), m))
+
+    def sudo(m):
+        """m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed,
+        deny stays denied; the scope ends with m."""
+        need(m, "Extension", "Extension.sudo")
+        return Extension(("sudo", m))
+    return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "sequence": sequence, "has": has,
+            "restrict": restrict, "sudo": sudo}
 
 
 _DICT_PARAMS["sequence"] = "ms"
-CONTEXT_OF.append(lambda v: "Plan" if type(v) is Plan else None)
-ATTEMPT_HOOKS[Plan] = lambda p: Plan(("attempt", p))      # attempt(plan): Plan<Result>, failures caught when run
+_DICT_PARAMS["restrict"] = "policy m"
+_DICT_PARAMS["sudo"] = "m"
+CONTEXT_OF.append(lambda v: "Extension" if type(v) is Extension else None)
+ATTEMPT_HOOKS[Extension] = lambda p: Extension(("attempt", p))      # attempt(plan): Extension<Result>, failures caught when run
 
 for _n in ("Option", "Result", "Known"):
     register_dict(_n, _tagged_dict(_n))
 register_dict("List", _list_dict())
-register_dict("Plan", _plan_dict())
+register_dict("Extension", _plan_dict())
 
 
 def dict_of(ctx, what):
@@ -546,7 +561,7 @@ def dict_of(ctx, what):
     getter = getattr(ctx, "dictionary", None)
     if getter is not None:
         return getter()
-    raise Fault("type", f"{what}: expected a computational dictionary (Option, Result, Known, List, Plan or a "
+    raise Fault("type", f"{what}: expected a computational dictionary (Option, Result, Known, List, Extension or a "
                 f"record of operations), got {describe(ctx)}")
 
 
@@ -1130,7 +1145,7 @@ def b_sig(fn):
         for name, req in params_of(base):
             if name not in bound:
                 params.append({"name": name, "required": req, "type": types[name]})
-        returns = T.Type("Plan", [base.output])
+        returns = T.Type("Extension", [base.output])
     else:
         for name, req in params_of(base):
             if name not in bound:
