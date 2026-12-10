@@ -130,12 +130,25 @@ class Contracted:
         return TailCall(CALL_CONTRACTED, [self, list(args), named or {}])
 
     def params_of(self):
+        """Its Fn type's parameters, named after the wrapped function's. Iterative over layers of contracts (and
+        partials of them): a function checked against Fn many times doesn't grow the host's stack."""
         from .stdlib import params_of
-        base = self.fn.fn if hasattr(self.fn, "bound") else self.fn
-        # a host command's own parameters are its record's fields, not its one positional argument
-        names = [] if hasattr(base, "field_types") else [n for n, _ in params_of(self.fn)]
-        n = len(self.type.args[0])
-        return [(names[i] if i < len(names) else f"arg{i}", True) for i in range(n)]
+        from .values import Partial
+        layers, f = [], self
+        while type(f) is Contracted or (type(f) is Partial and type(f.fn) is Contracted):
+            layers.append(f)
+            f = f.fn
+        cur = params_of(f)
+        for layer in reversed(layers):
+            if type(layer) is Partial:
+                cur = [(n, r) for n, r in cur if n not in layer.bound]
+                continue
+            base = layer.fn.fn if hasattr(layer.fn, "bound") else layer.fn
+            # a host command's own parameters are its record's fields, not its one positional argument
+            names = [] if hasattr(base, "field_types") else [n for n, _ in cur]
+            k = len(layer.type.args[0])
+            cur = [(names[i] if i < len(names) else f"arg{i}", True) for i in range(k)]
+        return cur
 
 
 def _subtypes(t):

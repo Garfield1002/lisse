@@ -230,7 +230,7 @@ class MockHost(Host):
                 continue
             if cond:
                 field, _, want = cond.rstrip(")").partition("=")
-                if not isinstance(call.args, dict) or str(call.args.get(field)) != want:
+                if not isinstance(call.args, dict) or cond_text(call.args.get(field)) != want:
                     continue
             return True
         return False
@@ -277,6 +277,24 @@ class _Traced:
             self.aw.close()
         self.host.trace.append({"caller": self.call.context, "cmd": self.call.name, "args": self.call.args,
                                 "ok": False, "result": "not_awaited"})
+
+
+def cond_text(v):
+    """A grant condition's view of an argument (the same in JavaScript): None/True/False as Python writes them, a
+    string as itself, a number as Lisse writes it (1e-05 is "0.00001"), anything else as canonical JSON."""
+    from .values import numstr, norm, dumps
+    if v is None:
+        return "None"
+    if v is True or v is False:
+        return str(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, float)):
+        return numstr(norm(v))
+    try:
+        return dumps(v)
+    except Exception:
+        return str(v)
 
 
 def fixture_host(spec):

@@ -149,16 +149,33 @@
     }
 
     params_of() {
+      // iterative over layers of contracts (and partials of them), like the Python
       const params_of = L.stdlib.params_of;
-      const f = this.fn;
-      const base = f !== null && typeof f === "object" && "bound" in f ? f.fn : f;
-      // a host command's own parameters are its record's fields, not its one positional argument
-      const names = base !== null && typeof base === "object" && typeof base.field_types === "function" ? []
-        : params_of(f).map(p => p[0]);
-      const n = this.type.args[0].length;
-      const out = [];
-      for (let i = 0; i < n; i++) out.push([i < names.length ? names[i] : `arg${i}`, true]);
-      return out;
+      const Partial = L.values.Partial;
+      const layers = [];
+      let f = this;
+      while (f instanceof Contracted || (f instanceof Partial && f.fn instanceof Contracted)) {
+        layers.push(f);
+        f = f.fn;
+      }
+      let cur = params_of(f);
+      for (let j = layers.length - 1; j >= 0; j--) {
+        const layer = layers[j];
+        if (layer instanceof Partial) {
+          cur = cur.filter(([n]) => !layer.bound.has(n));
+          continue;
+        }
+        const g = layer.fn;
+        const base = g !== null && typeof g === "object" && "bound" in g ? g.fn : g;
+        // a host command's own parameters are its record's fields, not its one positional argument
+        const names = base !== null && typeof base === "object" && typeof base.field_types === "function" ? []
+          : cur.map(p => p[0]);
+        const n = layer.type.args[0].length;
+        const out = [];
+        for (let i = 0; i < n; i++) out.push([i < names.length ? names[i] : `arg${i}`, true]);
+        cur = out;
+      }
+      return cur;
     }
   }
   Contracted.KIND = Contracted.prototype.KIND = "function";
