@@ -87,6 +87,18 @@ console.log(JSON.stringify(out));
         for name, cls, text in results:
             self.assertEqual(cls, "out", f"{name}: {text}")
 
+    def test_markdown_edge_cases(self):
+        import signal
+        signal.alarm(5)                                 # these used to loop forever
+        try:
+            for text in ["#red is a tag", "The tag\n#red is shown", "##### deep"]:
+                self.assertIn("#red" if "red" in text else "#####", site.markdown(text))
+        finally:
+            signal.alarm(0)
+        self.assertEqual(site.inline("[`x`](why.md)"), '<a href="why.html"><code>x</code></a>')
+        self.assertNotIn('"onmouseover', site.inline('[x](a"onmouseover=y)'))
+        self.assertIn("&lt;&lt;&lt; nothing", site.markdown("```\n<<< nothing\n```"))
+
 
 if __name__ == "__main__":
     unittest.main()

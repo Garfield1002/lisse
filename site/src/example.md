@@ -56,9 +56,10 @@ called.
 
 ## 5. A plugin joins in
 
-A git plugin exposes a repository's commits as `Commit` resources and implements the same tagging interfaces with
-git's own tags. It canonicalizes references, so `HEAD`, a tag and a sha are one commit to the policy, and it never
-passes a client's text to git as an option.
+A git plugin exposes a repository's commits as `Commit` resources and implements the same tagging interface with
+git's own tags. It canonicalizes references, so `HEAD`, a tag and a sha are one commit to the policy. It accepts
+only those three forms: canonicalizing happens before the policy decides, so a client's text must never reach git's
+revision syntax (`HEAD^{/password}` would search commit messages for a client the policy refuses).
 
 <<< examples/notes/git.py def provider
 

@@ -5,5 +5,5 @@ let client = r =>
   if r.action == "notes.read" || r.action == "notes.tag" || r.action == "git.read" then auth.allow
   else auth.deny;
 
-// the same, for the notes app only: the repository is never consulted
+// the same, for the notes app only: every git operation is refused
 let notes_only = r => if r.provider == "org.example.notes" then client(r) else auth.deny;

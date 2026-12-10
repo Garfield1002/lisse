@@ -1,5 +1,6 @@
 """A git plugin, as a provider: the commits of one repository, each one a Commit resource. Taggable through git's
 own tags. Every git invocation is appended to `log`."""
+import re
 import subprocess
 
 import lisse
@@ -13,20 +14,25 @@ def provider(path, log):
         log.append(args)
         return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=30)
 
-    def commit(rev):                    # the full sha of a commit, or None
-        if rev.startswith("-"):         # never an option
-            return None
-        r = git("rev-parse", "--verify", "--quiet", rev + "^{commit}")
+    def commit(ref):                    # the full sha of a commit (ref: a sha, HEAD or refs/tags/NAME), or None
+        r = git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
         return r.stdout.strip() if r.returncode == 0 else None
 
-    def canonical(rev):                 # what a policy sees: "HEAD", "v1" and the sha are the same commit
-        sha = commit(rev)
+    def tag_name(tag):
+        return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", tag) is not None and \
+            git("check-ref-format", "refs/tags/" + tag).returncode == 0
+
+    def canonical(rev):
+        """What a policy sees: HEAD, a tag and a sha are the same commit. Only those forms: a client's text never
+        reaches git's revision syntax (HEAD^{/regex} would search commit messages for a client the policy refuses,
+        since canonicalizing comes before the policy)."""
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev) or rev == "HEAD":
+            sha = commit(rev)
+        else:
+            sha = commit("refs/tags/" + rev) if tag_name(rev) else None
         if sha is None:
             raise ValueError("no such commit")
         return sha
-
-    def tag_name(tag):
-        return not tag.startswith("-") and git("check-ref-format", "refs/tags/" + tag).returncode == 0
 
     def run(*args):
         r = git(*args)

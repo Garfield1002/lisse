@@ -218,6 +218,12 @@ SOURCES.update({
     "dis_add": 'do Extension { ds <- interfaces.discover("tags:Taggable", {tag: "x"}); '
                '<- ds[0].add({of: ref("Label", "a"), tag: "x"}) }',
     "no_label_writes": 'r => if r.action == "labels.write" then auth.deny else auth.allow',
+    "public_reads": 'r => if r.action == "docs.read" then (if all(r.resources, x => x.ref == "/public/a") then '
+                    'auth.allow else auth.deny) else auth.allow',
+    "or_get_x": 'attempt(docs.get({of: ref("Doc", "/secret/plan-x")}))',
+    "or_get_y": 'attempt(docs.get({of: ref("Doc", "/secret/plan-y")}))',
+    "or_dis_x": 'interfaces.discover("std:Similar", {of: ref("Doc", "/secret/plan-x")})',
+    "or_dis_y": 'interfaces.discover("std:Similar", {of: ref("Doc", "/secret/plan-y")})',
 })
 for a in ("allow", "ask", "deny"):
     for b in ("allow", "ask", "deny"):
@@ -228,14 +234,14 @@ TYPE_SOURCES = ["{of: Ref<File>}", "Str", "{of: Ref<File>, text: Str}", "Null", 
                 "{to: Any}", "{}", "{text: Str}", "Int", "{offset: Num}",
                 "{of: Ref<Blob>}", "{of: Ref<Blob>, offset: Int}", "{of: Ref<Log>}", "{start: Int, end: Int}",
                 "{of: Ref<Log>, offset: Int, follow: Bool}", "{of: Ref<Log>, offset: Int}",
-                "{tag: Str}", "{of: Ref<Label>, tag: Str}"]
+                "{tag: Str}", "{of: Ref<Label>, tag: Str}", "{of: Ref<Doc>}"]
 
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
 
 
 def encoded_types():
     h = Host(authorize=allow_all, domain={"File": ["File"], "Session": ["Session"], "Blob": ["Blob"],
-                                                "Log": ["Log"], "Label": ["Label"]})
+                                                "Log": ["Log"], "Label": ["Label"], "Doc": ["Doc"]})
     env = {"ref": REF, "Ref": h.values()["Ref"]}
     return {s: encode(read_type(s, s, env))["value"] for s in TYPE_SOURCES}
 
@@ -515,6 +521,25 @@ def scenarios():
         w.rt.register(p)
         w.ctx.set_policy(w.ev("no_label_writes"))
         return [w.out(k) for k in ("dis_find", "dis_both", "dis_none", "dis_add")] + [calls]
+
+    @sc
+    def no_oracle():
+        w = W()
+        p = Provider("org.example.docs", namespace="docs")
+
+        def canon(path):
+            if path not in ("/public/a", "/secret/plan-x"):
+                raise ValueError("no such document")
+            return path
+        p.resource_type("Doc", canonicalize=canon)
+        p.effect("related", input="{of: Ref<Doc>}", output="List<Any>", authorization={"action": "docs.search"},
+                 domain=True)(lambda ctx, of: [])
+        p.effect("get", input="{of: Ref<Doc>}", output="Str",
+                 authorization={"action": "docs.read", "target": "of"})(lambda ctx, of: of.ref)
+        p.implements("Doc", "std:Similar", {"related": "related", "get": "get"})
+        w.rt.register(p)
+        w.ctx.set_policy(w.ev("public_reads"))
+        return [w.out(k) for k in ("or_get_x", "or_get_y", "or_dis_x", "or_dis_y")]
 
     @sc
     def async_ops():

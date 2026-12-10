@@ -7451,12 +7451,18 @@
         let full, resources;
         try {
           full = rt.machine.call(T.CHECK, [args, op.command.input, `${op.name}: input`]);
-          [full, resources] = rt._targets(op, full);
         } catch (f) {
           if (!(f instanceof Fault) || f.fatal) throw f;
           continue;                                 // not applicable to these arguments
         }
         applicable += 1;
+        try {
+          [full, resources] = rt._targets(op, full);
+        } catch (f) {                               // applicable, and its target refused: as refused as by the
+          if (!(f instanceof Fault) || f.fatal) throw f;     // policy (no oracle on which references are valid)
+          ok = false;
+          break;
+        }
         if (rt._decide(ex, st, op, full, resources) !== "allow") {
           ok = false;
           break;
@@ -7985,7 +7991,7 @@
 
   let _STD_CACHE = null;
 
-  /* The standard extension namespaces (Lisse records, a Map): natives, plus the modules of stdlib/*.lis (their
+  /* The standard extension namespaces (Lisse records, a Map): natives, plus the modules of lisse/std/*.lis (their
      canonical ASTs in js/lisse/std.js), evaluated once per process (immutable values holding no runtime). */
   function std_env() {
     if (_STD_CACHE !== null) return _STD_CACHE;
@@ -8176,7 +8182,12 @@
         let v = args.has(t) ? args.get(t) : null;
         if (!(v instanceof RefValue))
           throw new Fault("type", `${op.name}: ${t} names the resource it acts on: a Ref, got ${describe(v)}`);
-        v = this._canonical(v);
+        try {
+          v = this._canonical(v);
+        } catch (f) {                 // said as a policy's refusal: a refused client can't tell valid from invalid ids
+          if (!(f instanceof Fault) || f.fatal || f.code !== "denied") throw f;
+          throw new Fault("denied", `${op.name} is denied by the policy`);
+        }
         args.set(t, v);
         out.push(v);
       }
@@ -9095,30 +9106,64 @@
   const HELPERS = new Set(["some", "ok", "err", "known", "unknown"]);
   const KEYWORDS = new Set(["let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do",
     "strict"]);
+  const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const MAX_DEPTH = 100;
 
-  function show(v, depth = 0) {
+  /* limit: about how many characters to write at most; past it, the rest is `…` (a value may share its parts, so
+     its text can be exponentially longer than the value). */
+  function show(v, limit = null) {
+    return _show(v, 0, [limit === null || limit === undefined ? Infinity : limit]);
+  }
+
+  function _show(v, depth, budget) {
     const { Tagged, NOPAY, numstr, norm, describe, json_str } = L.values;
     const { Type, type_str } = L.types;
     const { RefValue } = L.host;
-    if (depth > MAX_DEPTH) return "…";
-    if (v === null) return "null";
-    if (typeof v === "boolean") return v ? "true" : "false";
-    if (typeof v === "number") return numstr(norm(v));
-    if (typeof v === "string") return json_str(v);
-    if (Array.isArray(v)) return "[" + v.map(x => show(x, depth + 1)).join(", ") + "]";
-    if (v instanceof Map) return "{" + Array.from(v, ([k, x]) => `${key(k)}: ${show(x, depth + 1)}`).join(", ") + "}";
+    if (depth > MAX_DEPTH || budget[0] <= 0) return "…";
+    if (Array.isArray(v)) return "[" + _items(v, x => _show(x, depth + 1, budget), budget) + "]";
+    if (v instanceof Map)
+      return "{" + _items(v, ([k, x]) => `${key(k)}: ${_show(x, depth + 1, budget)}`, budget) + "}";
     if (v instanceof Tagged) {
-      if (v.value === NOPAY) return v.tag === "none" ? v.tag : "#" + v.tag;
-      return `${HELPERS.has(v.tag) ? v.tag : "#" + v.tag}(${show(v.value, depth + 1)})`;
+      const name = HELPERS.has(v.tag) ? v.tag : "#" + v.tag;
+      if (!NAME.test(v.tag)) {                          // not writable as #name
+        const head = "tag(" + json_str(v.tag);
+        return v.value === NOPAY ? _spend(head + ")", budget)
+          : _spend(head + ", ", budget) + _show(v.value, depth + 1, budget) + ")";
+      }
+      if (v.value === NOPAY) return _spend(v.tag === "none" ? "none" : "#" + v.tag, budget);
+      return _spend(name + "(", budget) + _show(v.value, depth + 1, budget) + ")";
     }
-    if (v instanceof Type) return type_str(v);
-    if (v instanceof RefValue) return `ref(${json_str(v.type)}, ${json_str(v.ref)})`;
-    return `<${describe(v)}>`;
+    let s;
+    if (v === null) s = "null";
+    else if (typeof v === "boolean") s = v ? "true" : "false";
+    else if (typeof v === "number") s = Number.isFinite(v) ? numstr(norm(v)) : "<Num>";
+    else if (typeof v === "string") s = json_str(v);
+    else if (v instanceof Type) s = type_str(v);
+    else if (v instanceof RefValue) s = `ref(${json_str(v.type)}, ${json_str(v.ref)})`;
+    else s = `<${describe(v)}>`;
+    return _spend(s, budget);
+  }
+
+  function _items(xs, one, budget) {
+    const out = [];
+    for (const x of xs) {
+      if (budget[0] <= 0) {
+        out.push("…");
+        break;
+      }
+      out.push(one(x));
+      budget[0] -= 2;
+    }
+    return out.join(", ");
+  }
+
+  function _spend(s, budget) {
+    budget[0] -= L.values.cp_len(s);
+    return s;
   }
 
   function key(k) {
-    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !KEYWORDS.has(k) ? k : L.values.json_str(k);
+    return NAME.test(k) && !KEYWORDS.has(k) && k !== "_" ? k : L.values.json_str(k);
   }
 
   L.show = { show, key };

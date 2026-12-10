@@ -53,7 +53,7 @@ title: REPL — Lisse
     try {
       const rt = new L.Runtime(null, { poll });
       const v = rt.evaluate(L.parser.parse(src));
-      entry(src, L.show(v) + (v instanceof L.values.Extension ? "    (an Extension: running it needs a host)" : ""), false);
+      entry(src, L.show(v, 100000) + (v instanceof L.values.Extension ? "    (an Extension: running it needs a host)" : ""), false);
     } catch (e) {
       if (e instanceof L.parser.ParseError) entry(src, `syntax: ${e.line}:${e.col}: ${e.message}`, true);
       else if (e instanceof L.values.Fault) entry(src, `${e.code}: ${e.message}`, true);
@@ -64,7 +64,9 @@ title: REPL — Lisse
 
   function share() {
     const bytes = new TextEncoder().encode($("src").value);
-    const b64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     history.replaceState(null, "", "#code=" + b64);
     navigator.clipboard?.writeText(location.href).then(() => { $("status").textContent = "link copied"; },
       () => { $("status").textContent = "link in the address bar"; });

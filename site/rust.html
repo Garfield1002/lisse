@@ -44,7 +44,7 @@ rt = lisse.<span class="y">Runtime</span>()
 rt.register(<span class="y">ProcessProvider</span>([<span class="s">&quot;./target/release/notes-provider&quot;</span>]))
 ctx = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&quot;auth.allow_all&quot;</span>)
 print(rt.execute(rt.run(<span class="s">&#x27;notes.read({of: ref(&quot;Note&quot;, &quot;ideas&quot;)})&#x27;</span>), context=ctx))</code></pre>
-<p>To the host, and to programs, a Rust provider is the same as one written in Python: same namespaces, same types, same policies, same interfaces. The repository's [<code>sdk/rust/examples/notes.rs</code>](../sdk/rust/examples/notes.rs) is a complete provider (reading, a domain search, and a byte stream), and <code>examples/demo</code> runs it next to Python providers.</p>
+<p>To the host, and to programs, a Rust provider is the same as one written in Python: same namespaces, same types, same policies, same interfaces. The repository's <a href="https://github.com/Garfield1002/lisse/blob/main/sdk/rust/examples/notes.rs"><code>sdk/rust/examples/notes.rs</code></a> is a complete provider (reading, a domain search, and a byte stream), and <code>examples/demo</code> runs it next to Python providers.</p>
 <h2 id="limits">Limits</h2>
 <ul><li>No cancellation in the protocol yet, and one request at a time per provider process.</li><li>The JavaScript runtime doesn't speak the protocol yet: Rust providers need a Python host for now.</li></ul>
 </main>

@@ -3,40 +3,71 @@ with no source form (functions, extensions, live handles) show as `<function>` a
 the same function; `encode` (spec/values.md) is the faithful, portable form."""
 
 import json
+import math
 import re
 
 from .values import Tagged, numstr, norm, describe, NOPAY
 
 HELPERS = {"some", "ok", "err", "known", "unknown"}
 KEYWORDS = {"let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do", "strict"}
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MAX_DEPTH = 100
 
 
-def show(v, depth=0):
+def show(v, limit=None):
+    """limit: about how many characters to write at most; past it, the rest is `…` (a value may share its parts,
+    so its text can be exponentially longer than the value)."""
+    return _show(v, 0, [math.inf if limit is None else limit])
+
+
+def _show(v, depth, budget):
     from .types import Type, type_str
     from .host import RefValue
-    if depth > MAX_DEPTH:
+    if depth > MAX_DEPTH or budget[0] <= 0:
         return "…"
-    if v is None or isinstance(v, bool):
-        return {None: "null", True: "true", False: "false"}[v]
-    if isinstance(v, (int, float)):
-        return numstr(norm(v))
-    if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False)
     if isinstance(v, list):
-        return "[" + ", ".join(show(x, depth + 1) for x in v) + "]"
+        return "[" + _items(v, lambda x: _show(x, depth + 1, budget), budget) + "]"
     if isinstance(v, dict):
-        return "{" + ", ".join(f"{key(k)}: {show(x, depth + 1)}" for k, x in v.items()) + "}"
+        return "{" + _items(v.items(), lambda kx: f"{key(kx[0])}: {_show(kx[1], depth + 1, budget)}", budget) + "}"
     if isinstance(v, Tagged):
+        name = v.tag if v.tag in HELPERS else "#" + v.tag
+        if not NAME.fullmatch(v.tag):                    # not writable as #name
+            head = "tag(" + json.dumps(v.tag, ensure_ascii=False)
+            return _spend(head + ")", budget) if v.value is NOPAY else \
+                _spend(head + ", ", budget) + _show(v.value, depth + 1, budget) + ")"
         if v.value is NOPAY:
-            return v.tag if v.tag == "none" else "#" + v.tag
-        return f"{v.tag if v.tag in HELPERS else '#' + v.tag}({show(v.value, depth + 1)})"
-    if isinstance(v, Type):
-        return type_str(v)
-    if isinstance(v, RefValue):
-        return f"ref({json.dumps(v.type, ensure_ascii=False)}, {json.dumps(v.ref, ensure_ascii=False)})"
-    return f"<{describe(v)}>"
+            return _spend("none" if v.tag == "none" else "#" + v.tag, budget)
+        return _spend(name + "(", budget) + _show(v.value, depth + 1, budget) + ")"
+    if v is None or isinstance(v, bool):
+        s = {None: "null", True: "true", False: "false"}[v]
+    elif isinstance(v, (int, float)):
+        s = numstr(norm(v)) if isinstance(v, int) or math.isfinite(v) else "<Num>"
+    elif isinstance(v, str):
+        s = json.dumps(v, ensure_ascii=False)
+    elif isinstance(v, Type):
+        s = type_str(v)
+    elif isinstance(v, RefValue):
+        s = f"ref({json.dumps(v.type, ensure_ascii=False)}, {json.dumps(v.ref, ensure_ascii=False)})"
+    else:
+        s = f"<{describe(v)}>"
+    return _spend(s, budget)
+
+
+def _items(xs, one, budget):
+    out = []
+    for x in xs:
+        if budget[0] <= 0:
+            out.append("…")
+            break
+        out.append(one(x))
+        budget[0] -= 2
+    return ", ".join(out)
+
+
+def _spend(s, budget):
+    budget[0] -= len(s)
+    return s
 
 
 def key(k):
-    return k if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in KEYWORDS else json.dumps(k, ensure_ascii=False)
+    return k if NAME.fullmatch(k) and k not in KEYWORDS and k != "_" else json.dumps(k, ensure_ascii=False)

@@ -408,6 +408,23 @@ S.discovery = async () => {
   return ["dis_find", "dis_both", "dis_none", "dis_add"].map(k => w.out(k)).concat([calls]);
 };
 
+S.no_oracle = async () => {
+  const w = new W();
+  const p = new Provider("org.example.docs", { namespace: "docs" });
+  p.resource_type("Doc", { canonicalize: path => {
+    if (path !== "/public/a" && path !== "/secret/plan-x") throw new Error("no such document");
+    return path;
+  } });
+  p.effect("related", { input: ty("{of: Ref<Doc>}"), output: ty("List<Any>"), authorization: { action: "docs.search" }, domain: true },
+    (ctx, a) => []);
+  p.effect("get", { input: ty("{of: Ref<Doc>}"), output: ty("Str"), authorization: { action: "docs.read", target: "of" } },
+    (ctx, a) => a.get("of").ref);
+  p.implements("Doc", "std:Similar", { related: "related", get: "get" });
+  w.rt.register(p);
+  w.ctx.set_policy(w.ev("public_reads"));
+  return ["or_get_x", "or_get_y", "or_dis_x", "or_dis_y"].map(k => w.out(k));
+};
+
 S.async_ops = async () => {
   const w = new W();
   const r = [];

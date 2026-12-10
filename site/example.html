@@ -11,7 +11,7 @@
 <main>
 <h1 id="example-a-notes-app-as-a-functional-api">Example: a notes app as a functional API</h1>
 <p>A notes app exposes a few operations. A client doesn't call them one by one: it sends one Lisse program, and the server runs it under the client's policy. Then a git plugin, written separately, joins in without any change to the app or the client.</p>
-<p>All the code is in [<code>examples/notes</code>](../examples/notes/run.py) and runs with the standard library only:</p>
+<p>All the code is in <a href="https://github.com/Garfield1002/lisse/blob/main/examples/notes/run.py"><code>examples/notes</code></a> and runs with the standard library only:</p>
 <pre class="code sh"><code><span class="k">python3</span> examples/notes/run.py                   <span class="c"># the whole story, printed</span>
 <span class="k">python3</span> examples/notes/server.py &amp;               <span class="c"># the HTTP server ...</span>
 <span class="k">python3</span> examples/notes/client.py                 <span class="c"># ... and a client</span></code></pre>
@@ -97,18 +97,22 @@
 <p>The server has a single endpoint. The request body is a program in its canonical JSON form; the client's token selects the context the server made for it. The program is data and carries no authority: what it may do comes from the context's policy, decided at every step.</p>
 <pre class="code python"><code><span class="k">def</span> app(rt, contexts, log=print):
     <span class="k">class</span> <span class="y">Handler</span>(<span class="y">BaseHTTPRequestHandler</span>):
+        timeout = <span class="n">10</span>                    <span class="c"># seconds a client may take to send its request</span>
+
         <span class="k">def</span> do_POST(self):
             ctx = contexts.get(self.headers.get(<span class="s">&quot;Authorization&quot;</span>, <span class="s">&quot;&quot;</span>))
-            size = int(self.headers.get(<span class="s">&quot;Content-Length&quot;</span>) <span class="k">or</span> <span class="n">0</span>)
-            <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">or</span> size &gt; <span class="n">65536</span>:
+            size = self.headers.get(<span class="s">&quot;Content-Length&quot;</span>, <span class="s">&quot;&quot;</span>)
+            <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">or</span> <span class="k">not</span> size.isdigit() <span class="k">or</span> int(size) &gt; <span class="n">65536</span>:
                 <span class="k">return</span> self.reply(<span class="n">401</span> <span class="k">if</span> ctx <span class="k">is</span> <span class="k">None</span> <span class="k">else</span> <span class="n">413</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;refused&quot;</span>})
+            size = int(size)
             <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = time.monotonic() + <span class="n">5</span>
             <span class="k">try</span>:
                 m = rt.evaluate_program(json.loads(self.rfile.read(size)))     <span class="c"># pure: performs nothing yet</span>
                 log(f<span class="s">&quot;{ctx.principal} runs a computation that starts with {rt.inspect(m)[&#x27;known&#x27;]}&quot;</span>)
                 self.reply(<span class="n">200</span>, {<span class="s">&quot;result&quot;</span>: rt.encode(rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>))})
-            <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
-                self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: f.message}})
+            <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:      <span class="c"># a provider&#x27;s own failure text stays on the server</span>
+                message = <span class="s">&quot;the operation failed&quot;</span> <span class="k">if</span> f.code <span class="k">in</span> (<span class="s">&quot;failed&quot;</span>, <span class="s">&quot;internal&quot;</span>) <span class="k">else</span> f.message
+                self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: message}})
             <span class="k">except</span> <span class="y">ValueError</span>:
                 self.reply(<span class="n">400</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;not JSON&quot;</span>})
             <span class="k">finally</span>:
@@ -133,7 +137,7 @@
   <span class="k">if</span> r.action == <span class="s">&quot;notes.read&quot;</span> || r.action == <span class="s">&quot;notes.tag&quot;</span> || r.action == <span class="s">&quot;git.read&quot;</span> <span class="k">then</span> auth.allow
   <span class="k">else</span> auth.deny;
 
-<span class="c">// the same, for the notes app only: the repository is never consulted</span>
+<span class="c">// the same, for the notes app only: every git operation is refused</span>
 <span class="k">let</span> notes_only = r =&gt; <span class="k">if</span> r.provider == <span class="s">&quot;org.example.notes&quot;</span> <span class="k">then</span> client(r) <span class="k">else</span> auth.deny;</code></pre>
 <h2 id="4-the-client-one-request">4. The client: one request</h2>
 <p>The client writes what it wants done, parses it into canonical JSON, and sends it once:</p>
@@ -155,7 +159,7 @@
     <span class="k">return</span> lisse.<span class="y">Runtime</span>().decode(answer[<span class="s">&quot;result&quot;</span>])</code></pre>
 <p>The server answers with the result, <code>[ref(&quot;Note&quot;, &quot;offsite&quot;), ref(&quot;Note&quot;, &quot;q3-budget&quot;)]</code>, after one search, two tags and one lookup, all on the server. Asking it to delete a note gives the fault <code>denied</code>, and the app is never called.</p>
 <h2 id="5-a-plugin-joins-in">5. A plugin joins in</h2>
-<p>A git plugin exposes a repository's commits as <code>Commit</code> resources and implements the same tagging interfaces with git's own tags. It canonicalizes references, so <code>HEAD</code>, a tag and a sha are one commit to the policy, and it never passes a client's text to git as an option.</p>
+<p>A git plugin exposes a repository's commits as <code>Commit</code> resources and implements the same tagging interface with git's own tags. It canonicalizes references, so <code>HEAD</code>, a tag and a sha are one commit to the policy. It accepts only those three forms: canonicalizing happens before the policy decides, so a client's text must never reach git's revision syntax (<code>HEAD^{/password}</code> would search commit messages for a client the policy refuses).</p>
 <pre class="code python"><code><span class="k">def</span> provider(path, log):
     p = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.git&quot;</span>, namespace=<span class="s">&quot;git&quot;</span>)
 
@@ -163,20 +167,25 @@
         log.append(args)
         <span class="k">return</span> subprocess.run([<span class="s">&quot;git&quot;</span>, <span class="s">&quot;-C&quot;</span>, path, *args], capture_output=<span class="k">True</span>, text=<span class="k">True</span>, timeout=<span class="n">30</span>)
 
-    <span class="k">def</span> commit(rev):                    <span class="c"># the full sha of a commit, or None</span>
-        <span class="k">if</span> rev.startswith(<span class="s">&quot;-&quot;</span>):         <span class="c"># never an option</span>
-            <span class="k">return</span> <span class="k">None</span>
-        r = git(<span class="s">&quot;rev-parse&quot;</span>, <span class="s">&quot;--verify&quot;</span>, <span class="s">&quot;--quiet&quot;</span>, rev + <span class="s">&quot;^{commit}&quot;</span>)
+    <span class="k">def</span> commit(ref):                    <span class="c"># the full sha of a commit (ref: a sha, HEAD or refs/tags/NAME), or None</span>
+        r = git(<span class="s">&quot;rev-parse&quot;</span>, <span class="s">&quot;--verify&quot;</span>, <span class="s">&quot;--quiet&quot;</span>, <span class="s">&quot;--end-of-options&quot;</span>, ref + <span class="s">&quot;^{commit}&quot;</span>)
         <span class="k">return</span> r.stdout.strip() <span class="k">if</span> r.returncode == <span class="n">0</span> <span class="k">else</span> <span class="k">None</span>
 
-    <span class="k">def</span> canonical(rev):                 <span class="c"># what a policy sees: &quot;HEAD&quot;, &quot;v1&quot; and the sha are the same commit</span>
-        sha = commit(rev)
+    <span class="k">def</span> tag_name(tag):
+        <span class="k">return</span> re.fullmatch(r<span class="s">&quot;[A-Za-z0-9][A-Za-z0-9._/-]{0,99}&quot;</span>, tag) <span class="k">is</span> <span class="k">not</span> <span class="k">None</span> <span class="k">and</span> \
+            git(<span class="s">&quot;check-ref-format&quot;</span>, <span class="s">&quot;refs/tags/&quot;</span> + tag).returncode == <span class="n">0</span>
+
+    <span class="k">def</span> canonical(rev):
+        <span class="s">&quot;&quot;</span>&quot;<span class="y">What</span> a policy sees: <span class="y">HEAD</span>, a tag <span class="k">and</span> a sha are the same commit. <span class="y">Only</span> those forms: a client&#x27;s text never
+        reaches git&#x27;s revision syntax (<span class="y">HEAD</span>^{/regex} would search commit messages <span class="k">for</span> a client the policy refuses,
+        since canonicalizing comes before the policy).<span class="s">&quot;&quot;</span>&quot;
+        <span class="k">if</span> re.fullmatch(r<span class="s">&quot;[0-9a-f]{40}|[0-9a-f]{64}&quot;</span>, rev) <span class="k">or</span> rev == <span class="s">&quot;HEAD&quot;</span>:
+            sha = commit(rev)
+        <span class="k">else</span>:
+            sha = commit(<span class="s">&quot;refs/tags/&quot;</span> + rev) <span class="k">if</span> tag_name(rev) <span class="k">else</span> <span class="k">None</span>
         <span class="k">if</span> sha <span class="k">is</span> <span class="k">None</span>:
             <span class="k">raise</span> <span class="y">ValueError</span>(<span class="s">&quot;no such commit&quot;</span>)
         <span class="k">return</span> sha
-
-    <span class="k">def</span> tag_name(tag):
-        <span class="k">return</span> <span class="k">not</span> tag.startswith(<span class="s">&quot;-&quot;</span>) <span class="k">and</span> git(<span class="s">&quot;check-ref-format&quot;</span>, <span class="s">&quot;refs/tags/&quot;</span> + tag).returncode == <span class="n">0</span>
 
     <span class="k">def</span> run(*args):
         r = git(*args)

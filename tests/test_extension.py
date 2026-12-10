@@ -733,6 +733,44 @@ class Discovery(World):
         self.assertEqual(self.calls, [])
 
 
+class NoExistenceOracle(World):
+    """A refused client can't tell a valid reference from an invalid one: not by the fault, not through discover."""
+
+    def setUp(self):
+        super().setUp()
+        docs = {"/public/a", "/secret/plan-x"}
+        p = Provider("org.example.docs", namespace="docs")
+
+        def canon(path):
+            if path not in docs:
+                raise ValueError("no such document")
+            return path
+        p.resource_type("Doc", canonicalize=canon)
+
+        @p.effect(input="{of: Ref<Doc>}", output="List<Any>", authorization={"action": "docs.search"}, domain=True)
+        def related(ctx, of):
+            return []
+
+        @p.effect(input="{of: Ref<Doc>}", output="Str", authorization={"action": "docs.read", "target": "of"})
+        def get(ctx, of):
+            return of.ref
+        p.implements("Doc", "std:Similar", {"related": "related", "get": "get"})
+        self.rt.register(p)
+        self.ctx.set_policy(self.rt.run(
+            'r => if r.action == "docs.read" then (if all(r.resources, x => x.ref == "/public/a") then auth.allow '
+            'else auth.deny) else auth.allow'))
+
+    def test_the_fault_is_the_same(self):
+        faults = [self.fault(f'docs.get({{of: ref("Doc", "{p}")}})') for p in ("/secret/plan-x", "/secret/plan-y")]
+        self.assertEqual([(f.code, f.message) for f in faults], [(faults[0].code, faults[0].message)] * 2)
+        self.assertEqual(self.go('docs.get({of: ref("Doc", "/public/a")})'), "/public/a")
+
+    def test_discover_says_the_same(self):
+        for p in ("/secret/plan-x", "/secret/plan-y"):        # plan-y was offered: it doesn't exist
+            self.assertEqual(self.go(f'interfaces.discover("std:Similar", {{of: ref("Doc", "{p}")}})'), [], p)
+        self.assertEqual(len(self.go('interfaces.discover("std:Similar", {of: ref("Doc", "/public/a")})')), 1)
+
+
 class Review1(World):
     """The first review of the extension library: regressions."""
 

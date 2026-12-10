@@ -133,12 +133,18 @@ def _op_discover(rt, ex, st, a):
                 continue                # composite: decided invocation by invocation
             try:
                 full = rt.machine.call(T.CHECK, [args, op.command.input, f"{op.name}: input"])
-                full, resources = rt._targets(op, full)
             except Fault as f:
                 if f.fatal:
                     raise
                 continue                # not applicable to these arguments
             applicable += 1
+            try:
+                full, resources = rt._targets(op, full)
+            except Fault as f:          # applicable, and its target refused: as refused as by the policy (no
+                if f.fatal:             # oracle on which references are valid)
+                    raise
+                ok = False
+                break
             if rt._decide(ex, st, op, full, resources) != "allow":
                 ok = False
                 break
@@ -781,7 +787,12 @@ class Hosting:
             v = args.get(t)
             if not isinstance(v, RefValue):
                 raise Fault("type", f"{op.name}: {t} names the resource it acts on: a Ref, got {describe(v)}")
-            v = self._canonical(v)
+            try:
+                v = self._canonical(v)
+            except Fault as f:      # said as a policy's refusal: a refused client can't tell valid from invalid ids
+                if f.fatal or f.code != "denied":
+                    raise
+                raise Fault("denied", f"{op.name} is denied by the policy") from None
             args[t] = v
             out.append(v)
         return args, out

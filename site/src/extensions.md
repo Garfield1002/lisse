@@ -91,7 +91,10 @@ For every actual call the runtime builds a request:
 
 A policy returns `auth.allow`, `auth.ask` or `auth.deny`. Anything else, or a failure inside the policy, counts
 as deny. The `auth` module has helpers: `auth.allow_all`, `auth.deny_all`, `auth.both(p, q)`,
-`auth.all_of([p, ...])`, `auth.when(pred, d)`, `auth.rules([[pred, d], ...])`, `auth.on_resources(pred)`.
+`auth.all_of([p, ...])`, `auth.when(pred, d)` (d when `pred(request)` holds, else deny) and
+`auth.rules([[pred, d], ...])` (the first matching rule decides). `auth.on_resources(pred)` is a predicate for them:
+true when the request has resources and all satisfy `pred`, as in
+`auth.when(auth.on_resources(r => starts_with(r.ref, "/public/")), auth.allow)`.
 
 ```lisse
 let client = auth.rules([
@@ -191,9 +194,9 @@ let search_tags = tag => do Extension {
 };
 ```
 
-- `interfaces.discover(I, args)` gives the implementations whose operations that take `args` the context allows
-  (here `find`; `tags` and `add` need a target, so they aren't judged). It never asks for elevation, and each call
-  is still decided again.
+- `interfaces.discover(I, args)` gives the implementations whose operations accepting exactly `args` the context
+  allows. Here only `find` accepts `{tag}` (record types are exact: `tags` and `add` take an `of`), so only `find`
+  is judged. Discovery never asks for elevation, and each later call is decided again.
 - `interfaces.resolve(I, ref)` gives the one implementation for a reference's type, with the reference already
   filled in: `d <- interfaces.resolve("std.content:Readable", r); text <- d.get()`. If two providers implement
   it, the host picks one with `rt.prefer(...)`; registration order never decides.

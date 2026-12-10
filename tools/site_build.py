@@ -80,18 +80,22 @@ def highlight(code, lang):
 # -------------------------------------------------------------------------------------------------------- markdown
 
 def inline(text):
-    parts = re.split(r"(`[^`]+`)", text)
+    links = []                  # links first (their text may hold `code`), kept aside as placeholders
+
+    def keep(m):
+        links.append(f'<a href="{html.escape(link(m.group(2)))}">{inline(m.group(1))}</a>')
+        return f"\x00{len(links) - 1}\x00"
+    text = re.sub(r"\[((?:`[^`]*`|[^\]`])+)\]\(([^)\s]+)\)", keep, text)
     out = []
-    for p in parts:
+    for p in re.split(r"(`[^`]+`)", text):
         if p.startswith("`") and p.endswith("`") and len(p) > 1:
             out.append(f"<code>{html.escape(p[1:-1])}</code>")
             continue
         p = html.escape(p, quote=False)
-        p = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{link(m.group(2))}">{m.group(1)}</a>', p)
         p = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", p)
         p = re.sub(r"(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])", r"<em>\1</em>", p)
         out.append(p)
-    return "".join(out)
+    return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m.group(1))], "".join(out))
 
 
 def link(url):
@@ -111,10 +115,15 @@ def include(spec):
     """`<<< path [start]`: a repository file, or the top-level block of it whose first line starts with start (a
     function, a class, a let), as a fenced code block, so a page quotes the code the tests run."""
     path, _, start = spec.partition(" ")
-    lang = {".py": "python", ".lis": "lisse", ".js": "js", ".rs": "rust", ".toml": "toml"}[os.path.splitext(path)[1]]
+    langs = {".py": "python", ".lis": "lisse", ".js": "js", ".rs": "rust", ".toml": "toml"}
+    if os.path.splitext(path)[1] not in langs:
+        raise ValueError(f"<<< {spec}: can only include {', '.join(langs)} files")
+    lang = langs[os.path.splitext(path)[1]]
     lines = read(os.path.join(ROOT, path)).rstrip("\n").split("\n")
     if start:
-        i = first = next(k for k, x in enumerate(lines) if x.startswith(start))
+        i = first = next((k for k, x in enumerate(lines) if x.startswith(start)), None)
+        if i is None:
+            raise ValueError(f"<<< {spec}: no line of {path} starts with {start!r}")
         while i > 0 and lines[i - 1].startswith(("@", "#", "//")):     # its decorators and comments
             i -= 1
         j = first + 1
@@ -129,10 +138,14 @@ def include(spec):
 
 def markdown(src):
     lines, out, i = src.split("\n"), [], 0
-    k = 0
+    k, fenced = 0, False
     while k < len(lines):
-        if lines[k].startswith("<<< "):
-            lines[k:k + 1] = include(lines[k][4:].strip())
+        if lines[k].startswith("```"):
+            fenced = not fenced
+        elif lines[k].startswith("<<< ") and not fenced:
+            block = include(lines[k][4:].strip())
+            lines[k:k + 1] = block
+            k += len(block) - 1             # past the inserted block, fences included
         k += 1
     while i < len(lines):
         line = lines[i]
@@ -175,8 +188,9 @@ def markdown(src):
         elif not line.strip():
             i += 1
         else:
-            j = i
-            while j < len(lines) and lines[j].strip() and not re.match(r"^(#|```|\||> |<|\s*([-*]|\d+\.) )", lines[j]):
+            j = i + 1           # a paragraph: up to a blank line or the start of another block
+            while j < len(lines) and lines[j].strip() and \
+                    not re.match(r"^(#{1,4} |```|\||> |<|\s*([-*]|\d+\.) )", lines[j]):
                 j += 1
             out.append(f"<p>{inline(' '.join(x.strip() for x in lines[i:j]))}</p>")
             i = j

@@ -241,12 +241,18 @@
         let full, resources;
         try {
           full = rt.machine.call(T.CHECK, [args, op.command.input, `${op.name}: input`]);
-          [full, resources] = rt._targets(op, full);
         } catch (f) {
           if (!(f instanceof Fault) || f.fatal) throw f;
           continue;                                 // not applicable to these arguments
         }
         applicable += 1;
+        try {
+          [full, resources] = rt._targets(op, full);
+        } catch (f) {                               // applicable, and its target refused: as refused as by the
+          if (!(f instanceof Fault) || f.fatal) throw f;     // policy (no oracle on which references are valid)
+          ok = false;
+          break;
+        }
         if (rt._decide(ex, st, op, full, resources) !== "allow") {
           ok = false;
           break;
@@ -775,7 +781,7 @@
 
   let _STD_CACHE = null;
 
-  /* The standard extension namespaces (Lisse records, a Map): natives, plus the modules of stdlib/*.lis (their
+  /* The standard extension namespaces (Lisse records, a Map): natives, plus the modules of lisse/std/*.lis (their
      canonical ASTs in js/lisse/std.js), evaluated once per process (immutable values holding no runtime). */
   function std_env() {
     if (_STD_CACHE !== null) return _STD_CACHE;
@@ -966,7 +972,12 @@
         let v = args.has(t) ? args.get(t) : null;
         if (!(v instanceof RefValue))
           throw new Fault("type", `${op.name}: ${t} names the resource it acts on: a Ref, got ${describe(v)}`);
-        v = this._canonical(v);
+        try {
+          v = this._canonical(v);
+        } catch (f) {                 // said as a policy's refusal: a refused client can't tell valid from invalid ids
+          if (!(f instanceof Fault) || f.fatal || f.code !== "denied") throw f;
+          throw new Fault("denied", `${op.name} is denied by the policy`);
+        }
         args.set(t, v);
         out.push(v);
       }

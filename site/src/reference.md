@@ -27,7 +27,7 @@ Always available:
 | lists | `map` `filter` `reduce` `find` `first` `last` `len` `take` `drop` `reverse` `sort` `sort_by` `group_by` `unique` `zip` `concat` `range` `sum` `min` `max` `count` `any` `all` |
 | records | `keys` `values` `entries` `merge` `pick` `omit` `has` `get` |
 | strings | `len` `upper` `lower` `trim` `split` `join` `contains` `starts_with` `ends_with` `replace` `str` |
-| numbers | `abs` `round` `floor` `ceil` `clamp` `min` `max` |
+| numbers | `abs` `round` `floor` `ceil` `clamp` (`min` and `max` take a list) |
 | tags | `some` `none` `ok` `err` `known` `unknown` `tag` `to_option` `to_result` |
 | computations | `pure` `map` `flat_map` `product` `apply` `sequence` `traverse` `attempt` `effects` `context_of` |
 | functions | `id` `compose` `bind` (`f @ {a: 1}`) `sig` |
@@ -57,6 +57,12 @@ In an extension environment, also:
 | `no_match`, `no_field`, `index` | no `match` arm fits; a missing field; an index out of range |
 | `div_zero`, `overflow` | arithmetic |
 | `denied` | a policy refused an operation (or it needed `sudo`) |
+| `no_implementation`, `ambiguous` | no provider implements an interface for a type; several do and none is preferred |
+| `unsupported` | waiting (`async`, streams that follow) under `execute`: use `execute_async` |
+| `closed`, `timeout`, `task_cancelled` | a stream or watch used after it ended; `async.timeout`; awaiting a cancelled task |
+| `unencodable` | `encode` of something with no portable form: a live value (a stream, a task), bytes, a built-in function |
+| `module` | a module that can't be loaded or parsed |
+| `context`, `no_equality`, `limit` | a `do` step that isn't in its block's dictionary; comparing functions; host data too deep |
 | `not_found`, `failed`, ... | raised by a provider |
 | `cancelled` | the host stopped the program (time limit, cancellation): can't be caught |
 | `effects` | the program called more operations than `max_effects` allows: can't be caught |

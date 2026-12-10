@@ -108,6 +108,19 @@ class Git(unittest.TestCase):
         self.assertEqual(ids(self.go('tags.search_tags("finance")', notes_only)), NOTES)
         self.assertEqual(self.calls, [])
 
+    def test_a_refused_client_learns_nothing_from_references(self):
+        """git's revision syntax (HEAD^{/regex} searches commit messages) never reaches git, and a reference git
+        would find fails like one it wouldn't: no oracle for a client the policy refuses."""
+        notes_only = self.rt.create_context("alice", "policies.notes_only")
+        faults = []
+        for rev in ("HEAD^{/Q3 budget}", "HEAD^{/nothing like it}", "@{-1}", "finance", "no-such-tag"):
+            with self.assertRaises(lisse.Fault) as cm:
+                self.go(f'git.show({{of: ref("Commit", "{rev}")}})', notes_only)
+            faults.append((cm.exception.code, cm.exception.message))
+        self.assertEqual(set(faults), {("denied", "git.show is denied by the policy")})
+        self.assertFalse([c for c in self.calls if any("^{/" in a or "@{" in a for a in c)], self.calls)
+        self.assertEqual(self.go('git.show({of: ref("Commit", "finance")})')["message"], "Q3 budget figures")
+
     def test_the_client_policy_refuses_tagging_a_commit(self):
         alice = self.rt.create_context("alice", "policies.client")
         with self.assertRaises(lisse.Fault) as cm:
@@ -148,6 +161,18 @@ class Http(unittest.TestCase):
             client.call(self.url, "mallory", 'notes.read({of: ref("Note", "pizza")})')
         self.assertEqual(cm.exception.code, 401)
         self.assertEqual(self.audit, [])
+
+    def test_a_bad_length_is_refused_at_once(self):
+        import http.client
+        port = int(self.url.rsplit(":", 1)[1].strip("/"))
+        for length in ("-1", "x", "99999999"):          # -1 used to read until the client closed: a stuck server
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            c.putrequest("POST", "/")
+            c.putheader("Authorization", "Bearer alice-secret")
+            c.putheader("Content-Length", length)
+            c.endheaders()
+            self.assertEqual(c.getresponse().status, 413, length)
+            c.close()
 
 
 if __name__ == "__main__":

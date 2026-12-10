@@ -27,18 +27,22 @@ def poll():
 
 def app(rt, contexts, log=print):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10                    # seconds a client may take to send its request
+
         def do_POST(self):
             ctx = contexts.get(self.headers.get("Authorization", ""))
-            size = int(self.headers.get("Content-Length") or 0)
-            if ctx is None or size > 65536:
+            size = self.headers.get("Content-Length", "")
+            if ctx is None or not size.isdigit() or int(size) > 65536:
                 return self.reply(401 if ctx is None else 413, {"error": "refused"})
+            size = int(size)
             LIMIT["deadline"] = time.monotonic() + 5
             try:
                 m = rt.evaluate_program(json.loads(self.rfile.read(size)))     # pure: performs nothing yet
                 log(f"{ctx.principal} runs a computation that starts with {rt.inspect(m)['known']}")
                 self.reply(200, {"result": rt.encode(rt.execute(m, context=ctx, max_effects=1000))})
-            except lisse.Fault as f:
-                self.reply(200, {"fault": {"code": f.code, "message": f.message}})
+            except lisse.Fault as f:      # a provider's own failure text stays on the server
+                message = "the operation failed" if f.code in ("failed", "internal") else f.message
+                self.reply(200, {"fault": {"code": f.code, "message": message}})
             except ValueError:
                 self.reply(400, {"error": "not JSON"})
             finally:

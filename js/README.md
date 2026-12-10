@@ -28,7 +28,7 @@ easy to carry to the other:
 | `lisse/show.js` | `lisse/show.py` | `show(value)`: a value as Lisse source text (the REPL's output); `L.show` is the function after init |
 | `lisse/init.js` | `lisse/__init__.py` | `standard_env`, `machine`, `evaluate`, `run`, loading the prelude |
 | `lisse/prelude.js` | `lisse/prelude.lis` | **generated** by `tools/js_prelude.py`: the prelude's canonical AST (tests check it is current) |
-| `lisse/std.js` | `stdlib/*.lis` | **generated** by `tools/js_std.py`: the standard modules' canonical ASTs and the standard operations' input types (tests check it is current) |
+| `lisse/std.js` | `lisse/std/*.lis` | **generated** by `tools/js_std.py`: the standard modules' canonical ASTs and the standard operations' input types (tests check it is current) |
 | `lisse.js` | | the entry: loads the files above in order; `require("./js/lisse.js")` returns the API |
 | `check.js` | | parses and runs `conformance/*.json` (and `--batch`, `--parse` for the differential tests) |
 

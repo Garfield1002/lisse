@@ -21,7 +21,8 @@ import lisse
 rt = lisse.Runtime()
 rt.register(notes_app)                                   # your operations, as a provider
 alice = rt.create_context("alice", "policies.client")    # what alice may do, step by step
-result = rt.execute(rt.evaluate(program), context=alice)
+m = rt.evaluate_program(request_body)                    # {"lisse": 1, "expr": ...}: data, no authority
+result = rt.execute(m, context=alice)
 ```
 
 - **Documentation**: https://garfield1002.github.io/lisse/ (the same pages are in [`site/src`](site/src)):
