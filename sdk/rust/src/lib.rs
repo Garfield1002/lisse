@@ -498,7 +498,7 @@ impl Provider {
                         Ok(Out::Stream(s)) => {
                             next_stream += 1;
                             streams.insert(next_stream, s);
-                            conn.send(&reply(&[("stream", Json::Num(next_stream as f64))]), None)
+                            conn.send(&reply(&[("stream", Json::Num(next_stream as f64)), ("direction", Json::str("reader"))]), None)
                         }
                         Err(e) => conn.send(&reply(&[("error", Json::obj(&[("code", Json::str(&e.code)),
                                                                           ("message", Json::str(&e.message))]))]),

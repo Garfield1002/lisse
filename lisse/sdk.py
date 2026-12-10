@@ -89,6 +89,7 @@ class ProcessProvider(Provider):
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
         self.lock = threading.Lock()
         self._serving = None
+        self._in_step = True
         self.next_id = 0
         kind, man = self._call({"method": "describe"}, None)
         if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
@@ -133,8 +134,9 @@ class ProcessProvider(Provider):
         """Send a request and wait for its answer, answering the provider's calls (allows) meanwhile. One request at
         a time: a request made while answering one of this provider's callbacks (a policy calling the provider's
         pure function, say) is refused (fault failed), never left to deadlock."""
-        if self._serving == threading.get_ident():
-            raise Fault("failed", f"provider {getattr(self, 'id', '?')} is busy with a request (a reentrant call)")
+        if self._serving == threading.get_ident() or getattr(_CALLBACK, "depth", 0):
+            raise Fault("failed", f"provider {getattr(self, 'id', '?')} can't be called while a provider's callback "
+                        "is being answered (one request at a time; no waits across providers)")
         with self.lock:
             self._serving = threading.get_ident()
             try:
@@ -143,28 +145,46 @@ class ProcessProvider(Provider):
                 self._serving = None
 
     def _call_locked(self, msg, ectx):
+        if not self._in_step:
+            raise Fault("failed", f"provider {self.id} is out of step with the host (an earlier exchange broke off)")
+        self._in_step = False
+        return self._exchange(msg, ectx)
+
+    def _exchange(self, msg, ectx):
+        pending = None
         self.next_id += 1
         rid = self.next_id
         self._send(dict(msg, id=rid))
         while True:
             m = self._line()
             if "call" in m:
-                self._send({"reply": m["call"], "result": self._answer(m, ectx)})
+                # always answer (a provider left without its reply would take the next request for it); after a
+                # failure, every later callback of this request is refused and the failure raised at its end
+                if pending is not None:
+                    result = False
+                else:
+                    try:
+                        result = self._answer(m, ectx)
+                    except BaseException as ex:
+                        pending, result = ex, False
+                self._send({"reply": m["call"], "result": result})
                 continue
             if m.get("id") != rid:
                 raise Fault("failed", f"provider answered request {m.get('id')!r}, expected {rid}")
+            if "bytes" in m and (type(m["bytes"]) is not int or m["bytes"] < 0):
+                raise Fault("failed", "a byte frame's length is a non-negative int")
+            data = self._read_exact(m["bytes"]) if "bytes" in m else None
+            self._in_step = True                            # the exchange is complete: the next one may start
+            if pending is not None:
+                raise pending
             if "error" in m:
                 e = m["error"] if isinstance(m["error"], dict) else {}
                 code = e.get("code") if isinstance(e.get("code"), str) and e.get("code") else "failed"
                 raise Fault(code, str(e.get("message", "")))
             if "bytes" in m:
-                n = m["bytes"]
-                if type(n) is not int or n < 0:
-                    raise Fault("failed", "a byte frame's length is a non-negative int")
-                data = self._read_exact(n)
                 return ("bytes", data)
             if "stream" in m:
-                return ("stream", m["stream"])
+                return ("writer" if m.get("direction") == "writer" else "stream", m["stream"])
             if m.get("end") is True:
                 return ("end", None)
             if "item" in m:
@@ -181,6 +201,13 @@ class ProcessProvider(Provider):
         return bytes(out)
 
     def _answer(self, m, ectx):
+        _CALLBACK.depth = getattr(_CALLBACK, "depth", 0) + 1
+        try:
+            return self._answer_now(m, ectx)
+        finally:
+            _CALLBACK.depth -= 1
+
+    def _answer_now(self, m, ectx):
         if m.get("method") == "allows" and ectx is not None:
             r = m.get("ref") or {}
             if not (isinstance(r.get("type"), str) and isinstance(r.get("ref"), str)):
@@ -194,7 +221,9 @@ class ProcessProvider(Provider):
             kind, v = self._call({"method": "invoke", "operation": name, "args": to_wire(args),
                                   "principal": ctx.principal}, ctx)
             if kind == "stream":
-                return _RemoteStream(self, v)
+                return _RemoteReader(self, v)
+            if kind == "writer":
+                return _RemoteWriter(self, v)
             if kind == "bytes":
                 return Bytes(v)
             return from_wire(v)
@@ -226,7 +255,7 @@ class ProcessProvider(Provider):
             self.proc.kill()
 
 
-class _RemoteStream(Reader, Writer):
+class _RemoteEnd:
     """A stream living in a provider process: each read is a request (demand-driven: the provider produces the next
     item only when asked)."""
 
@@ -249,6 +278,17 @@ class _RemoteStream(Reader, Writer):
             self.p._call({"method": "close", "stream": self.sid}, None)
         except Fault:
             pass
+
+
+class _RemoteReader(_RemoteEnd, Reader):
+    write = None
+
+
+class _RemoteWriter(_RemoteEnd, Writer):
+    read = None
+
+
+_CALLBACK = threading.local()      # depth of provider callbacks being answered on this thread
 
 
 # ------------------------------------------------------------------------------------------- provider side
@@ -319,7 +359,8 @@ def serve(provider, inp=None, out=None):
                 if isinstance(r, (Reader, Writer)):
                     next_stream[0] += 1
                     streams[next_stream[0]] = r
-                    conn.send({"id": rid, "stream": next_stream[0]})
+                    conn.send({"id": rid, "stream": next_stream[0],
+                               "direction": "reader" if isinstance(r, Reader) else "writer"})
                 elif isinstance(r, (bytes, bytearray, Bytes)):
                     data = r.data if isinstance(r, Bytes) else bytes(r)
                     conn.send({"id": rid, "bytes": len(data)}, data)

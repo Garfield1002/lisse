@@ -161,9 +161,6 @@ def _describe(pp):
     return man["operations"]
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Reentrancy(unittest.TestCase):
     def test_2_a_policy_calling_the_provider_mid_callback_doesnt_deadlock(self):
@@ -184,3 +181,81 @@ class Reentrancy(unittest.TestCase):
             self.assertEqual(rt.execute(rt.run('vault.search({query: "q"})'), context=ctx), ["a", "b"])
         finally:
             vault.close()
+
+
+def _provider(*args, **kw):
+    return ProcessProvider([sys.executable, os.path.join(HERE, "providers", args[0])] + list(args[1:]), **kw)
+
+
+class Review2(unittest.TestCase):
+    """The second review of the extension library: protocol regressions."""
+
+    def test_1_a_cancelled_callback_leaves_the_provider_in_step(self):
+        import time
+        deadline = [None]
+
+        def poll():
+            if deadline[0] and time.time() > deadline[0]:
+                raise Fault("cancelled", "time budget")
+        err = tempfile.TemporaryFile("w+")
+        store = _provider("purgeprov.py", stderr=err)
+        try:
+            rt = lisse.Runtime(poll=poll)
+            rt.register(store)
+            agent = rt.create_context("agent", 'r => if r.action == "delete" then (if r.resources[0].ref == "a" '
+                                      'then auth.allow else auth.deny) else auth.allow')
+            admin = rt.create_context("admin", "auth.allow_all")
+            m = rt.run('extension.restrict(r => if r.action == "delete" then (letrec spin = n => spin(n + 1); '
+                       'spin(0)) else auth.allow, store.purge({names: ["a", "b"]}))')
+            deadline[0] = time.time() + 0.3
+            with self.assertRaises(Fault) as cm:
+                rt.execute(m, context=agent)
+            self.assertEqual(cm.exception.code, "cancelled")
+            deadline[0] = None
+            self.assertEqual(rt.execute(rt.run('store.purge({names: []})'), context=admin), [])
+        finally:
+            store.close()
+        err.seek(0)
+        self.assertNotIn("DELETED b", err.read())          # never under another context's authority
+
+    def test_2_no_deadlock_across_two_providers(self):
+        import threading
+        a, b = _provider("vprov.py", "va"), _provider("vprov.py", "vb")
+        try:
+            rt = lisse.Runtime()
+            rt.register(a)
+            rt.register(b)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            pol = lambda other: (f'r => if len(r.resources) == 0 then auth.allow else '
+                                 f'(if {other}.shout("a") == "A" then auth.allow else auth.deny)')
+            ms = [rt.run(f'extension.restrict({pol("vb")}, va.search({{query: "q"}}))'),
+                  rt.run(f'extension.restrict({pol("va")}, vb.search({{query: "q"}}))')]
+            out = []
+            ts = [threading.Thread(target=lambda m=m: out.append(rt.execute(m, context=ctx)), daemon=True)
+                  for m in ms]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(10)
+            self.assertEqual([t.is_alive() for t in ts], [False, False])
+            self.assertEqual(out, [[], []])                  # the cross-provider call is refused: deny
+        finally:
+            a.close()
+            b.close()
+
+    def test_3_remote_writers(self):
+        rw = _provider("wprov.py")
+        try:
+            rt = lisse.Runtime()
+            rt.register(rw)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            self.assertEqual(rt.execute(rt.run('do Extension { a <- rw.source({}); b <- rw.sink({}); '
+                                               '<- stream.copy(a, b) }'), context=ctx), 2)
+            rt.execute(rt.run('do Extension { w <- rw.sink({}); <- w.write("x") }'), context=ctx)
+            self.assertEqual(rt.execute(rt.run('rw.count({})'), context=ctx), 3)
+        finally:
+            rw.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

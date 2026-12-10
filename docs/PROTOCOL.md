@@ -31,7 +31,7 @@ Provider to host:
 |---|---|
 | `{"id": n, "result": V}` | a JSON result (read against the operation's output contract) |
 | `{"id": n, "error": {"code": C, "message": M}}` | the operation failed with fault `C` (catchable by `attempt` unless fatal; a provider can't raise Lisse's own fatal codes but `cancelled`) |
-| `{"id": n, "stream": S}` | the result is a live stream, `S` its provider-local number |
+| `{"id": n, "stream": S, "direction": "reader" \| "writer"}` | the result is a live stream, `S` its provider-local number (default direction: reader) |
 | `{"id": n, "item": V}` / `{"id": n, "end": true}` | a read's item / the end of the stream (end is not failure) |
 | `{"id": n, "bytes": k}` + k raw bytes | a result or read item that is binary data |
 | `{"call": k, "method": "allows", "action": A, "ref": {"type": T, "ref": ID}}` | may the current context do A on this resource? (domain operations restrict themselves with it) |
@@ -40,8 +40,12 @@ Values cross as JSON. A resource reference is `{"$ref": {"type": T, "ref": ID}}`
 `{"$bytes": base64}`, a tagged value `{"$tag": name, "value"?: V}`, and a record with any key starting with `$` is
 escaped as `{"$record": {...}}` (so a record can never be read as a reference, bytes or a tag).
 
-A request made to a provider while it is answering one of its own callbacks (a policy calling that provider's pure
-function during `allows`) is refused (fault `failed`): the protocol is not reentrant.
+While the host answers any provider's callback, requests to every process provider from that thread are refused
+(fault `failed`): a policy can't call a provider mid-callback, which would deadlock (the protocol is not reentrant,
+and two providers waiting on each other would never finish). A callback is always answered, even when answering
+fails (a cancelled policy: the answer is false, later callbacks of the request are refused, and the failure is
+raised when the request ends), so the provider never takes the next request for its reply. A connection that
+breaks off mid-exchange is out of step: every later request to it fails.
 
 ## Manifest
 

@@ -195,14 +195,31 @@ def _item_in(rt, x):
 
 
 def _item_out(x):
-    """An item for a provider's writer: Bytes as bytes, records with Bytes inside likewise, the rest a host copy."""
+    """An item for a provider's writer: a host copy (to_host) with Bytes as bytes, at any depth (iterative)."""
     if isinstance(x, Bytes):
         return x.data
-    if isinstance(x, (bytes, bytearray)):
-        return bytes(x)
-    if type(x) is dict:
-        return {k: _item_out(v) for k, v in x.items()}
-    return to_host(x)
+    out = to_host(x)
+    work = [out]
+    while work:
+        y = work.pop()
+        if type(y) is dict:
+            for k, v in y.items():
+                if isinstance(v, Bytes):
+                    y[k] = v.data
+                elif type(v) in (dict, list, Tagged):
+                    work.append(v)
+        elif type(y) is list:
+            for i, v in enumerate(y):
+                if isinstance(v, Bytes):
+                    y[i] = v.data
+                elif type(v) in (dict, list, Tagged):
+                    work.append(v)
+        elif type(y) is Tagged and y.has_value:
+            if isinstance(y.value, Bytes):
+                y.value = y.value.data
+            elif type(y.value) in (dict, list, Tagged):
+                work.append(y.value)
+    return out
 
 
 def _provider_call(what, f, *args):
@@ -281,8 +298,20 @@ def _op_pipe(rt, ex, st, a):
         _reauthorize(rt, dst, "copy", st)
 
     def close_both():
+        """Close both ends, each whatever the other does; the first failure is raised after both are closed."""
         src.closed = dst.closed = True
-        return [_provider_call("close", src.end.close), _provider_call("close", dst.end.close)]
+        out, err = [], None
+        for end in (src.end, dst.end):
+            try:
+                out.append(_provider_call("close", end.close))
+            except Fault as f:
+                err = err or f
+        if err is not None:
+            for r in out:
+                if inspect.isawaitable(r) and hasattr(r, "close"):
+                    r.close()
+            raise err
+        return out
 
     def step_sync():
         n = 0
@@ -447,10 +476,22 @@ def _op_await_any(rt, ex, st, a):
     _need_async(ex, "async.race")
 
     async def run():
-        while not any(p.outcome is not None for p in ps):
-            await asyncio.wait([p.task for p in ps], return_when=asyncio.FIRST_COMPLETED)
+        try:
+            while not any(p.outcome is not None for p in ps):
+                await asyncio.wait([p.task for p in ps], return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            _cancel_all(ps)
+            raise
         return next(i for i, p in enumerate(ps) if p.outcome is not None)
     return run()
+
+
+def _cancel_all(ps):
+    for p in ps:
+        if p.outcome is None:
+            p.settle(("cancelled",))
+            if p.task is not None:
+                p.task.cancel()
 
 
 @_std("async.join", "{promises: List<Any>}")
@@ -460,6 +501,13 @@ def _op_join(rt, ex, st, a):
     _need_async(ex, "async.all")
 
     async def run():
+        try:
+            return await join()
+        except asyncio.CancelledError:
+            _cancel_all(ps)                     # cancelled itself (a timeout, a race): its tasks end with it
+            raise
+
+    async def join():
         pending = [p for p in ps if p.outcome is None]
         while pending:
             failed = next((p for p in ps if p.outcome is not None and p.outcome[0] != "ok"), None)

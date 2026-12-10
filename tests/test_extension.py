@@ -572,10 +572,6 @@ class Watches(World):
         self.assertEqual(cm.exception.code, "denied")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Review1(World):
     """The first review of the extension library: regressions."""
 
@@ -636,7 +632,15 @@ class Review1(World):
         log.append(b"ab")
         got = self._pipe_world(log)
         src = 'do Extension { a <- pipe2.source({}); b <- pipe2.sink({}); <- stream.copy(a, b) }'
+        polls = [0]
+
+        def cap():                                   # the old code spun: fail instead of hanging
+            polls[0] += 1
+            if polls[0] > 5000:
+                raise Fault("cancelled", "spun")
+        self.rt.poll = self.rt.machine.poll = cap
         self.assertEqual(self.fault(src).code, "unsupported")         # sync: refused, not spun
+        self.rt.poll = self.rt.machine.poll = None
 
         async def scenario():
             task = asyncio.ensure_future(self.rt.execute_async(self.rt.run(src), context=self.ctx))
@@ -721,3 +725,84 @@ class Review1(World):
             back = from_wire(to_wire(v))
             self.assertEqual(back, v)
             self.assertIs(type(back), dict)
+
+
+class Review2(World):
+    """The second review of the extension library: regressions."""
+
+    def arun(self, src):
+        return asyncio.run(self.rt.execute_async(self.rt.run(src), context=self.ctx))
+
+    def sink_world(self, events, fail_close=False):
+        class Src(Reader):
+            def __init__(self):
+                self.items = [b"a", b"b"]
+
+            def read(self):
+                return self.items.pop(0) if self.items else END
+
+            def close(self):
+                events.append("src.close")
+                if fail_close:
+                    raise OSError("close failed")
+
+        class Sink(Writer):
+            def write(self, item):
+                events.append(item)
+
+            def close(self):
+                events.append("sink.close")
+        p = Provider("org.example.sw", namespace="sw")
+
+        @p.effect(output="Any")
+        def source(ctx):
+            return Src()
+
+        @p.effect(output="Any")
+        def sink(ctx):
+            return Sink()
+        self.rt.register(p)
+
+    def test_4_deep_items_and_bytes_anywhere(self):
+        events = []
+        self.sink_world(events)
+        v = self.go('do Extension { w <- sw.sink({}); <- attempt(w.write(reduce(range(5000), {}, (a, i) => {x: a}))) }')
+        self.assertEqual(v.tag, "ok")
+        self.go('do Extension { w <- sw.sink({}); _ <- w.write([bytes.from_text("a")]); '
+                '<- w.write(some(bytes.from_text("b"))) }')
+        written = [e for e in events if e != "sink.close"]
+        self.assertEqual(written[-2], [b"a"])
+        self.assertEqual(written[-1].value, b"b")
+
+    def test_5_effects_is_linear(self):
+        import time
+        p = Provider("org.example.mailer", namespace="mailer")
+
+        @p.effect(input="{to: List<Str>}", output="Null")
+        def send(ctx, to):
+            return None
+        self.rt.register(p)
+        m = self.rt.run('let xs = map(range(6000), str); extension.sudo(Extension.sequence(map(range(6000), '
+                        '_ => mailer.send({to: xs}))))')
+        t = time.time()
+        self.rt.inspect(m)
+        self.assertLess(time.time() - t, 1.0)
+
+    def test_6_a_cancelled_all_cancels_its_tasks(self):
+        # the computation goes on after the timeout: the write must not happen meanwhile
+        v = self.arun('do Extension { r <- attempt(async.timeout(async.all([Extension.flat_map(async.sleep(0.2), '
+                      '_ => files.read({of: ref("File", "/public/a.md")}))]), 0.05)); '
+                      '_ <- async.sleep(0.4); <- Extension.pure(r) }')
+        self.assertEqual(v.value["code"], "timeout")
+        self.assertEqual(self.log, [])                  # the late read never ran
+
+    def test_7_copy_closes_the_sink_even_if_the_source_fails_to_close(self):
+        events = []
+        self.sink_world(events, fail_close=True)
+        v = self.go('do Extension { a <- sw.source({}); b <- sw.sink({}); <- attempt(stream.copy(a, b)) }')
+        self.assertEqual(v.value["code"], "failed")
+        self.assertIn("sink.close", events)
+
+
+if __name__ == "__main__":
+    unittest.main()

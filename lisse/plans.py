@@ -67,7 +67,7 @@ def b_effects(plan):
     if type(plan) is not Extension:
         raise Fault("type", f"effects: expected an Extension, got {describe(plan)}")
     known, dynamic = [], False
-    work, n = [plan], 0
+    work, n, seen = [plan], 0, set()
     while work:
         node = work.pop().node
         h = node[0]
@@ -76,8 +76,20 @@ def b_effects(plan):
             yield Call(S._TICK, [])
         if h == "invoke":
             known.append({"cmd": node[1], "args": node[2]})
-            if not dynamic and _holds_extension(node[2]):
-                dynamic = True          # an operation given computations (async.spawn, ...) may run anything
+            if not dynamic:             # an operation given computations (async.spawn, ...) may run anything
+                scan = [node[2]]
+                while scan and not dynamic:
+                    x = scan.pop()
+                    t = type(x)
+                    if t is Extension:
+                        dynamic = True
+                    elif (t is dict or t is list or t is Tagged) and id(x) not in seen:
+                        seen.add(id(x))         # shared across the whole walk: each container once (linear)
+                        n += 1
+                        if n % S.TICK_EVERY == 0:
+                            yield Call(S._TICK, [])
+                        scan.extend(x.values() if t is dict else x if t is list
+                                    else ([x.value] if x.has_value else []))
         elif h == "map" or h == "attempt" or h == "sudo":
             work.append(node[1])
         elif h == "restrict":
@@ -90,22 +102,6 @@ def b_effects(plan):
         elif h == "all":
             work.extend(reversed(node[1]))
     return {"known": known, "dynamic": dynamic}
-
-
-def _holds_extension(v):
-    """Does a value hold an Extension in its data (records, lists, tags)? Iterative."""
-    work, seen = [v], set()
-    while work:
-        x = work.pop()
-        t = type(x)
-        if t is Extension:
-            return True
-        if t is dict or t is list or t is Tagged:
-            if id(x) in seen:
-                continue
-            seen.add(id(x))
-            work.extend(x.values() if t is dict else x if t is list else ([x.value] if x.has_value else []))
-    return False
 
 
 # ------------------------------------------------------------------------------------------------------ executor
