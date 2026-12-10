@@ -1130,6 +1130,7 @@
             }
           } catch (f) {
             if (f instanceof Cancelled) throw f;
+            if (task !== null && task.cancelled) throw new Cancelled();    // cancelled while a failed wait resumed
             thr = f;
           }
         }
@@ -1230,6 +1231,7 @@
         throw new Fault("internal", `${name}'s handler is asynchronous: use execute_async`);
       }
       if (is_thenable(r)) {
+        let abandoned = false;     // the waiting task was cancelled: a late result is closed, never adopted
         return cancellable((async () => {
           let v;
           try {
@@ -1238,12 +1240,12 @@
             if (e instanceof Fault) throw host_fault(e);
             throw new Fault("failed", `${name} failed: ${_exname(e)}: ${_exmsg(e)}`);
           }
-          if (ex.done) {             // the execution ended while the provider worked: nothing adopts the result
+          if (ex.done || abandoned) {   // the execution ended (or the task was cancelled) while the provider worked
             _discard(v);
             throw new Fault("cancelled", "the execution has ended");
           }
           return this._result(cmd, v, live);
-        })(), () => _abandon(r));
+        })(), () => { abandoned = true; _abandon(r); });
       }
       return this._result(cmd, r, live);
     }

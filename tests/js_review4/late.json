@@ -1,0 +1,5 @@
+{"sources": {
+ "allow_all": "auth.allow_all",
+ "late_running": "do Extension { r <- attempt(async.timeout(slowopen.open({}), 0.01)); _ <- async.sleep(0.3); s <- slowopen.status({}); <- Extension.pure(s) }"
+},
+"types": ["{text: Str}", "Null", "Any", "{}", "Int"]}

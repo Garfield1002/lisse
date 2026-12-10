@@ -355,9 +355,15 @@ def _op_pipe(rt, ex, st, a):
                 await _provider_await("copy", w)
             n += 1
             await asyncio.sleep(0)               # let other tasks run between items
-        for r in close_both():
+        err = None
+        for r in close_both():                  # await every close, whatever the others do
             if inspect.isawaitable(r):
-                await _provider_await("close", r)
+                try:
+                    await _provider_await("close", r)
+                except Fault as f:
+                    err = err or f
+        if err is not None:
+            raise err
         return n
     return step_async() if ex.is_async else step_sync()
 

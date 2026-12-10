@@ -1,0 +1,5 @@
+{"sources": {
+ "ask_writes": "r => if r.operation == \"logp.write\" then auth.ask else auth.allow",
+ "window_fail": "do Extension { c <- async.spawn(Extension.flat_map(async.sleep(0.05), _ => bad.boom({}))); a <- async.spawn(extension.sudo(Extension.flat_map(async.sleep(0.01), _ => Extension.flat_map(attempt(async.await(c.promise)), _ => logp.write({text: \"elevated write by a cancelled task\"}))))); m <- async.spawn(Extension.flat_map(attempt(async.await(c.promise)), _ => a.cancel())); _ <- async.sleep(0.2); <- async.poll(a.promise) }"
+},
+"types": ["{text: Str}", "Null", "Any", "{}"]}
