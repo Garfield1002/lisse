@@ -1,7 +1,7 @@
 # Lisse modules
 
-Status: stage 5 (2026-12-09). Implemented by `lisse/modules.py` (resolution, loaders), `Parser.module` and
-`Desugar.module` (surface), and `Runtime(modules=...)` (spec §34–§37).
+Status: stage 5 (2026-12-09). Implemented by `lisse/modules.py` (resolution, loaders), `Parser.module` in
+`lisse/parser.py` (surface), and `Runtime(modules=...)` (spec §34–§37).
 
 ## 1. A module is a record
 

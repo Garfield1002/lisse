@@ -41,14 +41,19 @@
   const LIB = new Map([["+", "add"], ["-", "sub"], ["*", "mul"], ["/", "div"], ["%", "mod"], ["==", "eq"],
     ["!=", "neq"], ["<", "lt"], ["<=", "lte"], [">", "gt"], [">=", "gte"]]);
   const BLOCKED = new Map([["lambda", "`_` inside `x => ...`: name the outer value instead of `_`"],
+    ["type", "`_` in a type: write the function out (x => ...)"],
     ["let", "`_` in a let's value: write the function out (x => ...)"],
     ["do", "`_` as a placeholder inside a do block: name it (x => ...); `_ <- m` ignores a result"],
     ["default", "`_` in a parameter's default"]]);
   const TYPE_TOKENS = new Set([",", "<", ">", ">=", "(", ")", "[", "]", "{", "}", ":", "?", "|", "->", "...", "."]);
+  const OPENERS = ["(", "[", "{"], CLOSERS = [")", "]", "}"];
+  const MAX_RETURN_TYPE = 512;                  // tokens: a lambda's return type is looked for no further
   const NO = Object.freeze({ NO: true });      // no default (a default may be null)
 
   // KEYWORDS - {"null"}, TAG_HELPERS | {"none"}
   const KEYWORDS_NOT_NULL = new Set([...KEYWORDS].filter(k => k !== "null"));
+  // TYPE_TOKENS - set(OPENERS) - set(CLOSERS)
+  const RETURN_TYPE_TOKENS = new Set([...TYPE_TOKENS].filter(v => !OPENERS.includes(v) && !CLOSERS.includes(v)));
   const TAG_HELPERS_NONE = new Set([...TAG_HELPERS, "none"]);
 
   class ParseError extends ValueError {
@@ -259,6 +264,39 @@
     return out.join("") + s.slice(i);
   }
 
+  function structure(toks) {
+    /* -> [match, closes]: match maps each bracket token's index to its partner's; closes is the set of indices of
+       the '<' that a '>' closes with only tokens a type may hold between, at their own bracket level (inside a nested
+       bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated. */
+    const match = new Map(), closes = new Set(), opened = [], levels = [[]];
+    for (let k = 0; k < toks.length; k++) {
+      const t = toks[k];
+      const v = t.kind === "op" ? t.value : null;
+      if (OPENERS.includes(v)) {
+        opened.push(k);
+        levels.push([]);
+      } else if (CLOSERS.includes(v)) {
+        if (opened.length && toks[opened[opened.length - 1]].value === OPENERS[CLOSERS.indexOf(v)]) {
+          const o = opened.pop();
+          match.set(o, k);
+          match.set(k, o);
+          levels.pop();                                   // its pending '<' never close
+        } else {
+          levels[levels.length - 1] = [];                 // a stray closer ends this level
+        }
+      } else if (v === "<") {
+        levels[levels.length - 1].push(k);
+      } else if (v === ">" || v === ">=") {
+        if (levels[levels.length - 1].length)
+          closes.add(levels[levels.length - 1].pop());
+      } else if (v !== null && !TYPE_TOKENS.has(v) || v === null && (
+        !["name", "str", "num", "tag"].includes(t.kind) || t.kind === "name" && KEYWORDS_NOT_NULL.has(t.value))) {
+        levels[levels.length - 1] = [];                   // not a type token: the pending '<' at this level are comparisons
+      }
+    }
+    return [match, closes];
+  }
+
   // ------------------------------------------------------------------------------------------------------ the parser
 
   class Frame {
@@ -271,10 +309,6 @@
   }
 
   function union(a, b) { return new Set([...a, ...b]); }
-  function intersects(a, b) {
-    for (const x of a) if (b.has(x)) return true;
-    return false;
-  }
 
   class Parser {
     constructor(src) {
@@ -286,9 +320,10 @@
       this.n = 0;
       this.depth = 0;
       this.statements = 0;
+      [this.pair, this.closes] = structure(this.toks);
       this.bound = new Map();       // name -> how many local bindings of it are in scope
-      this.extra = new Set();       // more names in scope, for library references only (see `relib`)
-      this.asked = new Set();       // the library names referred to (see `relib`)
+      this.extra = new Set();       // names about to be bound, in scope for library references only: a function's
+                                    // parameters in its types and defaults, a letrec's names in all its values
       this.called = false;
     }
 
@@ -392,27 +427,24 @@
 
     lib(name) {
       /* The library's `name`, which no local binding can capture. */
-      this.asked.add(name);
       return this.local(name) || this.extra.has(name) ? "lisse:" + name : name;
     }
 
-    relib(parse, names_of) {
-      /* parse(), again with names_of(result) in scope for library references if it referred to one of them: a
-         function's parameters (and a letrec's names) are in scope in the types and defaults written before them. */
-      const save = this.i, asked = this.asked, extra = this.extra;
-      this.asked = new Set();
+    extended(names, parse, ...a) {
+      /* parse() with names in scope for library references only. */
+      const extra = this.extra;
+      this.extra = union(this.extra, names);
       try {
-        let out = parse.call(this);
-        if (intersects(names_of(out), this.asked)) {
-          this.i = save;
-          this.extra = union(extra, names_of(out));
-          out = parse.call(this);
-        }
-        return out;
+        return parse.apply(this, a);
       } finally {
-        this.asked = union(asked, this.asked);
         this.extra = extra;
       }
+    }
+
+    skip(k) {
+      /* The index after token k, a bracket group skipped whole. */
+      return this.toks[k].kind === "op" && OPENERS.includes(this.toks[k].value)
+        ? (this.pair.has(k) ? this.pair.get(k) : k) + 1 : k + 1;
     }
 
     // -- `_` placeholders
@@ -500,7 +532,7 @@
     let_head() {
       /* `let pat [: T] = e` or `letrec f [: T] = e and ...` -> [names bound, wrap(body)]. */
       if (this.eat("letrec", "name")) {
-        const binds = this.relib(() => this.letrec_binds(), b => new Set(b.keys()));
+        const binds = this.extended(this.letrec_names(), this.letrec_binds);
         return [Array.from(binds.keys()), body => ["letrec", binds, body]];
       }
       this.i += 1;
@@ -521,8 +553,31 @@
       return typeof pat === "string" ? body => ["let", new Map([[pat, v]]), body] : body => ["match", v, [pat, body]];
     }
 
+    letrec_names() {
+      /* The names a letrec binds, read ahead (each value may use them all): the first, and each after an `and`
+         of this letrec, not of a let or letrec inside a value (each of those ends at its own `;`). */
+      let k = this.i, inner = 0;
+      const names = [];
+      if (this.toks[k].kind === "name")
+        names.push(this.toks[k].value);
+      while (this.toks[k].kind !== "eof" && !(this.toks[k].kind === "op" && CLOSERS.includes(this.toks[k].value))) {
+        const t = this.toks[k];
+        if (t.kind === "name" && (t.value === "let" || t.value === "letrec")) {
+          inner += 1;
+        } else if (t.kind === "op" && t.value === ";") {
+          if (!inner)
+            break;
+          inner -= 1;
+        } else if (t.kind === "name" && t.value === "and" && !inner && this.toks[k + 1].kind === "name") {
+          names.push(this.toks[k + 1].value);
+        }
+        k = this.skip(k);
+      }
+      return names;
+    }
+
     letrec_binds() {
-      const names = [], out = new Map();     // every name is in scope in every value (see relib)
+      const names = [], out = new Map();     // every name is in scope in every value (see letrec_names)
       try {
         while (true) {
           const t = this.tok, name = this.name();
@@ -540,31 +595,71 @@
     }
 
     try_lambda() {
-      /* x => e, _ => e, (params) [: T] => e; null (position restored) if this isn't a lambda. */
-      const t = this.tok, save = this.i;
+      /* x => e, _ => e, (params) [: T] => e; null (nothing read) if this isn't a lambda. A `(` starts one when its
+         `)` is followed by `=>`, or by `:` and a return type then `=>`: decided by looking, never by trying. */
+      const t = this.tok;
       if ((t.kind === "name" || t.kind === "under") && this.peek("=>") && !KEYWORDS.has(t.value)) {
         this.i += 2;
         return this.lambda_body([[t.value, t.value !== "_" ? [this.bindable(t.value, t)] : [], null, NO]], null);
       }
-      let head;
-      try {
-        head = this.at("(") && this.relib(() => this.lambda_head(), h => {
-          const s = new Set();
-          for (const p of h[0]) if (typeof p[0] === "string") for (const n of p[1]) s.add(n);
-          return s;
-        });
-      } catch (ex) {
-        if (!(ex instanceof ParseError)) throw ex;
-        head = null;
-      }
-      if (!head || !this.at("=>")) {
-        this.i = save;
+      if (!(this.at("(") && this.lambda_at(this.i)))
         return null;
-      }
+      const head = this.extended(this.param_names(this.i), this.lambda_head);
+      this.expect("=>");
       if (head[0].length > 1 && head[0].some(p => p[0] === "_"))
         this.err("`_` is the placeholder's parameter: name the parameters", t);
-      this.i += 1;
       return this.lambda_body(head[0], head[1]);
+    }
+
+    lambda_at(i) {
+      const j = this.pair.get(i);
+      if (j === undefined || this.toks[j + 1].kind !== "op")
+        return false;
+      if (this.toks[j + 1].value === "=>")
+        return true;
+      if (this.toks[j + 1].value !== ":")
+        return false;
+      let k = j + 2, angle = 0;                 // a return type (what a type may hold), then =>
+      for (let n = 0; n < MAX_RETURN_TYPE; n++) {
+        const t = this.toks[k];
+        const v = t.kind === "op" ? t.value : null;
+        if (v === "=>")
+          return angle === 0;
+        if (OPENERS.includes(v)) {
+          if (!this.pair.has(k))
+            return false;
+        } else if (v === "<") {
+          angle += 1;
+        } else if (v === ">" || v === ">=") {
+          angle -= 1;
+          if (angle < 0)
+            return false;
+        } else if (v !== null) {
+          if (!(angle === 0 ? [".", "|", "->"].includes(v) : RETURN_TYPE_TOKENS.has(v)))
+            return false;
+        } else if (!(["str", "num", "tag"].includes(t.kind) || t.kind === "name" && (!KEYWORDS.has(t.value) ||
+          t.value === "null"))) {
+          return false;
+        }
+        k = this.skip(k);
+      }
+      return false;
+    }
+
+    param_names(i) {
+      /* The names of a lambda's plain parameters (`(a, b: T = d)`), read ahead: each is in scope in every
+         parameter's type and default. */
+      const names = [], j = this.pair.get(i);
+      let k = i + 1;
+      while (k < j) {
+        const t = this.toks[k], n = this.toks[k + 1];
+        if (t.kind === "name" && !KEYWORDS.has(t.value) && n.kind === "op" && [":", "=", ",", ")"].includes(n.value))
+          names.push(t.value);
+        while (k < j && !(this.toks[k].kind === "op" && this.toks[k].value === ","))
+          k = this.skip(k);
+        k += 1;
+      }
+      return names;
     }
 
     lambda_head() {
@@ -578,7 +673,7 @@
           this.err(`${both.sort(cp_compare)[0]} is bound twice`, t);
         for (const n of own) seen.add(n);
         const ty = this.eat(":") ? this.type() : null;
-        return [pat, own, ty, this.eat("=") ? this.within(new Frame("default"), this.pipe) : NO];
+        return [pat, own, ty, this.eat("=") ? this.within(new Frame("default"), this.nested, this.pipe) : NO];
       };
       const params = this.items("(", ")", param);
       return [params, this.eat(":") ? this.type() : null];
@@ -608,7 +703,7 @@
         const lam = this.try_lambda(), t = this.tok;
         if (lam !== null) {
           left = [lam, left];
-        } else if (t.kind === "name" && BUILTINS.has(t.value) && !this.local(t.value) && this.peek("(")) {
+        } else if (t.kind === "name" && BUILTINS.has(t.value) && !this.local(t.value) && this.peek("(", true)) {
           this.i += 1;                                     // xs |> take(5): xs is the built-in's first argument
           left = this.postfix([t.value, left].concat(this.args(t.value, 1)));
         } else {                                           // x |> g(a) is g(x, a); x |> g is g(x)
@@ -722,7 +817,7 @@
       if (t.kind === "name" && t.value === "match")
         return this.match();
       if (t.kind === "name" && t.value === "if") {
-        const c = this.pipe();
+        const c = this.nested(this.pipe);
         this.expect("then", "expected 'then' after the condition of if", "name");
         const a = this.expr();
         this.expect("else", "expected 'else' (if c then a else b)", "name");
@@ -757,7 +852,7 @@
           return void open_.push(true);
         if (t.kind !== "name" && t.kind !== "str")
           this.err("expected a field name");
-        if (fields.has(t.value) && !typed)
+        if (fields.has(t.value))
           this.err(`field ${t.value} given twice`);
         this.i += 1;
         if (this.at("?") && (typed || this.peek(":"))) {
@@ -877,27 +972,27 @@
     }
 
     try_bind_head() {
-      /* `pat [: T] <-` -> [pattern, names, type], or null (position restored). */
-      const save = this.i, extra = this.extra;
-      try {
-        const [pat, own] = this.pattern();
-        this.extra = union(extra, typeof pat === "string" ? own : []);    // its type sees the name
-        const ty = this.eat(":") ? this.type() : null;
-        if (this.eat("<-"))
-          return [pat, own, ty];
-      } catch (ex) {
-        if (!(ex instanceof ParseError)) throw ex;
-      } finally {
-        this.extra = extra;
-      }
-      this.i = save;
-      return null;
+      /* `pat [: T] <-` -> [pattern, names, type], or null (nothing read): a statement binds when `<-` comes before
+         its `;` (outside brackets `<-` means nothing else), decided by looking, never by trying. */
+      let k = this.i;
+      while (!(this.toks[k].kind === "eof" || this.toks[k].kind === "op" && [";", "<-"].includes(this.toks[k].value) ||
+        this.toks[k].kind === "op" && CLOSERS.includes(this.toks[k].value)))
+        k = this.skip(k);
+      if (!(this.toks[k].kind === "op" && this.toks[k].value === "<-"))
+        return null;
+      const [pat, own] = this.pattern();
+      const ty = this.eat(":") ? this.extended(typeof pat === "string" ? own : [], this.type) : null;   // it sees the name
+      this.expect("<-");
+      return [pat, own, ty];
     }
 
     // -- patterns -> [canonical pattern, the names it binds]
     pattern() {
-      const own = [];
-      return [this.nested(this._pattern, own), own];
+      const own = [], t = this.tok;
+      const pat = this.nested(this._pattern, own);
+      if (new Set(own).size < own.length)
+        this.err(`${own.find(n => own.indexOf(n) !== own.lastIndexOf(n))} is bound twice in this pattern`, t);
+      return [pat, own];
     }
 
     _pattern(own) {
@@ -924,8 +1019,12 @@
       }
       if (this.at("["))
         return ["list"].concat(this.items("[", "]", () => this.nested(this._pattern, own)));
-      if (this.at("{"))
-        return new Map(this.items("{", "}", () => this.field_pattern(own)));
+      if (this.at("{")) {
+        const fields = this.items("{", "}", () => this.field_pattern(own));
+        if (new Set(fields.map(f => f[0])).size < fields.length)
+          this.err("a field is matched twice in this pattern", t);
+        return new Map(fields);
+      }
       this.err("expected a pattern");
     }
 
@@ -944,6 +1043,10 @@
 
     // -- types: canonical type expressions
     type() {
+      return this.within(new Frame("type"), this._type);     // a `_` never escapes a type
+    }
+
+    _type() {
       const parts = [this.nested(this.type_atom)];
       while (this.eat("|"))
         parts.push(this.nested(this.type_atom));
@@ -951,26 +1054,8 @@
     }
 
     angle_closes(i) {
-      /* Does the '<' at token i close with a '>', with only tokens a type may hold between? */
-      let angle = 0, nest = 0;
-      const OPEN = ["(", "[", "{"], CLOSE = [")", "]", "}"];
-      for (let k = i; k < this.toks.length; k++) {
-        const t = this.toks[k];
-        const v = t.kind === "op" ? t.value : null;
-        if (nest > 0 && t.kind !== "eof") {               // inside brackets anything goes: refine(Int, x => x > 0)
-          nest += OPEN.includes(v) - CLOSE.includes(v);
-        } else if (v !== null) {
-          if (!TYPE_TOKENS.has(v))
-            return false;
-          angle += (v === "<") - (v === ">" || v === ">=");
-          nest += OPEN.includes(v) - CLOSE.includes(v);
-          if ((v === ">" || v === ">=") && angle === 0 || nest < 0)
-            return nest >= 0;
-        } else if (!["name", "str", "num", "tag"].includes(t.kind) || t.kind === "name" && KEYWORDS_NOT_NULL.has(t.value)) {
-          return false;
-        }
-      }
-      return false;
+      /* Does the '<' at token i close with a '>', with only tokens a type may hold between? (see structure) */
+      return this.closes.has(i);
     }
 
     type_args() {
@@ -1006,7 +1091,7 @@
         this.err(`unexpected ${py_repr(t.value)} in a type`);
       if (t.kind === "name" && (t.value === "null" || TYPE_NAMES.has(t.value) && !this.peek("(", true))) {
         this.i += 1;
-        return t.value === "null" ? "Null"
+        return t.value === "null" ? this.lib("Null")
           : this.type_ctor(t, this.at("<") && !this.tok.space ? this.type_args() : []);
       }
       if (t.kind === "name" && !this.peek("(", true) && this.peek("<", true)) {
@@ -1031,10 +1116,10 @@
       const arity = ARITY.get(t.value);
       if (args.length > arity)
         this.err(`${t.value} takes ${arity} type parameter${arity !== 1 ? "s" : ""}`, t);
-      for (let k = args.length; k < arity; k++) args.push("Any");
+      for (let k = args.length; k < arity; k++) args.push(this.lib("Any"));     // List is List<Any>
       if (t.value === "Ref") {                // Ref<Any>, Ref<File>, Ref<"doc:file">, Ref<doc:file>
         let a = args[0];
-        if (a !== "Any" && !(Array.isArray(a) && a[0] === "quote"))
+        if (a !== "Any" && a !== this.lib("Any") && !(Array.isArray(a) && a[0] === "quote"))
           a = typeof a === "string" && !TYPE_NAMES.has(a) ? ["quote", a]
             : this.err("Ref<...> takes an interface name (Ref<content>) or Any", t);
         return [this.lib("Ref"), a];
@@ -1081,7 +1166,7 @@
 
   L.parser = {
     MAX_SOURCE, MAX_DEPTH, MAX_STATEMENTS, BUILTINS, FN_PARAMS, TAG_HELPERS, ARITY, TYPE_NAMES, KEYWORDS, CONSTANTS,
-    BINARY, LIB, BLOCKED, TYPE_TOKENS, NO, ParseError, TOKEN, ESCAPES, U_ESCAPE, Tok, lex, unescape, Frame, Parser,
+    BINARY, LIB, BLOCKED, TYPE_TOKENS, OPENERS, CLOSERS, MAX_RETURN_TYPE, NO, ParseError, TOKEN, ESCAPES, U_ESCAPE, Tok, lex, unescape, structure, Frame, Parser,
     param, _run, parse, parse_module,
     py_repr,     // JS helper (no Python counterpart): Python's repr, for messages
   };

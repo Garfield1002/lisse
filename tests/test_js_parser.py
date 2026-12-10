@@ -5,10 +5,14 @@ sources in tests/parser_corpus.json, seeded mutations of them, and hand-written 
 escapes, numbers, nesting, the source limit). Run through one node process (js/check.js --parse). Skipped when node
 is missing.
 
-One known difference: where Python runs out of stack before MAX_DEPTH stops it (`!!!...x`, `a ?? b ?? ...`,
-`a ? b : c ? ...`, `- - - x` recurse without `nested`), both refuse the source as "nested too deeply for the parser
-(the host stack ran out)", but at a depth that depends on each host's stack (docs/PORTABILITY.md): such sources
-are only checked not to crash in JavaScript."""
+Every construct that recurses goes through `nested`, so MAX_DEPTH stops deep sources in both before either host's
+stack runs out. Should a source still exhaust Python's stack, both refuse it as "nested too deeply for the parser
+(the host stack ran out)", but at a depth that depends on each host's stack (docs/PORTABILITY.md): such sources are
+only checked not to crash in JavaScript (counted as "past Python's stack"; none in the corpus).
+
+test_lookahead_is_linear: the parser decides lambdas, `<-` bindings and type arguments by looking ahead over the
+tokens (`structure`, `lambda_at`), never by trying and rewinding; sources that made the old speculative parser
+exponential or quadratic must parse fast in JavaScript too."""
 
 import glob
 import json
@@ -17,6 +21,7 @@ import random
 import re
 import shutil
 import subprocess
+import time
 import unittest
 
 from lisse import parser as P
@@ -74,11 +79,28 @@ def python_result(kind, src):
         return "ast " + ast_text((P.parse_module if kind == "module" else P.parse)(src))
     except P.ParseError as e:
         return ["error", e.message, e.line, e.col]
-    except OverflowError:
-        # lisse/parser.py lex(): math.isfinite(value) on an integer of 309 to 400 digits at or past MAX_FLOAT_INT
-        # raises OverflowError instead of ParseError "number too large" (a Python bug, reported); JavaScript says
-        # "number too large"
-        return "overflow"
+
+
+def L(n):
+    return "0" if n == 0 else f"c ? (x): f({L(n - 1)})"
+
+
+def R(n):
+    return "0" if n == 0 else f"(get = {R(n - 1)}) => 0"
+
+
+# each made the speculative parser exponential or quadratic
+LINEAR = ["(x: f(" * 60 + "1" + "))" * 60, L(60), R(60), "A<" * 32767 + "A", "if " * 3000 + "x"]
+TIMED = r"""
+const P = require(process.argv[1]).parser;
+const out = [];
+for (const s of JSON.parse(require("fs").readFileSync(0, "utf8"))) {
+  const t = process.hrtime.bigint();
+  try { P.parse(s); } catch (e) { if (!(e instanceof P.ParseError)) throw e; }
+  out.push(Number(process.hrtime.bigint() - t) / 1e9);
+}
+console.log(JSON.stringify(out));
+"""
 
 
 def edge_cases():
@@ -127,6 +149,15 @@ def edge_cases():
         nest("do Option { x <- ", "; <- x }", 60, "some(1)"), nest("match x { _ => ", " }", 120),
         "if a then " * 120 + "1" + " else 2" * 120, nest("f(", ")", 200), "1" + " + 1" * 5000,
         "do Option { " + "x <- some(1); " * 251 + "<- x }", "do Option { " + "x <- some(1); " * 249 + "<- x }",
+        *[s for n in (100, 101) for s in (
+            nest("f(", ")", n), nest("{a: ", "}", n), nest("match x { _ => ", " }", n), "match " * n + "x" +
+            " { _ => 1 }" * n, "(a = " * n + "0" + ") => 0" * n, "if a then 1 else " * n + "2",
+            "if " * n + "x" + " then 1 else 2" * n, "!" * n + "x")],
+        # lookahead instead of speculation: lambdas, binds, letrec names, duplicates
+        "c ? (a): x<y>=z", "(a, a) => a", "(a = g(_)) => a", "let x: f(_) = 1; x", "let [a, a] = [1, 2]; a",
+        "match {a: 1} { {a: x, a: y} => x }", "let r: {a: Int, a: Str} = {a: 1}; r", "xs |> take (5)",
+        "let Null = Int; let x: null = null; x", "letrec add = x => x + 1 and g = 2; add(g)",
+        "let f = (get = 1, add = 2) => get + add; f()", "A<(x)>", *LINEAR,
         # the source limit (code points)
         "x" * 65537, "1" + " " * 65535, "1" + " " * 65536, "😀" * 65537, '"' + "😀" * 65534 + '"',
         '"' + "😀" * 65535 + '"',
@@ -199,8 +230,6 @@ class JavaScriptParser(unittest.TestCase):
                 continue
             if isinstance(js, dict) and "error" in js:
                 js = ["error"] + js["error"]
-            if py == "overflow":
-                py = js if isinstance(js, list) and js[1] == "number too large" else py
             if js != py:
                 bad.append((kind, src, py, js))
             elif isinstance(py, str):
@@ -212,6 +241,13 @@ class JavaScriptParser(unittest.TestCase):
         self.assertEqual(bad[:5], [])
         self.assertGreater(asts, 3000)
         self.assertGreater(errors, 10000)
+
+    def test_lookahead_is_linear(self):
+        p = subprocess.run([NODE, "-e", TIMED, os.path.join(ROOT, "js", "lisse.js")], input=json.dumps(LINEAR),
+                           capture_output=True, text=True, encoding="utf-8", timeout=120, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr[-4000:])
+        for src, seconds in zip(LINEAR, json.loads(p.stdout)):
+            self.assertLess(seconds, 2, src[:60])
 
     def test_conformance_parse_errors_have_no_core(self):
         # js/check.js runs every conformance source through the JS parser (test_js.JavaScript.test_conformance);

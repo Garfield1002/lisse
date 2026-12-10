@@ -23,7 +23,8 @@ strict`. The core's special forms `quote fn let letrec if match` are reserved: t
 After `.` or `?.` a number is an integer field: `t.0.1` is `t.0` then `.1`. Whitespace matters in one place: `f(x)`
 is a call, `f (x)` is not (`#t(x)` is a tag with a value, `#t (x)` a tag then a parenthesis).
 
-Integers are below 2^53; decimals are finite doubles; a number has at most 400 characters.
+Numbers are doubles: integers are exact below 2^53, and a larger literal becomes the nearest double (so
+`9007199254740993` is `9007199254740992`); a literal must be finite and have at most 400 characters.
 
 ## 2. Grammar
 
@@ -53,8 +54,9 @@ primary    = number | string | "true" | "false" | "null" | "_" | name
            | "(" expr ")" | "[" [ expr { "," expr } [ "," ] ] "]" | record
            | "if" pipe "then" expr "else" expr
            | "match" expr "{" pattern "=>" expr { "," pattern "=>" expr } [ "," ] "}"
-           | typename "<" type { "," type } ">" ;                  (* List<Int> as a value; see §5 *)
-record     = "{" [ field { "," field } [ "," ] ] [ "..." ] "}" ;
+           | typename "<" type { "," type } ">"                    (* List<Int> as a value; see §5 *)
+           | "let" ... | "letrec" ... | "do" ... ;                 (* as in expr: 1 + let x = 2; x *)
+record     = "{" [ item { "," item } [ "," ] ] "}" ;               item = field | "..." ;   (* "..." last *)
 field      = ( name | string ) [ "?" ] ":" expr | name ;           (* {x} is {x: x} *)
 
 statements = { statement ";" } last ;
@@ -120,10 +122,10 @@ parser writes `lisse:add` instead, a name only the library has, so operators alw
 **`do` blocks.** `do M { x <- m; let y = e; f(x, y) }` sequences computations in the dictionary `M` (spec/
 dictionaries.md): `x <- m` binds a result, `let` binds a value, `m;` runs `m` and ignores its result, the last line
 is a value (wrapped with `M.pure`) or `<- m` (a computation, used as is). Without `M` the dictionary is that of the
-first computation bound (`context_for`), so a block must bind at least once. The block's dictionary is held in a
+first computation bound (`context_for`), so a block without `M` must bind (`x <- m` or `m;`) or end with `<- m`. The block's dictionary is held in a
 fresh variable and every step is `C.flat_map(m, x => rest)`.
 
-**The placeholder `_`.** In a call argument, `_` makes that argument a function: `map(xs, _ * 2)` is
+**The placeholder `_`.** In a call argument (never in a type: `(x: f(_)) => x` is refused), `_` makes that argument a function: `map(xs, _ * 2)` is
 `map(xs, x => x * 2)`, `filter(xs, _.done)` likewise. A bare `_` argument stands for the enclosing argument's
 parameter instead: `map(xs, f(_, 1))` is `map(xs, x => f(x, 1))`. For the built-ins (`map`, `filter`, `reduce`,
 `any`, `all`, `find`, `count`, `group_by`, `sort_by`, `flat_map`, `traverse`, `compose`) only their function
@@ -133,10 +135,14 @@ parameter `_` names.
 
 ## 5. Ambiguities, and how they are read
 
-* `<`: `List<Int>` is a type when the name is a built-in type (not shadowed); `Tree<T>` is a type when a `>`
-  closes it with only type tokens between; otherwise `<` compares (`n<m`). In a type annotation it is always a type.
+* `<`: with no space before it, after a capitalized name, `<` opens type arguments when the name is a built-in
+  type (not shadowed: `List<Int>`) or when a `>` closes it with only type tokens between (`Tree<T>`); otherwise it
+  compares (`n<m`, `tree<t>`, `List <Int>`). In a type annotation, a name followed by a glued `<` takes type
+  arguments.
   A `>=` right after a type is split: `let x: List<Int>= [1]`.
-* `(`: `(a, b) => e` is a lambda; `(e)` a parenthesized expression. The parser tries the lambda reading first.
+* `(`: a lambda when its `)` is followed by `=>`, or by `:`, a return type and `=>`: `(a, b) => e`,
+  `(x): Int => e`; otherwise a parenthesized expression (`c ? (a) : b`). The parser decides by looking ahead over
+  matched brackets, never by trying one reading and then the other, so parsing takes linear time.
 * `x <- m` in a `do` block is a binding; anywhere else `<-` is an error (write `a < -1` to compare).
 * `{`: in an expression, a record, or a record type if it has `b?:` or `...`.
 * Function types `(A) -> B` and unions `A | B` are written only where a type is expected (after `:`); as a value,
@@ -144,6 +150,7 @@ parameter `_` names.
 
 ## 6. Limits
 
-Source of at most 65536 characters; nesting (parentheses, brackets, patterns, types) of at most 100; at most 250
-`do` statements, counting nested blocks. Errors are `ParseError(message, line, col)`, columns counting characters
+Source of at most 65536 characters; nesting (parentheses, brackets, patterns, types, operators, `if`) of at most
+100, the same in both implementations; at most 250 `do` statements, counting nested blocks. A name is bound at
+most once in one pattern, and a field appears at most once in a record or record pattern. Errors are `ParseError(message, line, col)`, columns counting characters
 (code points).

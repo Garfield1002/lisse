@@ -8,6 +8,7 @@ shadows `add`. A `_` placeholder makes a function of the argument around it: `ma
 
 import math
 import re
+import sys
 
 from .core import SPECIAL
 from .values import SAFE, MAX_FLOAT_INT, norm
@@ -33,10 +34,13 @@ BINARY = {"||": 3, "&&": 4, "==": 5, "!=": 5, "<": 6, "<=": 6, ">": 6, ">=": 6, 
 LIB = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod", "==": "eq", "!=": "neq", "<": "lt",
        "<=": "lte", ">": "gt", ">=": "gte"}
 BLOCKED = {"lambda": "`_` inside `x => ...`: name the outer value instead of `_`",
+           "type": "`_` in a type: write the function out (x => ...)",
            "let": "`_` in a let's value: write the function out (x => ...)",
            "do": "`_` as a placeholder inside a do block: name it (x => ...); `_ <- m` ignores a result",
            "default": "`_` in a parameter's default"}
 TYPE_TOKENS = {",", "<", ">", ">=", "(", ")", "[", "]", "{", "}", ":", "?", "|", "->", "...", "."}
+OPENERS, CLOSERS = ("(", "[", "{"), (")", "]", "}")
+MAX_RETURN_TYPE = 512           # tokens: a lambda's return type is looked for no further
 NO = object()                   # no default (a default may be null)
 
 
@@ -114,6 +118,34 @@ def unescape(s, err):
     return "".join(out) + s[i:]
 
 
+def structure(toks):
+    """-> (match, closes): match maps each bracket token's index to its partner's; closes is the set of indices of
+    the '<' that a '>' closes with only tokens a type may hold between, at their own bracket level (inside a nested
+    bracket anything goes: `Tree<refine(Int, x => x > 0)>`). One pass, so no lookahead is ever repeated."""
+    match, closes, opened, levels = {}, set(), [], [[]]
+    for k, t in enumerate(toks):
+        v = t.value if t.kind == "op" else None
+        if v in OPENERS:
+            opened.append(k)
+            levels.append([])
+        elif v in CLOSERS:
+            if opened and toks[opened[-1]].value == OPENERS[CLOSERS.index(v)]:
+                o = opened.pop()
+                match[o], match[k] = k, o
+                levels.pop()                     # its pending '<' never close
+            else:
+                levels[-1] = []                  # a stray closer ends this level
+        elif v == "<":
+            levels[-1].append(k)
+        elif v in (">", ">="):
+            if levels[-1]:
+                closes.add(levels[-1].pop())
+        elif v not in TYPE_TOKENS and v is not None or v is None and (
+                t.kind not in ("name", "str", "num", "tag") or t.kind == "name" and t.value in KEYWORDS - {"null"}):
+            levels[-1] = []                      # not a type token: the pending '<' at this level are comparisons
+    return match, closes
+
+
 # ------------------------------------------------------------------------------------------------------ the parser
 
 class Frame:
@@ -130,9 +162,10 @@ class Parser:
         if len(src) > MAX_SOURCE:
             raise ParseError(f"the source is over {MAX_SOURCE} characters", 1, 1)
         self.toks, self.i, self.frames, self.n, self.depth, self.statements = lex(src), 0, [], 0, 0, 0
+        self.pair, self.closes = structure(self.toks)
         self.bound = {}             # name -> how many local bindings of it are in scope
-        self.extra = frozenset()    # more names in scope, for library references only (see `relib`)
-        self.asked = set()          # the library names referred to (see `relib`)
+        self.extra = frozenset()    # names about to be bound, in scope for library references only: a function's
+                                    # parameters in its types and defaults, a letrec's names in all its values
 
     # -- tokens
     tok = property(lambda self: self.toks[self.i])
@@ -216,22 +249,19 @@ class Parser:
 
     def lib(self, name):
         """The library's `name`, which no local binding can capture."""
-        self.asked.add(name)
         return "lisse:" + name if self.local(name) or name in self.extra else name
 
-    def relib(self, parse, names_of):
-        """parse(), again with names_of(result) in scope for library references if it referred to one of them: a
-        function's parameters (and a letrec's names) are in scope in the types and defaults written before them."""
-        save, asked, extra = self.i, self.asked, self.extra
-        self.asked = set()
+    def extended(self, names, parse, *a):
+        """parse() with names in scope for library references only."""
+        extra, self.extra = self.extra, self.extra | set(names)
         try:
-            out = parse()
-            if names_of(out) & self.asked:
-                self.i, self.extra = save, extra | names_of(out)
-                out = parse()
-            return out
+            return parse(*a)
         finally:
-            self.asked, self.extra = asked | self.asked, extra
+            self.extra = extra
+
+    def skip(self, k):
+        """The index after token k, a bracket group skipped whole."""
+        return self.pair.get(k, k) + 1 if self.toks[k].kind == "op" and self.toks[k].value in OPENERS else k + 1
 
     # -- `_` placeholders
     def boundary(self, parse, passes=False):
@@ -305,7 +335,7 @@ class Parser:
     def let_head(self):
         """`let pat [: T] = e` or `letrec f [: T] = e and ...` -> (names bound, wrap(body))."""
         if self.eat("letrec", "name"):
-            binds = self.relib(self.letrec_binds, set)
+            binds = self.extended(self.letrec_names(), self.letrec_binds)
             return list(binds), lambda body: ["letrec", binds, body]
         self.i += 1
         pat, own = self.pattern()
@@ -321,8 +351,27 @@ class Parser:
             return lambda body, k=self.fresh("_"): ["let", {k: v}, body]
         return (lambda body: ["let", {pat: v}, body]) if isinstance(pat, str) else lambda body: ["match", v, [pat, body]]
 
+    def letrec_names(self):
+        """The names a letrec binds, read ahead (each value may use them all): the first, and each after an `and`
+        of this letrec, not of a let or letrec inside a value (each of those ends at its own `;`)."""
+        k, names, inner = self.i, [], 0
+        if self.toks[k].kind == "name":
+            names.append(self.toks[k].value)
+        while self.toks[k].kind != "eof" and not (self.toks[k].kind == "op" and self.toks[k].value in CLOSERS):
+            t = self.toks[k]
+            if t.kind == "name" and t.value in ("let", "letrec"):
+                inner += 1
+            elif t.kind == "op" and t.value == ";":
+                if not inner:
+                    break
+                inner -= 1
+            elif t.kind == "name" and t.value == "and" and not inner and self.toks[k + 1].kind == "name":
+                names.append(self.toks[k + 1].value)
+            k = self.skip(k)
+        return names
+
     def letrec_binds(self):
-        names, out = [], {}                 # every name is in scope in every value (see relib)
+        names, out = [], {}                 # every name is in scope in every value (see letrec_names)
         try:
             while True:
                 t, name = self.tok, self.name()
@@ -337,23 +386,64 @@ class Parser:
             self.bind(names, -1)
 
     def try_lambda(self):
-        """x => e, _ => e, (params) [: T] => e; None (position restored) if this isn't a lambda."""
-        t, save = self.tok, self.i
+        """x => e, _ => e, (params) [: T] => e; None (nothing read) if this isn't a lambda. A `(` starts one when its
+        `)` is followed by `=>`, or by `:` and a return type then `=>`: decided by looking, never by trying."""
+        t = self.tok
         if t.kind in ("name", "under") and self.peek("=>") and t.value not in KEYWORDS:
             self.i += 2
             return self.lambda_body([[t.value, [self.bindable(t.value, t)] if t.value != "_" else [], None, NO]], None)
-        try:
-            head = self.at("(") and self.relib(self.lambda_head, lambda h: {n for p in h[0] if isinstance(p[0], str)
-                                                                          for n in p[1]})
-        except ParseError:
-            head = None
-        if not head or not self.at("=>"):
-            self.i = save
+        if not (self.at("(") and self.lambda_at(self.i)):
             return None
+        head = self.extended(self.param_names(self.i), self.lambda_head)
+        self.expect("=>")
         if len(head[0]) > 1 and any(p[0] == "_" for p in head[0]):
             self.err("`_` is the placeholder's parameter: name the parameters", t)
-        self.i += 1
         return self.lambda_body(*head)
+
+    def lambda_at(self, i):
+        j = self.pair.get(i)
+        if j is None or self.toks[j + 1].kind != "op":
+            return False
+        if self.toks[j + 1].value == "=>":
+            return True
+        if self.toks[j + 1].value != ":":
+            return False
+        k, angle = j + 2, 0                     # a return type (what a type may hold), then =>
+        for _ in range(MAX_RETURN_TYPE):
+            t = self.toks[k]
+            v = t.value if t.kind == "op" else None
+            if v == "=>":
+                return angle == 0
+            if v in OPENERS:
+                if k not in self.pair:
+                    return False
+            elif v == "<":
+                angle += 1
+            elif v in (">", ">="):
+                angle -= 1
+                if angle < 0:
+                    return False
+            elif v is not None:
+                if v not in ((".", "|", "->") if angle == 0 else TYPE_TOKENS - set(OPENERS) - set(CLOSERS)):
+                    return False
+            elif not (t.kind in ("str", "num", "tag") or t.kind == "name" and (t.value not in KEYWORDS or
+                                                                                t.value == "null")):
+                return False
+            k = self.skip(k)
+        return False
+
+    def param_names(self, i):
+        """The names of a lambda's plain parameters (`(a, b: T = d)`), read ahead: each is in scope in every
+        parameter's type and default."""
+        names, k, j = [], i + 1, self.pair[i]
+        while k < j:
+            t, n = self.toks[k], self.toks[k + 1]
+            if t.kind == "name" and t.value not in KEYWORDS and n.kind == "op" and n.value in (":", "=", ",", ")"):
+                names.append(t.value)
+            while k < j and not (self.toks[k].kind == "op" and self.toks[k].value == ","):
+                k = self.skip(k)
+            k += 1
+        return names
 
     def lambda_head(self):
         """-> ([[pattern, names, type, default]...], return type)."""
@@ -365,7 +455,7 @@ class Parser:
                 self.err(f"{min(seen & set(own))} is bound twice", t)
             seen.update(own)
             ty = self.type() if self.eat(":") else None
-            return [pat, own, ty, self.within(Frame("default"), self.pipe) if self.eat("=") else NO]
+            return [pat, own, ty, self.within(Frame("default"), self.nested, self.pipe) if self.eat("=") else NO]
         params = self.items("(", ")", param)
         return params, self.type() if self.eat(":") else None
 
@@ -388,7 +478,7 @@ class Parser:
             lam, t = self.try_lambda(), self.tok
             if lam is not None:
                 left = [lam, left]
-            elif t.kind == "name" and t.value in BUILTINS and not self.local(t.value) and self.peek("("):
+            elif t.kind == "name" and t.value in BUILTINS and not self.local(t.value) and self.peek("(", True):
                 self.i += 1                                   # xs |> take(5): xs is the built-in's first argument
                 left = self.postfix([t.value, left] + self.args(t.value, 1))
             else:                                             # x |> g(a) is g(x, a); x |> g is g(x)
@@ -486,7 +576,7 @@ class Parser:
         if t.kind == "name" and t.value == "match":
             return self.match()
         if t.kind == "name" and t.value == "if":
-            c = self.pipe()
+            c = self.nested(self.pipe)
             self.expect("then", "expected 'then' after the condition of if", "name")
             a = self.expr()
             self.expect("else", "expected 'else' (if c then a else b)", "name")
@@ -517,7 +607,7 @@ class Parser:
                 return open_.append(True)
             if t.kind not in ("name", "str"):
                 self.err("expected a field name")
-            if t.value in fields and not typed:
+            if t.value in fields:
                 self.err(f"field {t.value} given twice")
             self.i += 1
             if self.at("?") and (typed or self.peek(":")):
@@ -615,25 +705,26 @@ class Parser:
         return wrap
 
     def try_bind_head(self):
-        """`pat [: T] <-` -> (pattern, names, type), or None (position restored)."""
-        save, extra = self.i, self.extra
-        try:
-            pat, own = self.pattern()
-            self.extra = extra | set(own if isinstance(pat, str) else [])   # its type sees the name
-            ty = self.type() if self.eat(":") else None
-            if self.eat("<-"):
-                return pat, own, ty
-        except ParseError:
-            pass
-        finally:
-            self.extra = extra
-        self.i = save
-        return None
+        """`pat [: T] <-` -> (pattern, names, type), or None (nothing read): a statement binds when `<-` comes before
+        its `;` (outside brackets `<-` means nothing else), decided by looking, never by trying."""
+        k = self.i
+        while not (self.toks[k].kind == "eof" or self.toks[k].kind == "op" and self.toks[k].value in (";", "<-") or
+                   self.toks[k].kind == "op" and self.toks[k].value in CLOSERS):
+            k = self.skip(k)
+        if not (self.toks[k].kind == "op" and self.toks[k].value == "<-"):
+            return None
+        pat, own = self.pattern()
+        ty = self.extended(own if isinstance(pat, str) else [], self.type) if self.eat(":") else None   # it sees the name
+        self.expect("<-")
+        return pat, own, ty
 
     # -- patterns -> (canonical pattern, the names it binds)
     def pattern(self):
-        own = []
-        return self.nested(self._pattern, own), own
+        own, t = [], self.tok
+        pat = self.nested(self._pattern, own)
+        if len(set(own)) < len(own):
+            self.err(f"{next(n for n in own if own.count(n) > 1)} is bound twice in this pattern", t)
+        return pat, own
 
     def _pattern(self, own):
         t = self.tok
@@ -657,7 +748,10 @@ class Parser:
         if self.at("["):
             return ["list"] + self.items("[", "]", lambda: self.nested(self._pattern, own))
         if self.at("{"):
-            return dict(self.items("{", "}", lambda: self.field_pattern(own)))
+            fields = self.items("{", "}", lambda: self.field_pattern(own))
+            if len({k for k, _ in fields}) < len(fields):
+                self.err("a field is matched twice in this pattern", t)
+            return dict(fields)
         self.err("expected a pattern")
 
     def field_pattern(self, own):
@@ -674,28 +768,17 @@ class Parser:
 
     # -- types: canonical type expressions
     def type(self):
+        return self.within(Frame("type"), self._type)      # a `_` never escapes a type
+
+    def _type(self):
         parts = [self.nested(self.type_atom)]
         while self.eat("|"):
             parts.append(self.nested(self.type_atom))
         return parts[0] if len(parts) == 1 else [self.lib("Union")] + parts
 
     def angle_closes(self, i):
-        """Does the '<' at token i close with a '>', with only tokens a type may hold between?"""
-        angle = nest = 0
-        for t in self.toks[i:]:
-            v = t.value if t.kind == "op" else None
-            if nest > 0 and t.kind != "eof":                  # inside brackets anything goes: refine(Int, x => x > 0)
-                nest += (v in ("(", "[", "{")) - (v in (")", "]", "}"))
-            elif v is not None:
-                if v not in TYPE_TOKENS:
-                    return False
-                angle += (v == "<") - (v in (">", ">="))
-                nest += (v in ("(", "[", "{")) - (v in (")", "]", "}"))
-                if v in (">", ">=") and angle == 0 or nest < 0:
-                    return nest >= 0
-            elif t.kind not in ("name", "str", "num", "tag") or t.kind == "name" and t.value in KEYWORDS - {"null"}:
-                return False
-        return False
+        """Does the '<' at token i close with a '>', with only tokens a type may hold between? (see structure)"""
+        return i in self.closes
 
     def type_args(self):
         """<T, ...>; a `>=` after it is split: List<Int>= ..."""
@@ -726,7 +809,7 @@ class Parser:
             self.err(f"unexpected {t.value!r} in a type")
         if t.kind == "name" and (t.value == "null" or t.value in TYPE_NAMES and not self.peek("(", True)):
             self.i += 1
-            return "Null" if t.value == "null" else self.type_ctor(t, self.type_args() if self.at("<") and not self.tok.space else [])
+            return self.lib("Null") if t.value == "null" else self.type_ctor(t, self.type_args() if self.at("<") and not self.tok.space else [])
         if t.kind == "name" and not self.peek("(", True) and self.peek("<", True):
             self.i += 1
             return [self.bindable(t.value, t)] + self.type_args()             # Tree<T>: a user's type constructor
@@ -747,10 +830,10 @@ class Parser:
         arity = ARITY[t.value]
         if len(args) > arity:
             self.err(f"{t.value} takes {arity} type parameter{'s' if arity != 1 else ''}", t)
-        args += ["Any"] * (arity - len(args))
+        args += [self.lib("Any")] * (arity - len(args))     # List is List<Any>
         if t.value == "Ref":                    # Ref<Any>, Ref<File>, Ref<"doc:file">, Ref<doc:file>
             a = args[0]
-            if a != "Any" and not (isinstance(a, list) and a[0] == "quote"):
+            if a not in ("Any", self.lib("Any")) and not (isinstance(a, list) and a[0] == "quote"):
                 a = ["quote", a] if isinstance(a, str) and a not in TYPE_NAMES else \
                     self.err("Ref<...> takes an interface name (Ref<content>) or Any", t)
             return [self.lib("Ref"), a]
@@ -767,10 +850,15 @@ def param(name, ty, default):
 
 def _run(src, read):
     p = Parser(src)
+    limit = sys.getrecursionlimit()             # MAX_DEPTH levels need about 20 Python frames each
+    if limit < 20000:
+        sys.setrecursionlimit(20000)
     try:
         return read(p)
     except RecursionError:
         p.err("nested too deeply for the parser (the host stack ran out)")
+    finally:
+        sys.setrecursionlimit(limit)
 
 
 def parse(src):
