@@ -41,9 +41,12 @@ staged plan.
 5. (Done) Stage 5, modules and portability: `47fe528` encoding, `bd1210c` modules, `0663b18` conformance suite and
    Twig removed, then the JS implementation (written by three parallel agents porting module for module, then
    integrated: 0 disagreements). Decisions in OPEN-QUESTIONS.md ("Taken in stage 5").
-6. Next: the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
+6. (Done, Python, branch `extension`, awaiting the user's review before merging into main) the user's **`GROVY_PLAN.md`** ("Lisse — Extension Standard Library Specification", in the repo root) replaces
    the report's stages 6–7: Extension (the successor of Plan), resources and interfaces, permissions (restrict,
    sudo), async and Watch, streams, provider SDK (Python, Rust), an independent demo, then a Grovy proposal.
+   All eight steps built: spec/extension.md (with its deviations, §10), docs/PROTOCOL.md, docs/GROVY-PROPOSAL.md,
+   tests/test_extension.py, test_providers.py (needs cargo), test_demo.py. Decisions E1–E9 in OPEN-QUESTIONS.md.
+   Not done: the extension library in JavaScript; protocol cancellation; Stream/Watch type constructors.
 
 ## Conventions the user asked for
 

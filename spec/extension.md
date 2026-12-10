@@ -1,133 +1,172 @@
-# The extension standard library (design)
+# The extension standard library
 
-Status: design, 2026-12-10, for the user's "Lisse — Extension Standard Library Specification" (`GROVY_PLAN.md`;
-its sections are §n here). Decisions marked **(E*n*)** are provisional, taken without the user, and listed in
-docs/OPEN-QUESTIONS.md. Each section says what is built in which step of §17.
+Status: implemented in Python (2026-12-10), for the user's "Lisse — Extension Standard Library Specification"
+(`GROVY_PLAN.md`, sections §n). Decisions marked **(E*n*)** were taken without the user and are listed in
+docs/OPEN-QUESTIONS.md; deviations from GROVY_PLAN.md are in §10.
 
-## 0. Layers
+## 0. Layers and files
 
-* **Core** (unchanged): spec/core.md, types.md, dictionaries.md, values.md, modules.md.
-* **Extension library and hosting API**: `Extension<T>`, permissions, resources and interfaces, async, Watch,
-  Stream; the hosting API (`Runtime`, providers, contexts). Lisse modules where practical (`stdlib/*.lis`, loaded as
-  the standard modules `extension`, `auth`, `interfaces`, `resource`, `async`, `watch`, `stream`), natives where
-  trust or the outside world is involved.
-* **Providers and applications**: the SDK (Python in-process and over the provider protocol; a Rust provider), the
-  demo. Nothing here depends on Grovy.
+* **Core** (unchanged but for the rename of Plan): spec/core.md, types.md, dictionaries.md, values.md, modules.md.
+* **Extension library and hosting API**: the trusted side in `lisse/extension.py` (contexts, decisions, the
+  Provider SDK, live handles) and `lisse/hosting.py` (what `Runtime` does: registration, contexts, decisions,
+  standard operations, execution); the Lisse side in `stdlib/*.lis`. Every runtime has the standard namespaces
+  `extension`, `auth`, `bytes`, `resource`, `interfaces`, `async`, `watch`, `stream` (host names and modules can't
+  take them). Each `.lis` file is a module evaluated once per process with `native` bound to its trusted
+  primitives (standard operations: invocations the runtime performs itself).
+* **Providers and applications**: `lisse/sdk.py` and `sdk/rust` (the provider protocol, docs/PROTOCOL.md),
+  `examples/demo`. Nothing depends on Grovy or a shell.
 
-## 1. Extension (step 1)
+## 1. Extension
 
-**E1. `Plan` becomes `Extension`.** One public computational abstraction (§3): the type constructor and dictionary
-`Extension` (`Extension.pure`, `.map`, `.flat_map`, ... and `do Extension { ... }`), the value kind `extension`, the
-encoding marker `$extension`. `Plan` is not kept as an alias (the spec: "no separate public Plan type"). The module
-`extension` exposes the same operations in lower case (`extension.pure(v)`, `extension.map(m, f)`,
-`extension.flat_map(m, f)`, `extension.restrict(p, m)`, `extension.sudo(m)`).
+**E1.** `Plan` is renamed `Extension` everywhere: the type constructor and dictionary (`Extension.pure`, `.map`,
+`.flat_map`, `.product`, `.sequence`, `.restrict`, `.sudo`; `do Extension { ... }`), the value kind `extension`, the
+encoding marker `$extension`. There is no `Plan` alias and no `Callable` sugar (an operation's type is
+`Fn<A, Extension<R>>`). The module `extension` has the same operations in lower case, and `seq(m, k)`.
 
-Representation: the reified nodes of stage 4 plus two:
+An Extension is a reified description (nodes `pure invoke map bind all attempt check restrict sudo`): building one
+performs nothing; `effects(m)` inspects it; it encodes portably (spec/values.md) with no authority in it.
 
-```
-pure(value)  invoke(operation, args)  map(m, f)  bind(m, f)  all([m...])  attempt(m)  check(T, m, label)
-restrict(policy, m)  sudo(m)
-```
-
-Execution is the executor of stage 4, now carrying an **execution context** (§3).
-
-## 2. Operations (step 1)
-
-An operation is `Fn<Arguments, Extension<R>>`: a native one is a host command (stage 4), a composite one an
-ordinary Lisse function. Registration (§4) is the trusted hosting API's: `Provider` (SDK) declares operations with
-a stable identity (`org.example.files/read`, exposed under a namespace the host chooses, e.g. `files.read`), a
-version, input and output contracts (Lisse types), an implementation, interface registrations, authorization
-semantics (which argument names the target resource, which action it is) and documentation.
-
-## 3. Contexts, policies, restrict, sudo (step 3)
-
-**Decision** is a tagged value: `allow`, `ask`, `deny` (the library values `auth.allow`, `auth.ask`, `auth.deny`).
-**Policy** is `Fn<Request, Decision>`: an ordinary Lisse function (or a native one the administrator installs). A
-**Request** is a record built by the host, never by the caller:
-
-```
-{principal: Str, operation: Str, action: Str, args: {...}, resources: [Ref...], elevated: Bool}
+```lisse
+let transfer = (source, destination) => do Extension {
+  data <- files.read({of: source});
+  <- files.write({of: destination, text: data})
+};
 ```
 
-`resources` are the validated identities of the arguments the operation's declaration marks as targets (§6).
+Operations take one record (spec/effects.md): `files.read({of: r})`; a resolved interface binds the resource, so
+`d.get()`.
 
-**Context.** `runtime.create_context(principal, policy)` (trusted, administrative) makes an opaque context: the
-principal, a stack of policies (intersected), and the active elevation scopes. Lisse code never sees or builds one
-(E2): a serialized Extension contains no context, and decoding can't produce one.
+## 2. Hosting API
 
-**Decision rule** for every actual invocation: evaluate every policy in the context's stack on the request (an
-error, a non-Decision, or a fault in a policy is `deny`: fail closed), intersect (table in §8: deny wins, then ask,
-then allow). `allow` runs; `deny` faults `denied` (under sudo too); `ask` runs only inside an **approved, active**
-sudo scope, else faults `denied` with the message saying elevation is required (E3: one fault code; the message is
-informational).
+```python
+rt = lisse.Runtime()
+rt.register(provider)                                   # administrative: trusted providers
+rt.prefer("std.content:Readable", "File", "org.example.files")
+ctx = rt.create_context("agent", policy, approve=hook)  # administrative: policy is Lisse source, a Lisse function
+                                                        # or a Python callable; approve(request) -> True to elevate
+m = rt.run(source)                                      # evaluation: never executes anything
+rt.execute(m, context=ctx)                              # or: await rt.execute_async(m, context=ctx)
+ctx.set_policy(new_policy)                              # revocation: applies from the next decision
+```
 
-**`extension.restrict(policy, m)`** runs `m` with `policy` pushed on the stack: intersection can only remove
-authority. **`extension.sudo(m)`**: when execution reaches it, the host's trusted `approve(context, request)` hook is
-asked once (request: `{principal, operation: "sudo", effects: effects(m)}`: what is known statically). Approved: `m`
-runs in a scope where `ask` becomes allowed; the scope ends when `m` completes, fails or is cancelled, and anything
-that outlives it (a spawned task, a live handle, a continuation run later) sees it inactive. Refused: fault
-`denied`. Not approvable without a hook: `denied` (fail closed). The principal never changes.
+`Runtime(host)` with a plain `Host` (stage 4) still works (its `authorize` hook decides; `register` needs a runtime
+made without one). A `Context` is opaque to Lisse (**E2**): no value holds or encodes one; a context belongs to one
+runtime.
 
-## 4. Interfaces and discovery (step 2)
+## 3. Decisions, policies, restrict, sudo
 
-An interface is a dictionary contract with a stable identity: `interfaces.interface(id, T => record_type)` gives
-an interface value (`Readable = interfaces.interface("std.content:Readable", T => {get: Fn<Ref<T>,
-Extension<Stream<Bytes>>>})`). Structural compatibility never registers anything (§5).
+A **Decision** is one of the tags `auth.allow`, `auth.ask`, `auth.deny`. A **Policy** is `Request -> Decision`. A
+**Request** is built by the host for every actual invocation:
 
-Registrations are the hosting API's (`runtime.register(provider)`, the provider's `implements(resource_type,
-interface_id, operations)`). Open world: anyone may register an implementation of any interface for any resource
-type. **E4**: two registrations for the same (interface, resource type) are an ambiguity: `resolve` faults
-`ambiguous` unless the administrator set a selection (`runtime.prefer(interface_id, resource_type, provider_id)`);
-registration order never decides.
+```
+{principal, operation, provider, action, args, resources: [Ref...], elevated: Bool}
+```
 
-* `interfaces.resolve(I, ref)` is an Extension: the implementation for `ref`'s resource type, as a dictionary whose
-  operations are partially applied to `ref` (`{get: () => ...}`).
-* `interfaces.discover(I, args)` is an Extension: the implementations (one dictionary per provider) whose
-  operations the current context **allows** for those arguments (a domain operation, §9: `ask` counts only inside
-  an active sudo scope; it never asks). Discovery isn't authorization: each actual invocation is checked again.
+`resources` are the operation's target arguments, **canonicalized** by the resource type's provider (an alias like
+`/public/../private` reaches the policy as `/private`; a reference of an unknown resource type, or one the provider
+refuses, is denied before any policy runs); the handler receives the same canonical references.
 
-## 5. Resources (step 2)
+The decision for an invocation is the **intersection** of the context's policy and every `restrict` around it
+(deny wins, then ask; table in GROVY_PLAN §8). Anything that isn't exactly a Decision, and any fault in a policy, is
+deny (fail closed; fatal faults like `cancelled` still stop the execution). `allow` runs; `deny` is the fault
+`denied`; `ask` runs only inside an approved, active elevation scope, else `denied` (**E3**: one code; the message
+says elevation is needed).
 
-`resource.uri(text)` parses a URI purely (`{scheme, authority, path, query, fragment}` or `err`); `ref(type, id)`
-(stage 4) is the typed reference; `Ref<T>` its type. Resource types and their interfaces are declared by providers
-(the host's domain, stage 4). A reference names a resource; it proves nothing (§6). Providers canonicalize their
-own identities; the host validates a target argument (is it a `Ref` of a type the operation accepts) before it goes
-into a Request.
+* `extension.restrict(policy, m)`: m with policy added to the intersection; it ends with m. Restriction can only
+  remove authority; it survives encoding.
+* `extension.sudo(m)`: when execution reaches it, the context's `approve` hook is asked once (**E5**), with
+  `{principal, operation: "sudo", effects}` (what `effects(m)` knows before running). Approved: m runs in a scope
+  where ask is allowed (deny stays denied); the scope ends when m completes, fails (even if an `attempt` outside
+  catches it) or is cancelled, and anything that outlives it (a task, a stream, a continuation run later, the same
+  computation decoded and run again) sees it ended. Refused, or no hook: `denied`. The principal never changes.
+  One scope covers every invocation inside m, including ones built by continuations at run time.
 
-## 6. Targeted and domain operations (step 3)
+The `auth` module has `allow ask deny intersect allow_all deny_all both all_of when rules on_resources`.
 
-An operation's declaration says whether it is **targeted** (its target arguments name resources: unauthorized means
-`denied`) or a **domain** operation (it processes "what is available": the handler receives the context's
-authorization as `ctx.allows(action, ref) -> bool` and must use it, or individually authorized resource
-operations, and never return or count what isn't allowed). A provider that can't enforce a restriction declines
-(fault `failed`, never an empty success).
+## 4. Interfaces and discovery
 
-## 7. Async, Watch, Stream (steps 4–5)
+An interface is a stable identity and a shape: `interfaces.interface("std.content:Readable", T => {get: ...})`,
+or just its id. Implementations are registered by providers (`provider.implements(resource_type, interface_id,
+{op: local_op})`), for resource types of their own or not (open world). Structural compatibility registers nothing.
 
-* `async.spawn(m)`: an Extension giving a Task `{promise, cancel}` (a dictionary); the task runs `m` in the
-  spawning context (same policies, same scopes, whose end it can't outlive). `async.await(p)`, `async.poll(p)`,
-  `async.cancel(t)`, `async.all(ms)`, `async.race(ms)`, `async.timeout(m, seconds)`. Structured: every task of an
-  execution is cancelled when the execution ends. Promises settle once: `ok`, `err` (a fault record) or cancelled.
-  Async needs `execute_async`.
-* `Watch<T>`: a host handle with a revision. `watch.snapshot(w)` and `watch.next(w, after)` are Extensions
-  (`{value, revision}`); `watch.map(w, f)`, `watch.zip(a, b)` are pure descriptions. Each delivery is authorized
-  against the current context (revocation stops delivery). Publication is a separate Cell (host side).
-* `Stream<T>`: a Reader dictionary `{read: () => Extension<Option<T>>, close: () => Extension<Null>}` (zero
-  arguments: Lisse functions of no parameters), Writer `{write, close}`. `stream.map/filter/take/concat/copy/collect`
-  are Lisse functions over those (incremental: one item at a time, constant memory except `collect`). `Bytes` is a
-  library value kind (opaque, `len`, encoded `{"$bytes": base64}`); providers move bulk bytes outside the evaluator.
+* `interfaces.resolve(I, ref)` (an Extension): the implementation for `ref`'s resource type, its operations bound
+  to `ref` by partial application (`{get: files.read @ {of: ref}}`). Several implementations: the fault
+  `ambiguous` unless the administrator chose one with `prefer` (**E4**: registration order never decides). None:
+  `no_implementation`. Resolution isn't authorization: each invocation is decided.
+* `interfaces.discover(I, args)` (an Extension): the implementations (one dictionary each) whose operations the
+  context allows for `args` (a domain operation: `ask` counts only inside an active scope, and discovery never asks
+  for elevation). Operations whose input contract `args` don't meet are not applicable. Each actual invocation is
+  decided again.
 
-## 8. Provider SDK and protocol (step 6)
+## 5. Resources
 
-Python: `lisse.sdk.Provider(id)` with `@provider.effect(name, input, output, authorization)`,
-`@provider.pure(name, ...)`, `provider.resource_type(...)`, `provider.implements(...)`; registered in-process with
-`runtime.register(provider)`, or served over the **provider protocol**: JSON lines on stdin/stdout (`describe`,
-`invoke`, `cancel`, `read`/`write`/`close` on handles) with binary frames for bulk data (a JSON header line giving
-the length, then the raw bytes). A Rust provider (std only) speaks the protocol; the host side is
-`lisse.sdk.ProcessProvider(argv)`.
+`ref(type, id)` and `Ref<T>` (stage 4) are the typed reference; `resource.ref` is the same constructor, and
+`resource.uri(text)` parses a URI purely (`ok({scheme, authority, path, query, fragment})` or `err(message)`). A
+reference names a resource; it proves nothing. Providers declare resource types and their canonicalization
+(`provider.resource_type("File", canonicalize=f)`); the domain (which types implement which interfaces) is rebuilt
+on every registration.
 
-## 9. Acceptance (step 7)
+## 6. Targeted and domain operations
 
-The demo (`examples/`) runs generic consumers (search, transfer, read) across independently written providers
-(Python files, Python mail with work and personal accounts, a Rust notes provider) and checks the §18 criteria,
-instrumenting actual provider invocations.
+An operation's declaration says what it does: `authorization={"action": a, "target": arg names}`. A **targeted**
+operation names its resources in its targets: unauthorized means `denied`. A **domain** operation
+(`domain=True`) processes what is available: its handler gets `ctx.allows(action, ref)` and must use it before
+touching a resource (never filter results afterwards: counts and ranking would leak); a provider that can't
+restrict itself declines with a fault. A provider's failure is a fault, never an empty result.
+
+## 7. Async, Watch, Stream
+
+* **async** (needs `execute_async`; under `execute` the fault `unsupported`): `spawn(m)` gives a task `{promise,
+  cancel}`; `await(p)`, `poll(p)` (`#pending`, `ok(v)`, `err(fault record)`, `#cancelled`), `cancel(task)`,
+  `sleep(s)`, and in Lisse `race(ms)`, `all(ms)`, `timeout(m, s)`. A promise settles once; awaiting a cancelled one
+  is the fault `task_cancelled`. Tasks run in the spawning point's context (same restrictions and scopes, so they
+  can't outlive an elevation) and are cancelled when the execution ends (structured).
+* **Watch**: a provider returns a `Cell` (it `publish`es values; revisions grow); the computation gets a `Watch`
+  handle. `watch.snapshot(w)` and `watch.next(w, after)` (Extensions giving `{value, revision}`; `next` returns at
+  once if the revision is already past `after`, so nothing is missed between a snapshot and a wait; changes may be
+  coalesced); `watch.map(w, f)` and `watch.zip(a, b)` are pure descriptions (zip's revision is `{a, b}`; combining
+  watches isn't an atomic snapshot). Every delivery is decided again (revocation stops buffered changes).
+* **Stream**: a Reader is `{read: () => Extension<Option<T>>, close: () => Extension<Null>}`, a Writer `{write,
+  close}`. A provider returns a `Reader`/`Writer` object; the computation gets the dictionary (with its `handle`).
+  `stream.map`, `filter` (pure, incremental), `take`, `concat`, `of_list` (Extensions: their position is
+  host-held state), `collect`, `copy` (natively between two host streams: bulk bytes never become Lisse values).
+  End is `none`, distinct from failure. Each read is decided again; streams are closed when the execution ends and
+  refuse use after (`closed`). `Bytes` is a value kind (`bytes.len/text/from_text/concat`).
+* **Retained** byte streams: `RetainedLog(retain)` (a provider's), `log.reader(offset, follow)`: items `{offset,
+  data}`, and `#gap({from, to})` when data was dropped before the reader got to it.
+
+## 8. Provider SDK
+
+```python
+p = lisse.Provider("org.example.files", namespace="files")
+p.resource_type("File", canonicalize=normalize)
+
+@p.effect(input="{of: Ref<File>}", output="Str", authorization={"action": "content.read", "target": "of"})
+def read(ctx, of): ...                     # ctx: principal, allows(action, ref); may be async
+
+@p.pure(input="{text: Str}", output="Int")
+def count(text): ...                       # a pure native function, run during evaluation
+
+p.implements("File", "std.content:Readable", {"get": "read"})
+```
+
+Out of process: `lisse.sdk.serve(p)` (Python) or the Rust crate in `sdk/rust`, registered with
+`ProcessProvider(argv)`; see docs/PROTOCOL.md.
+
+## 9. Acceptance (GROVY_PLAN §18)
+
+`tests/test_extension.py` (in-process), `tests/test_providers.py` (Python and Rust processes) and
+`tests/test_demo.py` (`examples/demo/run.py`) check the criteria, instrumenting the providers' actual accesses.
+
+## 10. Deviations and limitations
+
+* **Python only.** The JavaScript evaluator has the rename (Extension) and runs the conformance suite, but not the
+  extension library (no hosting API, standard namespaces or providers).
+* Operations take one record (the core's command convention), so interface operations are called with records
+  (`p.search({query: q})`), and zero-argument stream operations are functions of no parameters.
+* `stream.take`, `concat` and `of_list` return `Extension<Reader>` (state must live in the host: Lisse is pure).
+* `Bytes` and live handles (promises, watches, streams, state) are not encodable (`unencodable`).
+* Live handle output types are declared `Any` (no `Stream<T>`/`Watch<T>` type constructors yet).
+* The protocol runs one request at a time per provider and has no cancel (docs/PROTOCOL.md).
+* Lisse-defined composite operations registered by a provider (`provider.composites = {name: source}`) are
+  discoverable but undecided as a whole (each invocation inside is decided).
