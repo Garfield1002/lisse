@@ -1,5 +1,5 @@
 """Generate js/lisse/prelude.js: the canonical AST of lisse/prelude.lis, for the JavaScript implementation (which
-has no parser). Run from anywhere:
+loads it without reading a file, as a browser can't). Run from anywhere:
 
     python3 tools/js_prelude.py            write js/lisse/prelude.js
     python3 tools/js_prelude.py --check    exit 1 if js/lisse/prelude.js is missing or stale

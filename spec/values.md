@@ -161,7 +161,7 @@ Both directions are iterative (no depth limit) and call the embedder's poll abou
 ## 7. What is not in version 1
 
 * Module identity: a closure that reads a module captures the module's record (all of it). Encoding modules by name
-  (and version) is open (docs/OPEN-QUESTIONS.md).
+  (and version) is open (docs/dev/OPEN-QUESTIONS.md).
 * `decode` is not a library function: decoding resolves host commands, which is the embedder's decision
   (`Runtime.decode`).
 * Durable identity of host values beyond their names (handles, credentials): hosts keep those out of values.

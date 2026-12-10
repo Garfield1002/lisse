@@ -1,6 +1,6 @@
 # Embedding Lisse (Python)
 
-Status: stage 4 (2026-12-09). Spec §45, §29, §3. The JavaScript API follows in stage 5.
+Status: stage 4 (2026-12-09), updated since. Spec §45, §29, §3. The JavaScript API mirrors it (js/README.md).
 
 ## 1. The steps are separate
 
@@ -32,7 +32,8 @@ await rt.execute_async(plan, context={"user": "alice"})  # the same, awaiting co
 | `rt.execute(plan, context=None, max_effects=None)` | interpret a plan (§3) |
 | `rt.execute_async(...)` | the same, `await`ing handlers that return awaitables |
 
-Not offered yet: `check` (static checking: decision D14), `encode`/`decode` (stage 5), `format`.
+Also: `rt.encode(value)` / `rt.decode(data)` (spec/values.md), and `lisse.show(value)`, a value as Lisse source text.
+Not offered yet: `check` (static checking: decision D14), `format`.
 
 ## 2. Hosts
 

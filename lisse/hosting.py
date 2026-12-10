@@ -20,7 +20,7 @@ from .plans import Command, Invocation, Approval, State, steps, from_host, to_ho
 from .extension import (Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader,
                         Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect)
 
-STD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
+STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std")
 STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream")
 
 
@@ -126,7 +126,7 @@ def _op_discover(rt, ex, st, a):
         raise Fault("type", f"interfaces.discover: the arguments are a record, got {describe(args)}")
     out = []
     for rtype, provider, ops in rt.registry.all_of(iface):
-        ok = True
+        applicable, ok = 0, True        # judged: the operations these arguments fit; the others are left to their calls
         for k, opname in sorted(ops.items()):
             op = rt.ops[opname]
             if op.command is None:
@@ -137,12 +137,12 @@ def _op_discover(rt, ex, st, a):
             except Fault as f:
                 if f.fatal:
                     raise
-                ok = False              # not applicable to these arguments
-                break
+                continue                # not applicable to these arguments
+            applicable += 1
             if rt._decide(ex, st, op, full, resources) != "allow":
                 ok = False
                 break
-        if ok:
+        if ok and applicable:
             out.append({k: rt.ops[n].command if rt.ops[n].command is not None else rt.ops[n].handler
                         for k, n in sorted(ops.items())})
     return out
@@ -616,7 +616,7 @@ _STD_CACHE = {}
 
 
 def std_env():
-    """The standard extension namespaces (Lisse records): natives, plus the modules in stdlib/*.lis, evaluated once
+    """The standard extension namespaces (Lisse records): natives, plus the modules in lisse/std/*.lis, evaluated once
     per process (their values are immutable and hold no runtime)."""
     if "env" in _STD_CACHE:
         return _STD_CACHE["env"]

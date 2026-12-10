@@ -2,7 +2,7 @@
 
 Status: implemented in Python and JavaScript (2026-12-10), for the user's "Lisse — Extension Standard Library Specification"
 (`GROVY_PLAN.md`, sections §n). Decisions marked **(E*n*)** were taken without the user and are listed in
-docs/OPEN-QUESTIONS.md; deviations from GROVY_PLAN.md are in §10.
+docs/dev/OPEN-QUESTIONS.md; deviations from GROVY_PLAN.md are in §10.
 
 ## 0. Layers and files
 
@@ -100,9 +100,12 @@ or just its id. Implementations are registered by providers (`provider.implement
   to `ref` by partial application (`{get: files.read @ {of: ref}}`). Several implementations: the fault
   `ambiguous` unless the administrator chose one with `prefer` (**E4**: registration order never decides). None:
   `no_implementation`. Resolution isn't authorization: each invocation is decided.
-* `interfaces.discover(I, args)` (an Extension): the implementations (one dictionary each) whose operations the
-  context allows for `args` (a domain operation: `ask` counts only inside an active scope, and discovery never asks
-  for elevation). Operations whose input contract `args` don't meet are not applicable. Each actual invocation is
+* `interfaces.discover(I, args)` (an Extension): the implementations (one dictionary each, all its operations) that
+  `args` apply to and the context allows. An operation applies when `args` meet its input contract; an
+  implementation is offered when at least one of its operations applies and the context allows every one that does
+  (a domain decision: `ask` counts only inside an active scope, and discovery never asks for elevation). Operations
+  `args` don't apply to are not judged: `discover(Taggable, {tag})` offers an implementation for its `find({tag})`
+  even though its `add({of, tag})` needs a target, or is a write the context refuses. Each actual invocation is
   decided again.
 
 ## 5. Resources
@@ -112,6 +115,12 @@ or just its id. Implementations are registered by providers (`provider.implement
 reference names a resource; it proves nothing. Providers declare resource types and their canonicalization
 (`provider.resource_type("File", canonicalize=f)`); the domain (which types implement which interfaces) is rebuilt
 on every registration.
+
+**Canonicalizers run before any policy** (a policy must decide on the canonical identity, so it can't run first):
+a client the policy will refuse can still make a provider canonicalize the references it names. So a canonicalizer
+must be cheap, change nothing and reveal nothing beyond "valid or not" (which is the fault `denied` either way): no
+writes, no network calls that cost or are logged, no side effects a refused client could cause. The example's git
+plugin runs `git rev-parse`, a local read, and that is the limit of what one should do.
 
 ## 6. Targeted and domain operations
 
@@ -178,8 +187,8 @@ Out of process: `lisse.sdk.serve(p)` (Python) or the Rust crate in `sdk/rust`, r
 
 * **The provider protocol is Python's (and Rust's).** JavaScript has the in-process library (contexts, policies,
   restrict/sudo, providers, interfaces, async, watches, streams, Bytes) but no `ProcessProvider`/`serve`: a
-  JavaScript embedder registers in-process providers only. In JavaScript a provider's types are type values or
-  encoded types (no parser), and a policy or composite is a function or a canonical AST, not source text.
+  JavaScript embedder registers in-process providers only. In JavaScript a provider's types may also be type
+  values or encoded types, and a policy or composite also a function or a canonical AST, besides source text.
 * Operations take one record (the core's command convention), so interface operations are called with records
   (`p.search({query: q})`), and zero-argument stream operations are functions of no parameters.
 * `stream.take`, `concat` and `of_list` return `Extension<Reader>` (state must live in the host: Lisse is pure).

@@ -12,16 +12,17 @@ from . import stdlib as _stdlib
 from . import plans as _plans      # noqa: F401  (registers effects)
 from . import encoding as _encoding  # noqa: F401  (registers encode)
 from .parser import ParseError
-from .host import Host, HostCall, MockHost, allow_all
+from .host import Host, HostCall, MockHost, RefValue, allow_all
 from .runtime import Runtime
 from .modules import DictLoader, DirectoryLoader
 from .extension import Provider, Cell, Reader, Writer, END, Bytes, RetainedLog
+from .show import show
 
 __all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",
            "dumps", "loads", "free_vars", "standard_env", "Runtime", "Host", "HostCall", "MockHost", "ParseError",
            "allow_all", "DictLoader", "DirectoryLoader",
            "Provider", "Cell", "Reader", "Writer", "END", "Bytes",
-           "RetainedLog"]
+           "RetainedLog", "RefValue", "show"]
 
 
 def standard_env(host_values=None):

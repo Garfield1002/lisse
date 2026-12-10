@@ -233,7 +233,7 @@
     if (!(args instanceof Map)) throw new Fault("type", `interfaces.discover: the arguments are a record, got ${describe(args)}`);
     const out = [];
     for (const [rtype, provider, ops] of rt.registry.all_of(iface)) {
-      let ok = true;
+      let ok = true, applicable = 0;      // judged: the operations these arguments fit; the others are left to their calls
       const names = Array.from(ops.keys()).sort(cp_compare);
       for (const k of names) {
         const op = rt.ops.get(ops.get(k));
@@ -244,15 +244,15 @@
           [full, resources] = rt._targets(op, full);
         } catch (f) {
           if (!(f instanceof Fault) || f.fatal) throw f;
-          ok = false;                               // not applicable to these arguments
-          break;
+          continue;                                 // not applicable to these arguments
         }
+        applicable += 1;
         if (rt._decide(ex, st, op, full, resources) !== "allow") {
           ok = false;
           break;
         }
       }
-      if (ok) {
+      if (ok && applicable) {
         const d = new Map();
         for (const k of names) {
           const op = rt.ops.get(ops.get(k));
@@ -853,13 +853,13 @@
       this.registry.prefer.set(JSON.stringify([iface, resource_type]), provider_id);
     }
 
-    /* An execution context (administrative): principal (a string), policy (a Lisse function, a JavaScript function
-       request -> allow | ask | deny, or a canonical AST evaluated here: Python takes source text), approve(request)
+    /* An execution context (administrative): principal (a string), policy (a Lisse function or a JavaScript function
+       request -> allow | ask | deny; Lisse source text, or a canonical AST, is evaluated here), approve(request)
        -> true asked when a computation reaches sudo (null: elevation is never approved). */
     create_context(principal, policy, approve = null) {
       if (typeof policy === "string")
-        throw new TypeError("a policy given as source text needs the parser (Python only): give a canonical AST or a function");
-      if (typeof policy !== "function" && !S.is_fn(policy) && (Array.isArray(policy) || is_rec(policy)))
+        policy = this.run(policy);
+      else if (typeof policy !== "function" && !S.is_fn(policy) && (Array.isArray(policy) || is_rec(policy)))
         policy = this.evaluate(policy);
       return new Context(this, principal, policy, approve);
     }
@@ -915,7 +915,8 @@
       for (const p of this._sorted_providers()) {       // composites see the whole environment
         for (const n of by_name(p.composites)) {
           const full = `${p.namespace}.${n}`;
-          const fn = this.evaluate(p.composites.get(n));
+          const src = p.composites.get(n);
+          const fn = typeof src === "string" ? this.run(src) : this.evaluate(src);
           this._env.get(p.namespace).set(n, fn);
           ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
         }

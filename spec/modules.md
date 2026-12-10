@@ -107,5 +107,5 @@ gives `{name: [modules it reads]}` for the modules loaded successfully so far (n
 ## 5. Not decided yet
 
 * Versions: a module's identity is its name in one runtime. Versions, and a package manifest describing
-  dependency resolution and registration requirements, are left to a later stage (docs/OPEN-QUESTIONS.md).
+  dependency resolution and registration requirements, are left to a later stage (docs/dev/OPEN-QUESTIONS.md).
 * Encoding: a closure reading a module captures its record (spec/values.md §7).

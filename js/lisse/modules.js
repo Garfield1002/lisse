@@ -1,6 +1,6 @@
 /* Modules (spec/modules.md): records of top-level bindings, resolved through a loader the embedder supplies. Port of
- * lisse/modules.py, without DirectoryLoader (no file system in a browser) and without surface source (no parser:
- * a loader gives module envelopes {"lisse": 1, "module": E}; a string is refused with the fault `module`).
+ * lisse/modules.py: a loader gives surface source (parsed by js/lisse/parser.js) or a module envelope
+ * {"lisse": 1, "module": E}. DirectoryLoader needs Node (a browser has no file system).
  *
  * A program's free names that are neither its own values, the host's, nor the standard library's are looked up as
  * modules: `foo` is the module `foo`; `a.b.f` (a literal path) may be the module `a.b`. Dependencies are found the
@@ -22,7 +22,7 @@
 
   /* One part of a module name: an identifier, not a keyword, special form or `_`. */
   function _segment(s) {
-    return typeof s === "string" && NAME.test(s) && !L.host.KEYWORDS.has(s) && !L.core.SPECIAL.has(s) && s !== "_";
+    return typeof s === "string" && NAME.test(s) && !L.parser.KEYWORDS.has(s) && !L.core.SPECIAL.has(s) && s !== "_";
   }
 
   /* A module name: identifiers joined by dots (a, a.b), at most MAX_NAME characters. */
@@ -32,13 +32,79 @@
 
   // --------------------------------------------------------------------------------------------------- loaders
 
-  /* Modules from a table: name -> module envelope {"lisse": 1, "module": E} (a Map or a plain object). Call it as
-     loader(name); it is a function, as any loader is. */
+  /* Modules from a table: name -> surface source (a string) or a module envelope {"lisse": 1, "module": E} (a Map
+     or a plain object). Call it as loader(name); it is a function, as any loader is. */
   function DictLoader(modules) {
     const table = new Map(modules instanceof Map ? modules : Object.entries(modules));
     const loader = name => (table.has(name) ? table.get(name) : null);
     loader.modules = table;
     return loader;
+  }
+
+  /* Modules from a directory (Node only): `a.b` is ROOT/a/b.lis. Only names made of identifiers are looked up, and
+     a file that resolves (through links) outside ROOT is refused: a program can't name a path. Read as Python's
+     open(encoding="utf-8") reads: strict UTF-8, a BOM kept, \r\n and \r as \n, at most MAX_SOURCE + 1 characters
+     (enough for the parser to refuse it). Call it as loader(name). */
+  function DirectoryLoader(root) {
+    if (typeof require !== "function") throw new TypeError("DirectoryLoader needs Node's file system");
+    const fs = require("fs"), path = require("path");
+    const realpath = p => {         // os.path.realpath: a path that doesn't exist is resolved as far as it can be
+      try {
+        return fs.realpathSync(p);
+      } catch (e) {
+        return path.resolve(p);
+      }
+    };
+    const base = realpath(root);
+    const MAX_SOURCE = L.parser.MAX_SOURCE;
+    const loader = name => {
+      if (!valid_name(name))
+        return null;
+      const real = realpath(path.join(base, ...name.split(".")) + ".lis");
+      const inside = real === base || real.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
+      let file = false;
+      try {
+        file = inside && fs.statSync(real).isFile();
+      } catch (e) { /* not a file */ }
+      if (!file)
+        return null;
+      try {
+        return _read_source(fs, real, MAX_SOURCE + 1);
+      } catch (ex) {                  // the message names the module, never the host path
+        throw module_fault(`module ${name}: its file can't be read (${_py_error_name(ex)})`);
+      }
+    };
+    loader.root = base;
+    return loader;
+  }
+
+  function _read_source(fs, file, chars) {
+    const limit = chars * 4;          // UTF-8: at most 4 bytes a character
+    const buf = Buffer.alloc(limit);
+    const fd = fs.openSync(file, "r");
+    let n = 0;
+    try {
+      for (let got = -1; got !== 0 && n < limit; n += got) got = fs.readSync(fd, buf, n, limit - n, null);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(buf.subarray(0, n), { stream: n === limit })     // cut mid-character only past the limit
+      .replace(/\r\n?/g, "\n");
+    let k = 0, count = 0;
+    while (k < text.length && count < chars) {
+      const c = text.charCodeAt(k);
+      k += c >= 0xD800 && c <= 0xDBFF && k + 1 < text.length ? 2 : 1;
+      count++;
+    }
+    return text.slice(0, k);
+  }
+
+  function _py_error_name(ex) {       // what Python's open() and read() would raise
+    if (ex instanceof TypeError && ex.code === "ERR_ENCODING_INVALID_ENCODED_DATA") return "UnicodeDecodeError";
+    const names = { ENOENT: "FileNotFoundError", EACCES: "PermissionError", EPERM: "PermissionError",
+      EISDIR: "IsADirectoryError", ENOTDIR: "NotADirectoryError" };
+    return names[ex && ex.code] || "OSError";
   }
 
   // ------------------------------------------------------------------------------------------------- discovery
@@ -111,12 +177,12 @@
 
   // -------------------------------------------------------------------------------------------------- resolver
 
-  /* The modules of one runtime. loader(name) -> envelope or null. reserved(name) tells a name that is not a
+  /* The modules of one runtime. loader(name) -> source, envelope or null. reserved(name) tells a name that is not a
      module's (host or library). evaluate(prepared, bindings) evaluates a module's expression. poll: the
      embedder's, called regularly while finding modules and before each call to the loader. */
   class Modules {
     constructor(loader, reserved, evaluate, poll = null) {
-      if (typeof loader !== "function") throw new TypeError("modules: a loader is a function name -> envelope | null");
+      if (typeof loader !== "function") throw new TypeError("modules: a loader is a function name -> source | envelope | null");
       this.loader = loader;
       this.reserved = reserved;
       this.evaluate = evaluate;
@@ -163,8 +229,13 @@
       const src = this.sources.get(name);
       let ast;
       if (typeof src === "string") {
-        throw module_fault(`module ${name}: surface source needs the parser, which this implementation doesn't ` +
-          "have (no parser): give a module envelope {\"lisse\": 1, \"module\": E}");
+        const { parse_module, ParseError } = L.parser;
+        try {
+          ast = parse_module(src);
+        } catch (ex) {
+          if (ex instanceof ParseError) throw module_fault(`module ${name}: ${ex.line}:${ex.col}: ${ex.message}`);
+          throw ex;
+        }
       } else {
         const ks = rec_keys(src);
         const ver = rec_get(src, "lisse");
@@ -293,5 +364,5 @@
     }
   }
 
-  L.modules = { NAME, MAX_NAME, module_fault, valid_name, DictLoader, _get_head, free_paths, Modules };
+  L.modules = { NAME, MAX_NAME, module_fault, valid_name, DictLoader, DirectoryLoader, _get_head, free_paths, Modules };
 })();

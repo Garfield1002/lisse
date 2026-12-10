@@ -1,8 +1,8 @@
 # Lisse Core: the canonical language
 
 Status: stage 1 (2026-12-09). This is the portable computational protocol: every Lisse evaluator reads it, and
-the surface language ([`language.md`](language.md), to come) is only one way to write it. Decisions marked
-**(D*n*)** are listed in [`../docs/LISSE-REPORT.md`](../docs/LISSE-REPORT.md) §5 and may be revisited.
+the surface language ([`syntax.md`](syntax.md)) is only one way to write it. Decisions marked
+**(D*n*)** are listed in [`../docs/dev/LISSE-REPORT.md`](../docs/dev/LISSE-REPORT.md) §5 and may be revisited.
 
 ## 1. Programs
 
@@ -130,9 +130,9 @@ an evaluator offers a hook to stop an evaluation (`cancelled`), polled regularly
 must use it, and bound memory by other means.
 
 The canonical core has no depth limit: deep ASTs, data and recursion are evaluated without host recursion. The
-**surface parser** (Python) has limits: source of at most 65536 characters, syntactic nesting of 100 (parentheses,
-blocks, `let` chains), and do blocks of at most 250 statements. Beyond those, or where the host's stack runs out
-first (very long operator chains), parsing is a `ParseError` ("nested too deeply"), never a crash.
+**surface parser** (Python and JavaScript) has limits: source of at most 65536 characters, syntactic nesting of 100
+(parentheses, blocks, `let` chains), and do blocks of at most 250 statements. Beyond those, or where the host's stack
+runs out first (very long operator chains), parsing is a `ParseError` ("nested too deeply"), never a crash.
 
 ## 10. Surface notes that affect the core
 

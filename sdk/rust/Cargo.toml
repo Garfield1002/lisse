@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Expose a Rust library's operations to Lisse over the provider protocol (no interpreter needed)"
 publish = false
+license = "MIT"
 
 [dependencies]
 

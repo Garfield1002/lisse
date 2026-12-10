@@ -5,13 +5,12 @@
  * field `get` of the record `content`). Calling one builds a plan; only `Runtime.execute` reaches the handler, and
  * only after `authorize(call)` allows it.
  *
- * JavaScript has no parser, so a command's types are given as Lisse type values (anything the library's `as_type`
- * accepts: a Type, a type constructor, a record or list of types), or as an encoded type: a plain object
- * {"$type": D} (spec/values.md §3). Surface type text ("{of: Str}") is refused.
+ * A command's types are Lisse source text ("{path: Str}"), Lisse type values (anything the library's `as_type`
+ * accepts: a Type, a type constructor, a record or list of types), or encoded types: a plain object {"$type": D}
+ * (spec/values.md §3).
  *
  *   const host = new Host({authorize: call => call.context === "alice"});
- *   host.command("files.read", {"$type": ["Record", {"path": "Str"}, {"open": false, "optional": []}]},
- *                {"$type": "Str"}, call => read(call.args.get("path")));
+ *   host.command("files.read", "{path: Str}", "Str", call => read(call.args.get("path")));
  */
 (function () {
   "use strict";
@@ -21,9 +20,7 @@
   const { Command, H } = L.plans;
   const { is_rec, rec_keys, rec_has, rec_get, is_plain, js_type, is_thenable, lib_has } = H;
 
-  // lisse/syntax.py KEYWORDS (the parser is Python-only; command and module names must avoid them all the same)
-  const KEYWORDS = new Set(["let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do",
-    "strict"]);
+  const { KEYWORDS } = L.parser;    // command and module names avoid them
 
   /* What a handler (and `authorize`) receives: the command's name, its checked arguments (plain data is a copy),
      and the execution context the embedder passed to `execute`, unchanged throughout. */
@@ -169,13 +166,19 @@
       throw _err(`a command name is dotted identifiers, none a keyword (content.get), got ${JSON.stringify(name)}`);
   }
 
-  /* A type given by the embedder: a Lisse type value, or an encoded type {"$type": D} (a plain object), decoded with
-     env (the host's ref/Ref when it has a domain). Surface text needs the parser, which is Python-only. */
+  /* A type given by the embedder: a Lisse type value, Lisse source text evaluated in the standard library (plus
+     env: the host's ref/Ref when it has a domain), or an encoded type {"$type": D} (a plain object), decoded with
+     env. */
   function read_type(t, what, env = null) {
-    if (typeof t === "string")
-      throw _err(`${what}: ${JSON.stringify(t)} is type source text, and this implementation has no parser ` +
-        "(give a type value, or an encoded type {\"$type\": ...})");
-    if (is_plain(t) && Object.keys(t).length === 1 && Object.prototype.hasOwnProperty.call(t, "$type")) {
+    if (typeof t === "string") {
+      try {
+        t = L.init.evaluate(L.parser.parse(t), null, env);
+      } catch (ex) {
+        if (ex instanceof Fault || ex instanceof L.parser.ParseError)
+          throw _err(`${what}: ${L.parser.py_repr(t)} is not a type (${String(ex)})`);
+        throw ex;
+      }
+    } else if (is_plain(t) && Object.keys(t).length === 1 && Object.prototype.hasOwnProperty.call(t, "$type")) {
       try {
         const base = L.init.standard_env(env);
         t = L.encoding.decode({ lisse: L.core.VERSION, value: t }, base, env || new Map(), null);
@@ -464,11 +467,8 @@
     return out[0];
   }
 
-  /* A MockHost from a JSON description (conformance/*.json "hosts"): each command answers from `responses`
-     ([[args, result]...], matched by equality), else `returns`, else fails with `fails` [code, message]. The
-     declared types come from spec.types {command: {input: V, output: V}} (encoded values, spec/values.md), since
-     the surface strings in "input"/"output" need the parser. A command without them gets the defaults ({} / Any),
-     or an error if it gives surface types only. */
+  /* A MockHost from a JSON description (conformance/plans.json "hosts"): each command answers from `responses`
+     ([[args, result]...], matched by equality), else `returns`, else fails with `fails` [code, message]. */
   function fixture_host(spec) {
     const { dumps } = L.values;
     const g = (o, k, d) => (o !== null && o !== undefined && rec_has(o, k) ? rec_get(o, k) : d);
@@ -493,23 +493,10 @@
       };
     }
 
-    const types = g(spec, "types", {});
-    const env = h.domain !== null ? new Map([["ref", REF], ["Ref", h.ref_type]]) : null;
-    const decoded = v => L.encoding.decode({ lisse: L.core.VERSION, value: v }, L.init.standard_env(env),
-      env || new Map(), null);
     const commands = g(spec, "commands", {});
     for (const name of rec_keys(commands)) {
       const c = rec_get(commands, name);
-      const t = g(types, name, null);
-      let it = null, ot = null;
-      if (t !== null) {
-        it = decoded(g(t, "input", null));
-        ot = decoded(g(t, "output", null));
-      } else {
-        if (rec_has(c, "input")) it = rec_get(c, "input");
-        if (rec_has(c, "output")) ot = rec_get(c, "output");
-      }
-      h.command(name, it, ot, handler(c));
+      h.command(name, g(c, "input", "{}"), g(c, "output", "Any"), handler(c));
     }
     return h;
   }

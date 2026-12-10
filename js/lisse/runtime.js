@@ -1,10 +1,11 @@
-/* The embedding API (spec/embedding.md). Port of lisse/runtime.py (no `parse`/`run`: the parser is Python-only).
+/* The embedding API (spec/embedding.md). Port of lisse/runtime.py.
  *
  *   const { Runtime, Host } = require("./js/lisse.js");
  *   const host = new Host({authorize: call => call.context === "alice"});
  *   host.command("files.read", inputType, outputType, call => read(call.args.get("path")));
  *   const rt = new Runtime(host);
- *   const plan = rt.evaluate(canonicalAst);          // performs nothing
+ *   const plan = rt.run('do { t <- files.read({path: "notes.md"}); upper(t) }');   // performs nothing
+ *   rt.evaluate(canonicalAst);                       // the same from a canonical AST
  *   rt.inspect(plan);                                // Map {known: [...], dynamic: true}
  *   rt.execute(plan, "alice");                       // runs it: every invocation authorized for "alice"
  *   await rt.execute_async(plan, "alice");           // the same, awaiting handlers that return promises
@@ -22,8 +23,8 @@
   const { is_rec, rec_keys, rec_has, rec_get, is_thenable, js_type, lib_has, lib_get } = H;
 
   /* new Runtime(host = null, {poll, modules} = {}). host: a Host (or null: no commands); its environment
-     (namespaces, domain) is read once, here. modules: a loader, name -> module envelope | null (spec/modules.md),
-     e.g. new DictLoader({...}). */
+     (namespaces, domain) is read once, here. modules: a loader, name -> source | module envelope | null
+     (spec/modules.md), e.g. DictLoader({...}) or DirectoryLoader(path). */
   class Runtime extends L.hosting.Hosting {
     constructor(host = null, { poll = null, modules = null } = {}) {
       super();
@@ -66,6 +67,9 @@
 
     // ----------------------------------------------------------------------------------------------- pure steps
 
+    /* Surface source -> canonical AST (throws Lisse.ParseError). */
+    parse(src) { return L.parser.parse(src); }
+
     /* Evaluate a canonical expression. Pure: a plan it produces is only a description. values: extra free names
        (Lisse values), a Map or a plain object. */
     evaluate(expr, values = null) {
@@ -104,6 +108,9 @@
       }
       return this.evaluate(rec_get(program, "expr"), values);
     }
+
+    /* parse + evaluate. */
+    run(src, values = null) { return this.evaluate(this.parse(src), values); }
 
     /* Apply a Lisse function value to arguments (an array of Lisse values), and named ones (a Map or object). */
     call(fn, args = [], named = null) {

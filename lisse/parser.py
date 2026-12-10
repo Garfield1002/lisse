@@ -83,7 +83,7 @@ def lex(src):
             value = int(text) if len(text) <= 400 and int(text) <= SAFE else err("number too large")
         elif kind == "num":
             value = float(text) if set(text) & set(".eE") else int(text) if len(text) <= 400 else math.inf
-            if not math.isfinite(value) or len(text) > 400 or type(value) is int and value >= MAX_FLOAT_INT:
+            if len(text) > 400 or type(value) is int and value >= MAX_FLOAT_INT or not math.isfinite(value):
                 err("number too large")
             value = norm(value)
         elif kind == "str":
@@ -401,9 +401,9 @@ class Parser:
         c = self.binary(0)
         if not self.eat("?"):
             return c
-        a = self.try_lambda() or self.ternary()
+        a = self.try_lambda() or self.nested(self.ternary)
         self.expect(":", "expected ':' in c ? a : b")
-        return ["if", c, a, self.try_lambda() or self.ternary()]
+        return ["if", c, a, self.try_lambda() or self.nested(self.ternary)]
 
     def binary(self, minp):
         left = self.unary()
@@ -421,7 +421,7 @@ class Parser:
             if t.kind != "op" or BINARY.get(t.value, -1) < minp:
                 return left
             self.i += 1
-            right = self.binary(BINARY[t.value] + (t.value != "??"))           # ?? is right-associative
+            right = self.nested(self.binary, BINARY[t.value] + (t.value != "??"))     # ?? is right-associative
             if t.value in ("&&", "||"):
                 right = ["if", right, True, False]
                 left = ["if", left, right, False] if t.value == "&&" else ["if", left, True, right]
@@ -431,10 +431,10 @@ class Parser:
 
     def unary(self):
         if self.eat("!"):
-            return [self.lib("not"), self.unary()]
+            return [self.lib("not"), self.nested(self.unary)]
         if not self.eat("-"):
             return self.postfix(self.primary())
-        e = self.unary()
+        e = self.nested(self.unary)
         if isinstance(e, (int, float)) and not isinstance(e, bool):
             return norm(-e) if e != 0 else 0
         return [self.lib("neg"), e]

@@ -692,6 +692,47 @@ class StreamInterfaces(World):
         self.assertEqual(f.code, "no_implementation")
 
 
+class Discovery(World):
+    """interfaces.discover judges the operations the arguments apply to, not the whole interface."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        p = Provider("org.example.labels", namespace="labels")
+        p.resource_type("Label")
+
+        @p.effect(input="{tag: Str}", output="List<Any>", authorization={"action": "labels.read"}, domain=True)
+        def find(ctx, tag):
+            self.calls.append(("find", tag))
+            return [tag]
+
+        @p.effect(input="{of: Ref<Label>, tag: Str}", output="Null", authorization={"action": "labels.write",
+                                                                                    "target": "of"})
+        def add(ctx, of, tag):
+            self.calls.append(("add", of.ref))
+        p.implements("Label", "tags:Taggable", {"find": "find", "add": "add"})
+        self.rt.register(p)
+        self.ctx.set_policy(self.rt.run('r => if r.action == "labels.write" then auth.deny else auth.allow'))
+
+    def test_an_operation_needing_a_target_doesnt_hide_a_search(self):
+        v = self.go('do Extension { ds <- interfaces.discover("tags:Taggable", {tag: "x"}); '
+                    'rs <- traverse(ds, d => d.find({tag: "x"}), Extension); <- Extension.pure(rs) }')
+        self.assertEqual(v, [["x"]])                      # was []: add({of, tag}) doesn't apply to {tag}
+        self.assertEqual(self.calls, [("find", "x")])
+
+    def test_a_refused_operation_that_applies_still_hides_it(self):
+        v = self.go('interfaces.discover("tags:Taggable", {of: ref("Label", "a"), tag: "x"})')
+        self.assertEqual(v, [])                           # add applies to these and is denied
+        self.assertEqual(self.go('interfaces.discover("tags:Taggable", {nothing: 1})'), [])   # nothing applies
+        self.assertEqual(self.calls, [])
+
+    def test_the_other_operations_are_still_decided_when_called(self):
+        f = self.fault('do Extension { ds <- interfaces.discover("tags:Taggable", {tag: "x"}); '
+                       '<- ds[0].add({of: ref("Label", "a"), tag: "x"}) }')
+        self.assertEqual(f.code, "denied")
+        self.assertEqual(self.calls, [])
+
+
 class Review1(World):
     """The first review of the extension library: regressions."""
 

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lisse"
+version = "0.1.0"
+description = "A small functional language for APIs: expose capabilities, not just data"
+readme = "README.md"
+license = {text = "MIT"}
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Garfield1002/lisse"
+
+[tool.setuptools]
+packages = ["lisse"]
+
+[tool.setuptools.package-data]
+lisse = ["*.lis", "std/*.lis"]

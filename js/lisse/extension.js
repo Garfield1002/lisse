@@ -6,9 +6,9 @@
  * values that a host executes, and every protected invocation is decided here, against the context the host gave
  * `execute`, never against anything a computation carries.
  *
- * JavaScript differences (docs/PORTABILITY.md): a provider's types are Lisse type values or encoded types
- * ({"$type": D}), not source text; a handler receives its arguments as one Map (`handler(ctx, args)`), and may return
- * a value or a Promise; binary data is a Uint8Array (Python's bytes) or a Bytes.
+ * JavaScript differences (docs/PORTABILITY.md): a provider's types may also be Lisse type values or encoded types
+ * ({"$type": D}) besides source text; a handler receives its arguments as one Map (`handler(ctx, args)`), and may
+ * return a value or a Promise; binary data is a Uint8Array (Python's bytes) or a Bytes.
  */
 (function () {
   "use strict";
@@ -389,7 +389,7 @@
       this.pures = new Map();            // local name -> {input, output, handler, doc}
       this.resource_types = new Map();   // name -> {canonicalize, interfaces}
       this.implementations = [];         // [resource_type, interface_id, Map {op: local name}]
-      this.composites = new Map();       // name -> canonical AST of a Lisse function (Python: source text)
+      this.composites = new Map();       // name -> a Lisse function's source text (or its canonical AST)
     }
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the

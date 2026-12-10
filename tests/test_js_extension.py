@@ -211,6 +211,13 @@ SOURCES.update({
     "si_from_hidden": f'({FROM})(ref("Blob", "hidden"), 0)',
     "si_none": 'interfaces.resolve(stream.Retained, ref("Blob", "a"))',
     "deny_hidden": 'r => if any(r.resources, x => x.ref == "hidden") then auth.deny else auth.allow',
+    "dis_find": 'do Extension { ds <- interfaces.discover("tags:Taggable", {tag: "x"}); '
+                'rs <- traverse(ds, d => d.find({tag: "x"}), Extension); <- Extension.pure(rs) }',
+    "dis_both": 'interfaces.discover("tags:Taggable", {of: ref("Label", "a"), tag: "x"})',
+    "dis_none": 'interfaces.discover("tags:Taggable", {nothing: 1})',
+    "dis_add": 'do Extension { ds <- interfaces.discover("tags:Taggable", {tag: "x"}); '
+               '<- ds[0].add({of: ref("Label", "a"), tag: "x"}) }',
+    "no_label_writes": 'r => if r.action == "labels.write" then auth.deny else auth.allow',
 })
 for a in ("allow", "ask", "deny"):
     for b in ("allow", "ask", "deny"):
@@ -220,14 +227,15 @@ TYPE_SOURCES = ["{of: Ref<File>}", "Str", "{of: Ref<File>, text: Str}", "Null", 
                 "List<{ref: Any, title: Str}>", "Any", "List<Any>", "{offset: Int, follow: Bool}", "{of: Ref<Session>}",
                 "{to: Any}", "{}", "{text: Str}", "Int", "{offset: Num}",
                 "{of: Ref<Blob>}", "{of: Ref<Blob>, offset: Int}", "{of: Ref<Log>}", "{start: Int, end: Int}",
-                "{of: Ref<Log>, offset: Int, follow: Bool}", "{of: Ref<Log>, offset: Int}"]
+                "{of: Ref<Log>, offset: Int, follow: Bool}", "{of: Ref<Log>, offset: Int}",
+                "{tag: Str}", "{of: Ref<Label>, tag: Str}"]
 
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
 
 
 def encoded_types():
     h = Host(authorize=allow_all, domain={"File": ["File"], "Session": ["Session"], "Blob": ["Blob"],
-                                                "Log": ["Log"]})
+                                                "Log": ["Log"], "Label": ["Label"]})
     env = {"ref": REF, "Ref": h.values()["Ref"]}
     return {s: encode(read_type(s, s, env))["value"] for s in TYPE_SOURCES}
 
@@ -493,6 +501,20 @@ def scenarios():
                                                            "si_from_log", "si_none")]
         w.ctx.set_policy(w.ev("deny_hidden"))
         return r + [w.out("si_hidden"), w.out("si_from_hidden"), w.logs()]
+
+    @sc
+    def discovery():
+        w, calls = W(), []
+        p = Provider("org.example.labels", namespace="labels")
+        p.resource_type("Label")
+        p.effect("find", input="{tag: Str}", output="List<Any>", authorization={"action": "labels.read"},
+                 domain=True)(lambda ctx, tag: calls.append(["find", tag]) or [tag])
+        p.effect("add", input="{of: Ref<Label>, tag: Str}", output="Null",
+                 authorization={"action": "labels.write", "target": "of"})(lambda ctx, of, tag: calls.append(["add"]))
+        p.implements("Label", "tags:Taggable", {"find": "find", "add": "add"})
+        w.rt.register(p)
+        w.ctx.set_policy(w.ev("no_label_writes"))
+        return [w.out(k) for k in ("dis_find", "dis_both", "dis_none", "dis_add")] + [calls]
 
     @sc
     def async_ops():

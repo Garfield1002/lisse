@@ -393,6 +393,21 @@ S.stream_interfaces = async () => {
   return r.concat([w.out("si_hidden"), w.out("si_from_hidden"), w.logs()]);
 };
 
+S.discovery = async () => {
+  const w = new W();
+  const calls = [];
+  const p = new Provider("org.example.labels", { namespace: "labels" });
+  p.resource_type("Label");
+  p.effect("find", { input: ty("{tag: Str}"), output: ty("List<Any>"), authorization: { action: "labels.read" }, domain: true },
+    (ctx, a) => { calls.push(["find", a.get("tag")]); return [a.get("tag")]; });
+  p.effect("add", { input: ty("{of: Ref<Label>, tag: Str}"), output: ty("Null"), authorization: { action: "labels.write", target: "of" } },
+    (ctx, a) => { calls.push(["add"]); return null; });
+  p.implements("Label", "tags:Taggable", { find: "find", add: "add" });
+  w.rt.register(p);
+  w.ctx.set_policy(w.ev("no_label_writes"));
+  return ["dis_find", "dis_both", "dis_none", "dis_add"].map(k => w.out(k)).concat([calls]);
+};
+
 S.async_ops = async () => {
   const w = new W();
   const r = [];
