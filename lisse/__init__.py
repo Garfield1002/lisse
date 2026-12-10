@@ -15,12 +15,13 @@ from .syntax import ParseError
 from .host import Host, HostCall, MockHost, allow_all
 from .runtime import Runtime
 from .modules import DictLoader, DirectoryLoader
-from .extension import Provider, Cell, Reader, Writer, END, Bytes
+from .extension import Provider, Cell, Reader, Writer, END, Bytes, RetainedLog
 
 __all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",
            "dumps", "loads", "free_vars", "standard_env", "Runtime", "Host", "HostCall", "MockHost", "ParseError",
            "allow_all", "DictLoader", "DirectoryLoader",
-           "Provider", "Cell", "Reader", "Writer", "END", "Bytes"]
+           "Provider", "Cell", "Reader", "Writer", "END", "Bytes",
+           "RetainedLog"]
 
 
 def standard_env(host_values=None):

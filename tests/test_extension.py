@@ -247,6 +247,18 @@ class Forgery(World):
             self.rt.execute(back, context=self.ctx)       # the decoded sudo asks again, and is refused
         self.assertNotIn("/public/x", self.tree)
 
+    def test_restrictions_survive_encoding(self):
+        m = self.rt.run('extension.restrict(r => auth.deny, files.read({of: ref("File", "/public/a.md")}))')
+        back = self.rt.decode(self.rt.encode(m))
+        self.assertEqual(self.rt.encode(back), self.rt.encode(m))
+        with self.assertRaises(Fault) as cm:
+            self.rt.execute(back, context=self.ctx)
+        self.assertEqual(cm.exception.code, "denied")
+        for bad in (["restrict", 1, {"$extension": ["pure", 1]}], ["sudo", 1], ["sudo"]):
+            with self.assertRaises(Fault) as cm:
+                self.rt.decode({"lisse": 1, "value": {"$extension": bad}})
+            self.assertEqual(cm.exception.code, "bad_value")
+
     def test_forged_records_and_refs(self):
         # a record that looks like a reference isn't one; a reference of an unknown type is refused
         self.assertIn(self.fault('files.read({of: {type: "File", ref: "/private/c.md"}})').code, ("type", "contract"))
@@ -422,6 +434,44 @@ class Streams(World):
         f = self.fault('do Extension { r <- extension.sudo(secret.open({})); <- r.read() }')
         self.assertEqual(f.code, "denied")
         self.assertEqual(self.go('extension.sudo(do Extension { r <- secret.open({}); <- r.read() })').value, 1)
+
+
+class Retained(World):
+    def setUp(self):
+        super().setUp()
+        self.retained = lisse.RetainedLog(retain=8)
+        log = self.retained
+        p = Provider("org.example.logs", namespace="logs")
+
+        @p.effect(input="{offset: Int, follow: Bool}", output="Any", authorization={"action": "log.read"})
+        def tail(ctx, offset, follow):
+            return log.reader(offset, follow, chunk=4)
+        self.rt.register(p)
+
+    def items(self, v):
+        return [("gap", x.value["from"], x.value["to"]) if isinstance(x, lisse.values.Tagged)
+                else (x["offset"], x["data"].data) for x in v]
+
+    def test_offsets_and_gaps(self):
+        self.retained.append(b"abcdef")
+        v = self.go('do Extension { r <- logs.tail({offset: 2, follow: false}); <- stream.collect(r) }')
+        self.assertEqual(self.items(v), [(2, b"cdef")])
+        self.retained.append(b"ghijkl")                  # retains the last 8: "efghijkl" from offset 4
+        v = self.go('do Extension { r <- logs.tail({offset: 0, follow: false}); <- stream.collect(r) }')
+        self.assertEqual(self.items(v), [("gap", 0, 4), (4, b"efgh"), (8, b"ijkl")])
+
+    def test_following_reader_waits_for_data(self):
+        self.retained.append(b"ab")
+
+        async def scenario():
+            m = self.rt.run('do Extension { r <- logs.tail({offset: 0, follow: true}); t <- stream.take(r, 2); '
+                            '<- stream.collect(t) }')
+            task = asyncio.ensure_future(self.rt.execute_async(m, context=self.ctx))
+            await asyncio.sleep(0.02)
+            self.assertFalse(task.done())
+            self.retained.append(b"cd")
+            return await task
+        self.assertEqual(self.items(asyncio.run(scenario())), [(0, b"ab"), (2, b"cd")])
 
 
 class Async(World):

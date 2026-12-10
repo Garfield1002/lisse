@@ -170,10 +170,14 @@ def _reauthorize(rt, h, what):
 
 
 def _item_in(rt, x):
+    """A stream item from a provider: Bytes (or bytes) and handles as they are, inside records and tags too (a
+    retained stream's {offset, data}); other data read like any host data."""
     if isinstance(x, (bytes, bytearray)):
         return Bytes(x)
     if isinstance(x, (Bytes, Handle)):
         return x
+    if type(x) is dict and any(isinstance(v, (bytes, bytearray, Bytes, Handle)) for v in x.values()):
+        return {k: _item_in(rt, v) for k, v in sorted(x.items())}
     return from_host(rt.machine, x, T.ANY, "stream item")
 
 

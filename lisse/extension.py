@@ -193,6 +193,90 @@ class Writer:
 END = object()
 
 
+class RetainedLog:
+    """A retained byte stream (a provider's): appended data, of which the last `retain` bytes are kept. Readers start
+    at an offset and read {offset, data} items; data dropped before a reader got to it is reported as an item
+    #gap({from, to}), never skipped silently. A following reader waits for appended data instead of ending."""
+
+    def __init__(self, retain=1 << 20):
+        if type(retain) is not int or retain < 1:
+            raise ValueError("retain is a positive int (bytes)")
+        self.retain, self.buf, self.start = retain, bytearray(), 0
+        self.closed = False
+        self._waiters = []
+
+    @property
+    def end(self):
+        return self.start + len(self.buf)
+
+    def append(self, data):
+        self.buf += data
+        over = len(self.buf) - self.retain
+        if over > 0:
+            del self.buf[:over]
+            self.start += over
+        self._wake()
+
+    def close(self):
+        """No more data: following readers end once they have read everything."""
+        self.closed = True
+        self._wake()
+
+    def _wake(self):
+        waiters, self._waiters = self._waiters, []
+        for fut in waiters:
+            if not fut.done():
+                fut.get_loop().call_soon_threadsafe(_resolve, fut)
+
+    async def _more(self, pos):
+        while pos >= self.end and not self.closed:
+            fut = asyncio.get_running_loop().create_future()
+            self._waiters.append(fut)
+            await fut
+
+    def reader(self, offset=None, follow=False, chunk=65536):
+        """A Reader from offset (default: the oldest retained byte)."""
+        return _RetainedReader(self, self.start if offset is None else offset, follow, chunk)
+
+
+class _RetainedReader(Reader):
+    def __init__(self, log, pos, follow, chunk):
+        if type(pos) is not int or pos < 0:
+            raise Fault("arg", "a retained stream's offset is a non-negative Int")
+        self.log, self.pos, self.follow, self.chunk = log, pos, follow, chunk
+
+    def _next(self):
+        log = self.log
+        if self.pos < log.start:
+            gap = Tagged("gap", {"from": self.pos, "to": log.start})
+            self.pos = log.start
+            return gap
+        if self.pos < log.end:
+            i = self.pos - log.start
+            data = bytes(log.buf[i:i + self.chunk])
+            item = {"data": Bytes(data), "offset": self.pos}
+            self.pos += len(data)
+            return item
+        return None
+
+    def read(self):
+        x = self._next()
+        if x is not None:
+            return x
+        if not self.follow or self.log.closed:
+            return END
+
+        async def wait():
+            while True:
+                await self.log._more(self.pos)
+                y = self._next()
+                if y is not None:
+                    return y
+                if self.log.closed:
+                    return END
+        return wait()
+
+
 class StreamHandle(Handle):
     """A live stream end handed to a computation, with the authorization it was obtained under and its lifetime
     (closed when the execution ends)."""
@@ -388,5 +472,5 @@ class Registry:
 
 
 __all__ = ["ALLOW", "ASK", "DENY", "Context", "Provider", "EffectContext", "Cell", "Watch", "Reader", "Writer",
-           "END", "Bytes", "Handle", "Promise", "StreamHandle", "Operation", "Registry", "Execution", "intersect",
+           "END", "Bytes", "RetainedLog", "Handle", "Promise", "StreamHandle", "Operation", "Registry", "Execution", "intersect",
            "decision_name", "evaluate_policy"]
