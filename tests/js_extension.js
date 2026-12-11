@@ -583,6 +583,41 @@ S.review2 = async () => {
   return r;
 };
 
+S.unfinished_writers = async () => {
+  const w = new W();
+  const events = [];
+  class Src extends Reader {
+    constructor() {
+      super();
+      this.items = ["a", "b"];
+    }
+
+    read() {
+      if (!this.items.length) throw new Fault("failed", "the connection broke");
+      return enc(this.items.shift());
+    }
+
+    close() { events.push("src.close"); }
+  }
+  class Sink extends Writer {
+    write(item) { events.push(item); }
+
+    close() { events.push("commit"); }
+
+    abort() { events.push("abort"); }
+  }
+  const p = simple("cut", "source", c => new Src());
+  p.effect("sink", { output: ty("Any") }, c => new Sink());
+  w.rt.register(p);
+  const r = [w.out("cut_copy"), show(events)];
+  events.length = 0;
+  r.push(await w.aout("cut_copy"), show(events));
+  events.length = 0;
+  r.push(w.out("cut_open"), show(events));
+  events.length = 0;
+  return r.concat([w.out("cut_closed"), show(events)]);
+};
+
 S.sdk_extras = async () => {
   const w = new W();
   w.rt.register(simple("slow", "get", async ctx => { await sleep(10); return "slow"; }, { output: "Str" }));
@@ -590,7 +625,11 @@ S.sdk_extras = async () => {
   u.pure("count", { input: ty("{text: Str}"), output: ty("Int") }, a => Array.from(a.get("text")).length);
   w.rt.register(u);
   return [w.out("async_handler"), await w.aout("async_handler"), outcome(() => w.ev("pure_count")),
-    outcome(() => w.ev("pure_bad")), show(w.ev("bytes_ops")), await w.aout("state_ops")];
+    outcome(() => w.ev("pure_bad")), show(w.ev("bytes_ops")), await w.aout("state_ops"),
+    show(w.ev("bytes_more")), outcome(() => w.ev("bytes_bad_slice")),
+    outcome(() => w.ev("bytes_bad_list")), outcome(() => w.ev("bytes_bad_find")), await w.aout("stream_fold"),
+    w.out("shape_ok"), w.out("shape_bad"), w.out("shape_missing"), outcome(() => w.ev("command_arity")),
+    outcome(() => w.ev("command_arity_bad"))];
 };
 
 S.review3_scopes = async () => {

@@ -39,7 +39,9 @@ the path, e.g. `parameter xs[2]: expected Int, got Str`). `conforms(value, T)` i
 * `refine(T, p)`: the value is checked against `T`, then `p` is called on it; `p` must give a Bool (fault `type`
   otherwise). A fault raised by the predicate (including a contract failing *inside* it) propagates as that fault:
   it is distinguishable from a mismatch, and `conforms` does not turn it into `false`.
-* `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total); it is returned
+* `Fn(params, R)`: the value must be a function whose parameter count fits (required ≤ n ≤ total; a host command,
+  even with fields bound by `@`, is called with one record, so it counts as one parameter, required when one of
+  its remaining fields is); it is returned
   **wrapped**: each call checks the arguments against `params` and the result against `R` (a higher-order
   contract). A function's conformance to a function type is never "proved", only enforced at each call. A function
   already wrapped by the same contract (the same type, and the same blame label) is returned as it is: wrapping it

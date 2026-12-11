@@ -198,10 +198,15 @@
   }
 
   /* A provider's writable stream: `write(item)`, `close()`; either may return a Promise. */
+  /* A provider's writable stream: write(item), close() (finish: commit what was written), abort() (release without
+     committing: called instead of close for a writer its execution ended without closing, as when a copy failed
+     half-way); any may return a Promise. */
   class Writer {
     write(item) { throw new Error("Writer.write is not implemented"); }
 
     close() { return null; }
+
+    abort() { return null; }
   }
 
   const END = Object.freeze({ toString() { return "<end>"; } });

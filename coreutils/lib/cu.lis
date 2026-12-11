@@ -1,0 +1,251 @@
+// cu: the generic coreutils consumers. Written once, against the interfaces of lib/interfaces.lis only: no
+// provider, namespace or resource type is named here. Every function takes references (`ref(T, id)`) and gives an
+// Extension; running it in a context decides every call it makes (resolve and discover decide nothing themselves).
+//
+// Loaded by hosts as the module `cu`; it reads the catalogue as the module `iface`.
+
+let I = iface;
+
+// ------------------------------------------------------------------------------------------------ resolution
+
+// some(d) when r's type implements i, none when nothing does (`no_implementation`). Other faults (`ambiguous`:
+// two providers and no `prefer`) aren't hidden: resolving again raises them, since Lisse code can't raise a fault.
+let resolve_opt = (i, r) => Extension.flat_map(attempt(interfaces.resolve(i, r)), x => match x {
+  ok(d) => Extension.pure(some(d)),
+  err(e) => if e.code == "no_implementation" then Extension.pure(none)
+            else Extension.map(interfaces.resolve(i, r), some)
+});
+
+// which catalogue interfaces r's type implements (resolution only: nothing is invoked)
+let caps = r => Extension.map(
+  traverse(keys(I.all), k => Extension.map(resolve_opt(I.all[k], r), o => match o { some(_) => [k], none => [] }),
+           Extension),
+  flat_map(_, x => x));
+
+// ------------------------------------------------------------------------------------------------ streams
+
+let NL = bytes.from_text("\n");
+let EMPTY = bytes.from_text("");
+
+// fold a reader: step(acc, item) is #more(acc) or #stop(acc) (std since this workstream: stream.fold)
+let fold = stream.fold;
+
+// a reader of r's bytes: Openable, else Readable's text (one chunk)
+let open = r => Extension.flat_map(resolve_opt(I.Openable, r), o => match o {
+  some(d) => d.open(),
+  none => do Extension {
+    d <- interfaces.resolve(I.Readable, r);
+    text <- d.get();
+    <- stream.of_list([bytes.from_text(text)])
+  }
+});
+
+// the whole content as Bytes (materializes: small things)
+let content = r => Extension.flat_map(open(r), rd => Extension.map(stream.collect(rd), bytes.concat));
+
+// complete lines of b from start: {lines: List<Bytes> (without "\n"), rest: Bytes}. "\n" never occurs inside a
+// UTF-8 sequence, so a line is always whole text even when a chunk ended mid-character.
+letrec cut_lines = (b, start, out) => match bytes.find(b, NL, start) {
+  some(i) => cut_lines(b, i + 1, concat([out, [bytes.slice(b, start, i)]])),
+  none => {lines: out, rest: bytes.slice(b, start, bytes.len(b))}
+};
+
+// fold r's lines: f(acc, {n, text, bytes, eol}) is #more(acc) or #stop(acc). n counts from 1; bytes is the line's
+// length with its "\n"; eol is false only for a last line without one. Reads only as far as needed.
+let fold_lines = (r, init, f) => (
+  letrec feed = (s, b, pos) => if s.stopped then s else match bytes.find(b, NL, pos) {
+      some(i) => feed(line(s, bytes.slice(b, pos, i), true), b, i + 1),
+      none => merge(s, {buf: bytes.slice(b, pos, bytes.len(b))})
+    }
+  and line = (s, l, eol) => match f(s.acc, {n: s.n + 1, text: bytes.text_lossy(l),
+                                             bytes: bytes.len(l) + (if eol then 1 else 0), eol: eol}) {
+      #more(a) => merge(s, {acc: a, n: s.n + 1}),
+      #stop(a) => merge(s, {acc: a, n: s.n + 1, stopped: true})
+    };
+  Extension.flat_map(open(r), rd => Extension.map(
+    fold(rd, {buf: EMPTY, n: 0, acc: init, stopped: false}, (st, chunk) => (
+      let s = feed(st, bytes.concat([st.buf, chunk]), 0);
+      if s.stopped then #stop(s) else #more(s))),
+    st => if st.stopped || bytes.len(st.buf) == 0 then st.acc else line(st, st.buf, false).acc)));
+
+// ------------------------------------------------------------------------------------------------ content
+
+// the content as text (invalid UTF-8 shown as U+FFFD)
+let cat = r => Extension.map(content(r), bytes.text_lossy);
+
+// the first n lines
+let head = (r, n = 10) => if n <= 0 then Extension.pure([]) else
+  fold_lines(r, [], (acc, l) => (let a = concat([acc, [l.text]]); if len(a) >= n then #stop(a) else #more(a)));
+
+// the last lines of a reader read from its start: keep a window of n
+let tail_by_reading = (r, n) => fold_lines(r, [], (acc, l) => #more(drop(concat([acc, [l.text]]),
+  if len(acc) + 1 > n then len(acc) + 1 - n else 0)));
+
+// the last n lines. With Seekable and a known size, reads only a window at the end (doubling it until it holds
+// n lines); otherwise reads everything, keeping n lines.
+let tail = (r, n = 10) => if n <= 0 then Extension.pure([]) else do Extension {
+  sk <- resolve_opt(stream.Seekable, r);
+  st <- resolve_opt(I.Stat, r);
+  info <- match st { some(d) => Extension.map(d.stat(), some), none => Extension.pure(none) };
+  <- match [sk, info] {
+    [some(s), some(i)] => match i.size {
+      known(size) => (letrec from = w => do Extension {
+          rd <- s.open_at({offset: if size > w then size - w else 0});
+          chunks <- stream.collect(rd);
+          let c = cut_lines(bytes.concat(chunks), 0, []);
+          let ls = concat([c.lines, if bytes.len(c.rest) > 0 then [c.rest] else []]);
+          <- if size > w && len(ls) <= n then from(w * 2)                    // the first line may be partial
+             else Extension.pure(map(drop(ls, if len(ls) > n then len(ls) - n else 0), bytes.text_lossy))
+        }; from(256 * n)),
+      unknown(_) => tail_by_reading(r, n)
+    },
+    _ => tail_by_reading(r, n)
+  }
+};
+
+// whitespace-separated words in a line (Lisse has no regex: tabs and other blanks become spaces first)
+let words = s => count(split(replace(replace(replace(s, "\t", " "), "\r", " "), "\f", " "), " "), w => w != "");
+
+// {lines, words, chars, bytes} like wc: lines counts "\n"s; chars counts code points
+let wc = r => fold_lines(r, {lines: 0, words: 0, chars: 0, bytes: 0}, (a, l) => #more({
+  lines: a.lines + (if l.eol then 1 else 0), words: a.words + words(l.text),
+  chars: a.chars + len(l.text) + (if l.eol then 1 else 0), bytes: a.bytes + l.bytes}));
+
+// lines containing pattern (a substring: Lisse has no regex), as {n, text}; invert: those that don't
+let grep = (r, pattern, invert = false) => fold_lines(r, [], (acc, l) =>
+  #more(if contains(l.text, pattern) != invert then concat([acc, [{n: l.n, text: l.text}]]) else acc));
+
+// ------------------------------------------------------------------------------------------------ hashing
+
+let hex_digit = d => ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"][d];
+letrec hex = (n, width) => if width == 0 then "" else hex(floor(n / 16), width - 1) + hex_digit(n % 16);
+
+// Adler-32 in Lisse, streaming (two sums mod 65521: arithmetic only; Lisse has no bitwise operations, so CRC or SHA
+// would have to emulate them bit by bit)
+let adler32 = r => Extension.flat_map(open(r), rd => Extension.map(
+  fold(rd, {a: 1, b: 0}, (s, chunk) => #more(reduce(bytes.to_list(chunk), s, (t, x) => (
+    let a = (t.a + x) % 65521; {a: a, b: (t.b + a) % 65521})))),
+  s => hex(s.b * 65536 + s.a, 8)));
+
+// {algorithm, digest, where}: the provider's digest (Hashable) when it has one, computed where the bytes are;
+// otherwise Adler-32 computed here from the stream (where: "lisse"). Not a cryptographic hash.
+let hash = (r, algorithm = "sha256") => Extension.flat_map(resolve_opt(I.Hashable, r), o => match o {
+  some(d) => Extension.map(d.digest({algorithm: algorithm}), h => {algorithm: algorithm, digest: h, where: "provider"}),
+  none => Extension.map(adler32(r), h => {algorithm: "adler32", digest: h, where: "lisse"})
+});
+
+// ------------------------------------------------------------------------------------------------ copying
+
+// copy src's bytes into dst (any Openable or Readable -> any Writable), chunk by chunk (natively when both are
+// provider streams: the bytes never become Lisse values); gives the number of chunks. The destination is created
+// first, so a write the policy refuses never opens the source (opening may cost: a download, a process); if the
+// source then fails, the unfinished writer is aborted when the execution ends, never committed.
+let cp = (src, dst) => do Extension {
+  w <- interfaces.resolve(I.Writable, dst);
+  out <- w.create();
+  rd <- open(src);
+  <- stream.copy(rd, out)
+};
+
+// ------------------------------------------------------------------------------------------------ entries
+
+let stat = r => Extension.flat_map(interfaces.resolve(I.Stat, r), d => d.stat());
+
+// the children: [{ref, name, kind}]
+let ls = r => Extension.flat_map(interfaces.resolve(I.Listable, r), d => d.list());
+
+// the children with their stat (a child the context may not stat, or whose type has no Stat, has error instead)
+let ls_long = r => Extension.flat_map(ls(r), kids => traverse(kids, k => Extension.map(attempt(stat(k.ref)), s =>
+  match s { ok(x) => merge(k, {size: x.size, modified: x.modified}), err(e) => merge(k, {error: e.code}) }),
+  Extension));
+
+// every entry under r, depth first, as {ref, name, kind, depth} (r itself not included; r that can't be listed is a
+// fault). A child of kind "dir" is listed in turn, whatever provider its reference belongs to; one that can't be
+// listed (refused, no Listable) adds an entry {kind: "error", error: code} after it. opts: {max_depth?: Int, via?: entry => Option<Ref>} (via: glue that turns an entry into
+// something else to descend into, such as a file that is an archive: see findings/consumers.md).
+letrec walk = (r, depth, opts) => Extension.flat_map(ls(r), kids => Extension.map(traverse(kids, k => (
+    let into = match (opts?.via ?? (_ => none))(k) { some(x) => some(x), none => if k.kind == "dir" then some(k.ref) else none };
+    match into {
+      some(x) => if depth + 1 < (opts?.max_depth ?? 64) then Extension.map(attempt(walk(x, depth + 1, opts)), w =>
+          match w { ok(es) => es, err(e) => [{ref: x, name: k.name, kind: "error", depth: depth + 1, error: e.code}] })
+        else Extension.pure([]),
+      none => Extension.pure([])
+    }), Extension),
+  subs => flat_map(zip(kids, subs), p => concat([[merge(p[0], {depth: depth})], p[1]]))));
+
+// every entry under r whose name contains `name` ("" for all), as {ref, name, kind, depth}
+let find = (r, name = "", opts = {}) => Extension.map(walk(r, 0, opts), es =>
+  filter(es, e => e.kind != "error" && contains(e.name, name)));
+
+// the tree under r as text lines (like `tree`)
+let tree = (r, opts = {}) => Extension.map(walk(r, 0, opts), es => map(es, e =>
+  join(map(range(0, e.depth), _ => "  "), "") + (if e.kind == "error" then "[" + e.error + "]"
+  else e.name + (if e.kind == "dir" then "/" else ""))));
+
+// lines containing pattern in every file under r: [{ref, n, text}]
+let grep_tree = (r, pattern, opts = {}) => Extension.flat_map(walk(r, 0, opts), es =>
+  Extension.map(traverse(filter(es, e => e.kind == "file"), e => Extension.map(attempt(grep(e.ref, pattern)), g =>
+    match g { ok(ms) => map(ms, m => merge(m, {ref: e.ref})), err(x) => [{ref: e.ref, n: 0, text: "", error: x.code}] }),
+    Extension), flat_map(_, x => x)));
+
+// disk usage: {bytes, files, unknown} over every file under r (or r itself when it isn't listable); unknown counts
+// files whose size the provider can't tell or the context may not stat
+let du = r => Extension.flat_map(attempt(walk(r, 0, {})), w => (
+  let files = match w { ok(es) => filter(es, e => e.kind == "file"), err(_) => [] };
+  let targets = if len(files) == 0 then [r] else map(files, e => e.ref);
+  Extension.map(traverse(targets, t => attempt(stat(t)), Extension), ss => reduce(ss, {bytes: 0, files: 0, unknown: 0},
+    (a, s) => match s {
+      ok(x) => match x.size { known(n) => merge(a, {bytes: a.bytes + n, files: a.files + 1}),
+                              unknown(_) => merge(a, {files: a.files + 1, unknown: a.unknown + 1}) },
+      err(_) => merge(a, {unknown: a.unknown + 1})
+    }))));
+
+// remove r (Removable); recursive: its children first (listing it), whatever provider they belong to
+letrec rm = (r, recursive = false) => do Extension {
+  kids <- if recursive then Extension.map(attempt(ls(r)), x => match x { ok(ks) => ks, err(_) => [] })
+          else Extension.pure([]);
+  _ <- traverse(kids, k => rm(k.ref, k.kind == "dir"), Extension);
+  d <- interfaces.resolve(I.Removable, r);
+  <- d.remove()
+};
+
+// ------------------------------------------------------------------------------------------------ diff
+
+// a text's lines (a final "\n" ends the last line, it doesn't start an empty one)
+let lines_of = s => (let ls = split(s, "\n"); if len(ls) > 0 && ls[len(ls) - 1] == "" then take(ls, len(ls) - 1) else ls);
+
+let mx = (a, b) => if a > b then a else b;
+
+// LCS lengths of xs[i:] and ys[j:], as rows i = 0..len(xs) (pure; O(len(xs) * len(ys)): small files)
+let lcs_rows = (xs, ys) => reduce(reverse(range(0, len(xs))), [map(range(0, len(ys) + 1), _ => 0)], (rows, i) => (
+  let below = rows[0];
+  let row = reverse(reduce(reverse(range(0, len(ys))), [0], (acc, j) =>
+    concat([acc, [if xs[i] == ys[j] then below[j + 1] + 1 else mx(below[j], acc[len(acc) - 1])]])));
+  concat([[row], rows])));
+
+// the lines of a and b compared: {same: Bool, lines: ["  kept", "- removed", "+ added"]}
+let diff = (a, b) => do Extension {
+  x <- cat(a);
+  y <- cat(b);
+  let xs = lines_of(x);
+  let ys = lines_of(y);
+  let t = lcs_rows(xs, ys);
+  let out = (letrec go = (i, j, acc) =>
+    if i < len(xs) && j < len(ys) && xs[i] == ys[j] then go(i + 1, j + 1, concat([acc, ["  " + xs[i]]]))
+    else if i < len(xs) && (j == len(ys) || t[i + 1][j] >= t[i][j + 1]) then go(i + 1, j, concat([acc, ["- " + xs[i]]]))
+    else if j < len(ys) then go(i, j + 1, concat([acc, ["+ " + ys[j]]]))
+    else acc; go(0, 0, []));
+  <- Extension.pure({same: x == y, lines: out})
+};
+
+// ------------------------------------------------------------------------------------------------ search
+
+// every Searchable this context may search, asked for query: [{ref, title}], from every provider
+let search = query => do Extension {
+  ss <- interfaces.discover(I.Searchable, {query: query});
+  found <- traverse(ss, s => s.search({query: query}), Extension);
+  <- Extension.pure(flat_map(found, x => x))
+};
+
+// stop a running thing (Stoppable)
+let stop = r => Extension.flat_map(interfaces.resolve(I.Stoppable, r), d => d.stop());

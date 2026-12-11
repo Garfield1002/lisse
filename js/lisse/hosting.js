@@ -16,7 +16,7 @@
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
   const { Fault, Tagged, NONE, NOPAY, Extension, Partial, Native, describe, quote, well_formed, cp_compare, numstr,
-    FATAL } = L.values;
+    FATAL, is_int } = L.values;
   const T = L.types;
   const S = L.stdlib;
   const { Command, Approval, State, steps, from_host, to_host, _Reader, H } = L.plans;
@@ -705,6 +705,46 @@
     return new Bytes(out);
   }
 
+  function _index(v, what) {
+    if (!is_int(v) || v < 0) throw new Fault("type", `${what}: expected a non-negative Int, got ${describe(v)}`);
+    return v;
+  }
+
+  // the bytes from start up to end (both clamped to the length; end before start: empty)
+  function _p_slice(b, start, end) {
+    const data = _bytes(b, "bytes.slice").data;
+    const s = _index(start, "bytes.slice"), e = _index(end, "bytes.slice");
+    return new Bytes(data.slice(Math.min(s, data.length), Math.max(Math.min(e, data.length), Math.min(s, data.length))));
+  }
+
+  // some(index) of needle's first occurrence at or after start, or none (Python's bytes.find)
+  function _p_find(b, needle, start) {
+    const h = _bytes(b, "bytes.find").data, n = _bytes(needle, "bytes.find").data;
+    const s = _index(start, "bytes.find");
+    outer: for (let i = s; i + n.length <= h.length; i++) {
+      for (let j = 0; j < n.length; j++) if (h[i + j] !== n[j]) continue outer;
+      return new Tagged("some", i);
+    }
+    return NONE;
+  }
+
+  function _p_to_list(b) { return Array.from(_bytes(b, "bytes.to_list").data); }
+
+  function _p_from_list(xs) {
+    if (!Array.isArray(xs)) throw new Fault("type", `bytes.from_list: expected a list of Ints, got ${describe(xs)}`);
+    for (const x of xs) {
+      if (!is_int(x) || x < 0 || x > 255) {
+        throw new Fault("arg", `bytes.from_list: a byte is an Int from 0 to 255, got ${describe(x)}`);
+      }
+    }
+    return new Bytes(Uint8Array.from(xs));
+  }
+
+  // the text, each invalid UTF-8 sequence (maximal subpart) replaced by U+FFFD
+  function _p_text_lossy(b) {
+    return new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(_bytes(b, "bytes.text_lossy").data);
+  }
+
   /* Python's urllib.parse.urlsplit (3.13), for resource.uri: the parts, or throws a ValueError-like Error. */
   function urlsplit(url) {
     url = url.replace(/^[\x00-\x20]+/, "").replace(/[\t\r\n]/g, "");
@@ -779,7 +819,10 @@
     const n = (name, params, fn) => new Native(name, params.split(" ").map(p => [p, true]), fn, false);
     const out = new Map(STD_NAMESPACES.map(ns => [ns, new Map()]));
     out.set("bytes", new Map([["len", n("bytes.len", "b", _p_len)], ["text", n("bytes.text", "b", _p_text)],
-      ["from_text", n("bytes.from_text", "s", _p_from_text)], ["concat", n("bytes.concat", "bs", _p_concat)]]));
+      ["from_text", n("bytes.from_text", "s", _p_from_text)], ["concat", n("bytes.concat", "bs", _p_concat)],
+      ["slice", n("bytes.slice", "b start end", _p_slice)], ["find", n("bytes.find", "b needle start", _p_find)],
+      ["to_list", n("bytes.to_list", "b", _p_to_list)], ["from_list", n("bytes.from_list", "xs", _p_from_list)],
+      ["text_lossy", n("bytes.text_lossy", "b", _p_text_lossy)]]));
     out.set("resource", new Map([["uri", n("resource.uri", "text", _p_uri)], ["ref", L.host.REF]]));
     return out;
   }
@@ -1070,7 +1113,10 @@
         else if (!h.closed) {
           h.closed = true;
           try {
-            const r = h.end.close();
+            // a writer the program didn't close wasn't finished (a copy failed half-way): abandon it, never commit
+            // it; a reader is just released
+            const r = h.direction === "writer" && typeof h.end.abort === "function" ? h.end.abort() :
+              h.direction === "writer" ? null : h.end.close();
             if (is_thenable(r)) _abandon(r);
           } catch (e) { /* ending regardless */ }
         }

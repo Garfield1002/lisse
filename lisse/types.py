@@ -373,6 +373,16 @@ class Mismatch(Fault):
         return f"contract: {self.message}"
 
 
+def _call_params(value, params_of):
+    """[(name, required)] as a call sees them. A host command (or one with some fields bound by `@`) is called with
+    one record, not one argument per field: one parameter, required when a field still is (0 or 1 arguments)."""
+    from .values import Partial
+    base = value.fn if type(value) is Partial else value
+    if hasattr(base, "field_types"):
+        return [("input", any(r for _, r in params_of(value)))]
+    return params_of(value)
+
+
 def mismatch(label, t, v, path=None):
     return Mismatch(label, t, v, path)
 
@@ -567,7 +577,7 @@ def _check_body(value, t, ctx, path):
         from .stdlib import is_fn, params_of
         if not is_fn(value):
             raise mismatch(ctx.label, t, value, path)
-        ps = params_of(value)
+        ps = _call_params(value, params_of)
         n = len(a[0])
         required = sum(1 for _, r in ps if r)
         rest = getattr(value, "rest", False)

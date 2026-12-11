@@ -1,0 +1,64 @@
+// The coreutils interface catalogue (coreutils/PLAN.md): interface values (an id and a shape), for consumers and for
+// providers to implement. A shape is a function from the resource type to the record type of a *resolved*
+// implementation: interfaces.resolve(I, r) binds each targeted operation's `of` to r, so a resolved `open` is called
+// as `d.open()` (no arguments) and the provider's operation itself takes `{of: Ref<T>}`. A function of no arguments
+// is `Fn([], R)` (`Fn<[], R>` would be one argument, an empty tuple). Resolving with an interface value (as cu.lis
+// does) checks the implementation against the shape: wrong types fail at the call, naming the interface.
+//
+// Loaded by coreutils hosts as the module `iface` (a module can't be named `interfaces`: that name is the standard
+// namespace, which always wins).
+//
+// Conventions every implementation follows (the consumers in cu.lis rely on them):
+//
+// * Bytes travel as streams of Bytes chunks (a provider's Reader whose items are Bytes), never whole files in JSON.
+//   A chunk may end anywhere, even inside a UTF-8 sequence or a line.
+// * Actions (what a policy sees as request.action): reading is `content.read` (get, open), `entry.read` (stat),
+//   `tree.read` (list) or `search` (a domain search); changing is `content.write` (create), `entry.remove` (remove),
+//   `proc.stop` (stop). A read-only policy allows exactly the actions `search` and `*.read`. A provider with finer
+//   actions keeps that suffix (`fs.content.read` is a read, `fs.chmod` is not).
+// * Kinds (stat's and list's `kind`): "file" (has content), "dir" (has children: Listable), "link", "other".
+// * Failures are faults: `not_found` for a resource that doesn't exist, `failed` for anything else.
+
+// The whole content as text (the existing std interface: small things only). get({of}) -> Str
+let Readable = interfaces.interface("std.content:Readable", T => {get: Fn([], Extension<Str>)});
+
+// The content as a byte stream: open({of}) -> Reader<Bytes> (a provider Reader; Lisse sees {read, close, handle}).
+let Openable = interfaces.interface("cu.content:Openable", T => {open: Fn([], Extension<Any>)});
+
+// Replace (or create) the content from a byte stream: create({of}) -> Writer<Bytes>. Nothing is guaranteed visible
+// until the writer is closed; a writer that is never closed may leave nothing, or a partial file (provider's say).
+let Writable = interfaces.interface("cu.content:Writable", T => {create: Fn([], Extension<Any>)});
+
+// What a resource is: stat({of}) -> {kind: Str, size: Known<Int>, modified: Known<Num>, name: Str, ...}.
+// size is the content's length in bytes (unknown(reason) when the provider can't tell without reading it);
+// modified is seconds since the Unix epoch; name is the last component (what `ls` shows). The record is open: a
+// provider may add fields of its own (a process's pid, a file's mode) that generic consumers ignore.
+let Stat = interfaces.interface("cu.entry:Stat", T => {stat: Fn([], Extension<{kind: Str, size: Known<Int>,
+  modified: Known<Num>, name: Str, ...}>)});
+
+// The children of a container: list({of}) -> List<{ref: Ref, name: Str, kind: Str}>, sorted by name. A child's
+// ref may be of another provider's resource type (that is how a tree crosses providers).
+let Listable = interfaces.interface("cu.tree:Listable", T => {list: Fn([], Extension<List<{ref: Any, name: Str,
+  kind: Str}>>)});
+
+// Remove a resource: remove({of}) -> Null (a container only when empty; not_found when it doesn't exist).
+let Removable = interfaces.interface("cu.entry:Removable", T => {remove: Fn([], Extension<Null>)});
+
+// Stop a running thing: stop({of}) -> Null.
+let Stoppable = interfaces.interface("cu.proc:Stoppable", T => {stop: Fn([], Extension<Null>)});
+
+// A domain search (the existing std convention): search({query: Str}) -> List<{ref, title}>, over what the
+// context may read only (the provider asks ctx.allows before it looks at anything). Not resolved: discovered.
+let Searchable = interfaces.interface("std.search:Searchable", T => {search: Fn<{query: Str}, Extension<List<{ref: Any,
+  title: Str}>>>});
+
+// Added by the consumer workstream (see findings/consumers.md):
+
+// A content digest computed where the bytes are: digest({of, algorithm: Str}) -> Str (lower-case hex).
+// algorithm is "sha256" at least. Lisse has no bitwise operations and no digest primitive, so a generic `hash`
+// can't compute a real digest itself; cu.hash uses this when it is implemented and says so when it isn't.
+let Hashable = interfaces.interface("cu.content:Hashable", T => {digest: Fn<{algorithm: Str}, Extension<Str>>});
+
+// Every interface above, by name (for tables and the matrix).
+let all = {Readable: Readable, Openable: Openable, Writable: Writable, Stat: Stat, Listable: Listable,
+           Removable: Removable, Stoppable: Stoppable, Searchable: Searchable, Hashable: Hashable};

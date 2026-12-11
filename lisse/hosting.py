@@ -599,6 +599,42 @@ def _p_concat(bs):
     return Bytes(b"".join(_bytes(b, "bytes.concat").data for b in bs))
 
 
+def _index(v, what):
+    if type(v) is not int or v < 0:
+        raise Fault("type", f"{what}: expected a non-negative Int, got {describe(v)}")
+    return v
+
+
+def _p_slice(b, start, end):
+    """The bytes from start up to end (both clamped to the length; end before start: empty)."""
+    data = _bytes(b, "bytes.slice").data
+    return Bytes(data[_index(start, "bytes.slice"):_index(end, "bytes.slice")])
+
+
+def _p_find(b, needle, start):
+    """some(index) of needle's first occurrence at or after start, or none."""
+    i = _bytes(b, "bytes.find").data.find(_bytes(needle, "bytes.find").data, _index(start, "bytes.find"))
+    return NONE if i < 0 else Tagged("some", i)
+
+
+def _p_to_list(b):
+    return list(_bytes(b, "bytes.to_list").data)
+
+
+def _p_from_list(xs):
+    if type(xs) is not list:
+        raise Fault("type", f"bytes.from_list: expected a list of Ints, got {describe(xs)}")
+    for x in xs:
+        if type(x) is not int or not 0 <= x <= 255:
+            raise Fault("arg", f"bytes.from_list: a byte is an Int from 0 to 255, got {describe(x)}")
+    return Bytes(bytes(xs))
+
+
+def _p_text_lossy(b):
+    """The text, each invalid UTF-8 sequence (maximal subpart) replaced by U+FFFD."""
+    return _bytes(b, "bytes.text_lossy").data.decode("utf-8", "replace")
+
+
 def _p_uri(text):
     """A URI's parts (pure): {scheme, authority, path, query, fragment}, or err(message). Naming isn't existence,
     validity or authority."""
@@ -619,7 +655,12 @@ def _natives():
     n = lambda name, params, fn: Native(name, [(p, True) for p in params.split()], fn, False)
     out = {ns: {} for ns in STD_NAMESPACES}
     out["bytes"] = {"len": n("bytes.len", "b", _p_len), "text": n("bytes.text", "b", _p_text),
-                    "from_text": n("bytes.from_text", "s", _p_from_text), "concat": n("bytes.concat", "bs", _p_concat)}
+                    "from_text": n("bytes.from_text", "s", _p_from_text), "concat": n("bytes.concat", "bs", _p_concat),
+                    "slice": n("bytes.slice", "b start end", _p_slice),
+                    "find": n("bytes.find", "b needle start", _p_find),
+                    "to_list": n("bytes.to_list", "b", _p_to_list),
+                    "from_list": n("bytes.from_list", "xs", _p_from_list),
+                    "text_lossy": n("bytes.text_lossy", "b", _p_text_lossy)}
     out["resource"] = {"uri": n("resource.uri", "text", _p_uri), "ref": REF}
     return out
 
@@ -869,7 +910,13 @@ class Hosting:
             elif not h.closed:
                 h.closed = True
                 try:
-                    r = h.end.close()
+                    # a writer the program didn't close wasn't finished (a copy failed half-way): abandon it, never
+                    # commit it; a reader is just released
+                    if h.direction == "writer":
+                        abort = getattr(h.end, "abort", None)
+                        r = abort() if abort is not None else None
+                    else:
+                        r = h.end.close()
                     if inspect.isawaitable(r) and hasattr(r, "close"):
                         r.close()
                 except Exception:

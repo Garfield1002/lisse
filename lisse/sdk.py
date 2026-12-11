@@ -9,13 +9,18 @@ Messages (one JSON object per line, UTF-8):
     host -> provider   {"id": n, "method": "describe"}
                        {"id": n, "method": "invoke", "operation": local name, "args": {...}, "principal": str|null}
                        {"id": n, "method": "canonicalize", "type": T, "ref": id}
-                       {"id": n, "method": "read" | "write" | "close", "stream": s [, "item": v]}
+                       {"id": n, "method": "read" | "write" | "close" | "abort", "stream": s [, "item": v]}
+                       {"id": n, "method": "write", "stream": s, "bytes": k} followed by k raw bytes
+                                                                    (binary data, to a provider whose manifest says
+                                                                     "write_frames": true)
                        {"reply": k, "result": v}                    (an answer to the provider's call k)
     provider -> host   {"id": n, "result": v}  |  {"id": n, "error": {"code": c, "message": m}}
-                       {"id": n, "stream": s}                       (the result is a live stream)
+                       {"id": n, "stream": s, "direction": "reader"|"writer"}   (the result is a live stream)
                        {"id": n, "item": v}  |  {"id": n, "end": true}   (a read)
                        {"id": n, "bytes": k} followed by k raw bytes  (a read giving binary data)
                        {"call": k, "method": "allows", "action": a, "ref": {"type": T, "ref": id}}
+                       {"call": k, "method": "allows_each", "action": a, "type": T, "refs": [id, ...]}
+                                                                    (answered with one Bool per id)
 
 Values cross as JSON, with references as {"$ref": {"type": T, "ref": id}} and binary items as byte frames (or
 {"$bytes": base64} inside JSON). A provider runs one request at a time; it may call back (`allows`) while serving
@@ -23,6 +28,7 @@ an invocation. Its stderr is passed through.
 """
 
 import base64
+import io
 import json
 import subprocess
 import sys
@@ -81,12 +87,19 @@ class ProcessProvider(Provider):
     """A provider running as a process: described by its `describe` answer, its operations forwarded over the
     protocol. Trusted like any installed provider (the administrator chose to run it)."""
 
-    def __init__(self, argv, stderr=None):
+    def __init__(self, argv, stderr=None, env=None):
         """argv: the provider's command line (an argument array, never a shell string). stderr: where its stderr
-        goes (default: this process's)."""
+        goes (default: this process's). env: its environment (a dict; default: this process's, all of it: a
+        provider that runs programs or reads variables sees every secret the host has unless env says otherwise)."""
         if isinstance(argv, str):
             raise TypeError("argv is a list of arguments")
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
+        if env is not None and not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str)
+                                                                  for k, v in env.items())):
+            raise TypeError("env is a dict of str to str")
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
+                                     env=env)
+        # its output, buffered: a raw pipe's readline reads one byte per system call (a 4 MB answer took 5 s)
+        self._out = io.BufferedReader(self.proc.stdout, 1 << 16)
         self.lock = threading.Lock()
         self._serving = None
         self._in_step = True
@@ -95,6 +108,7 @@ class ProcessProvider(Provider):
         if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
             raise ValueError("the provider's describe answer is not a manifest")
         super().__init__(man["id"], namespace=man.get("namespace"), version=man.get("version", "0"))
+        self.write_frames = man.get("write_frames") is True      # it reads binary writes as raw byte frames
         for op in man.get("operations", []):
             if op.get("kind", "effect") == "pure":
                 self.pures[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
@@ -111,15 +125,27 @@ class ProcessProvider(Provider):
             self.implementations.append((im["resource_type"], im["interface"], dict(im["operations"])))
 
     # the connection ------------------------------------------------------------------------------------------
-    def _send(self, msg):
+    def _encode(self, msg):
+        """A message's line. A value with no JSON form (a stream, a function passed to an `Any` argument) is the
+        caller's catchable fault, raised before anything is sent: the connection stays in step."""
         try:
-            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False).encode() + b"\n")
+            return json.dumps(msg, ensure_ascii=False).encode() + b"\n"
+        except (TypeError, ValueError) as e:
+            raise Fault("type", f"provider {getattr(self, 'id', '?')}: a value that can't be sent to a provider "
+                        f"process ({e})") from None
+
+    def _send(self, msg, raw=None):
+        line = msg if isinstance(msg, bytes) else self._encode(msg)
+        try:
+            self.proc.stdin.write(line)
+            if raw is not None:
+                self.proc.stdin.write(raw)
             self.proc.stdin.flush()
         except (BrokenPipeError, OSError):
             raise Fault("failed", f"provider {getattr(self, 'id', '?')} is gone") from None
 
     def _line(self):
-        line = self.proc.stdout.readline()
+        line = self._out.readline()
         if not line:
             raise Fault("failed", f"provider {getattr(self, 'id', '?')} closed its output")
         try:
@@ -130,7 +156,7 @@ class ProcessProvider(Provider):
             raise Fault("failed", "a provider message is a JSON object")
         return msg
 
-    def _call(self, msg, ectx):
+    def _call(self, msg, ectx, raw=None):
         """Send a request and wait for its answer, answering the provider's calls (allows) meanwhile. One request at
         a time: a request made while answering one of this provider's callbacks (a policy calling the provider's
         pure function, say) is refused (fault failed), never left to deadlock."""
@@ -140,21 +166,22 @@ class ProcessProvider(Provider):
         with self.lock:
             self._serving = threading.get_ident()
             try:
-                return self._call_locked(msg, ectx)
+                return self._call_locked(msg, ectx, raw)
             finally:
                 self._serving = None
 
-    def _call_locked(self, msg, ectx):
+    def _call_locked(self, msg, ectx, raw=None):
         if not self._in_step:
             raise Fault("failed", f"provider {self.id} is out of step with the host (an earlier exchange broke off)")
+        rid = self.next_id + 1
+        line = self._encode(dict(msg, id=rid))      # before the exchange starts: unsendable is a plain fault
+        self.next_id = rid
         self._in_step = False
-        return self._exchange(msg, ectx)
+        return self._exchange(line, rid, ectx, raw)
 
-    def _exchange(self, msg, ectx):
+    def _exchange(self, line, rid, ectx, raw=None):
         pending = None
-        self.next_id += 1
-        rid = self.next_id
-        self._send(dict(msg, id=rid))
+        self._send(line, raw)
         while True:
             m = self._line()
             if "call" in m:
@@ -194,7 +221,7 @@ class ProcessProvider(Provider):
     def _read_exact(self, n):
         out = bytearray()
         while len(out) < n:
-            chunk = self.proc.stdout.read(n - len(out))
+            chunk = self._out.read(n - len(out))
             if not chunk:
                 raise Fault("failed", "the provider's byte frame was cut short")
             out += chunk
@@ -213,6 +240,13 @@ class ProcessProvider(Provider):
             if not (isinstance(r.get("type"), str) and isinstance(r.get("ref"), str)):
                 return False
             return bool(ectx.allows(str(m.get("action", "")), (r["type"], r["ref"])))
+        if m.get("method") == "allows_each" and ectx is not None:
+            t, refs = m.get("type"), m.get("refs")
+            if not (isinstance(t, str) and isinstance(refs, list) and len(refs) <= ALLOWS_EACH_MAX
+                    and all(isinstance(x, str) for x in refs)):
+                return False
+            action = str(m.get("action", ""))
+            return [bool(ectx.allows(action, (t, x))) for x in refs]
         return None
 
     # operations ------------------------------------------------------------------------------------------------
@@ -253,6 +287,11 @@ class ProcessProvider(Provider):
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
+        try:
+            self._out.close()
+        except OSError:
+            pass
 
 
 class _RemoteEnd:
@@ -262,6 +301,8 @@ class _RemoteEnd:
     def __init__(self, provider, sid):
         self.p, self.sid = provider, sid
 
+
+class _RemoteReader(_RemoteEnd, Reader):
     def read(self):
         kind, v = self.p._call({"method": "read", "stream": self.sid}, None)
         if kind == "end":
@@ -270,23 +311,35 @@ class _RemoteEnd:
             return v
         return from_wire(v)
 
-    def write(self, item):
-        self.p._call({"method": "write", "stream": self.sid, "item": to_wire(item)}, None)
-
     def close(self):
         try:
             self.p._call({"method": "close", "stream": self.sid}, None)
         except Fault:
-            pass
-
-
-class _RemoteReader(_RemoteEnd, Reader):
-    write = None
+            pass                    # (releasing a reader can't lose anything)
 
 
 class _RemoteWriter(_RemoteEnd, Writer):
-    read = None
+    def write(self, item):
+        if self.p.write_frames and isinstance(item, (bytes, bytearray, Bytes)):
+            data = item.data if isinstance(item, Bytes) else bytes(item)
+            self.p._call({"method": "write", "stream": self.sid, "bytes": len(data)}, None, data)
+        else:
+            self.p._call({"method": "write", "stream": self.sid, "item": to_wire(item)}, None)
 
+    def close(self):
+        """Finish the stream: the provider commits what was written, and its failure is the close's fault (a writer
+        can fail at the end: a file renamed in place, a request sent)."""
+        self.p._call({"method": "close", "stream": self.sid}, None)
+
+    def abort(self):
+        """Abandon the stream: the provider discards what was written (never commits it)."""
+        try:
+            self.p._call({"method": "abort", "stream": self.sid}, None)
+        except Fault:
+            pass
+
+
+ALLOWS_EACH_MAX = 100000   # resources one allows_each callback may ask about (more: refused, all false)
 
 _CALLBACK = threading.local()      # depth of provider callbacks being answered on this thread
 
@@ -332,18 +385,29 @@ def serve(provider, inp=None, out=None):
     out = out or sys.stdout.buffer
     conn = _Conn(inp, out)
     streams, next_stream = {}, [0]
-    man = provider.manifest()
+    man = dict(provider.manifest(), write_frames=True)
     for rt in man["resource_types"]:
         rt["canonicalize"] = provider.resource_types[rt["name"]]["canonicalize"] is not None
     while True:
         line = inp.readline()
         if not line:
+            for s in streams.values():
+                if isinstance(s, Writer) and hasattr(s, "abort"):
+                    s.abort()                       # abandoned, never committed
             return
         try:
             m = json.loads(line)
             rid, method = m.get("id"), m.get("method")
         except (ValueError, AttributeError):
             continue
+        frame = None
+        if method == "write" and "bytes" in m:
+            k = m["bytes"]
+            if type(k) is not int or k < 0:
+                return                              # out of step: nothing after it can be trusted
+            frame = inp.read(k)
+            if len(frame) != k:
+                return
         try:
             if method == "describe":
                 conn.send({"id": rid, "result": man})
@@ -369,7 +433,7 @@ def serve(provider, inp=None, out=None):
             elif method == "canonicalize":
                 canon = provider.resource_types[m["type"]]["canonicalize"]
                 conn.send({"id": rid, "result": canon(m["ref"])})
-            elif method in ("read", "write", "close"):
+            elif method in ("read", "write", "close", "abort"):
                 s = streams.get(m.get("stream"))
                 if s is None:
                     raise Fault("closed", "no such stream")
@@ -383,11 +447,15 @@ def serve(provider, inp=None, out=None):
                     else:
                         conn.send({"id": rid, "item": to_wire(x)})
                 elif method == "write":
-                    s.write(from_wire(m.get("item")))
+                    s.write(Bytes(frame) if frame is not None else from_wire(m.get("item")))
+                    conn.send({"id": rid, "result": None})
+                elif method == "abort":
+                    streams.pop(m.get("stream"), None)
+                    (getattr(s, "abort", None) or s.close)()
                     conn.send({"id": rid, "result": None})
                 else:
-                    s.close()
                     streams.pop(m.get("stream"), None)
+                    s.close()
                     conn.send({"id": rid, "result": None})
             else:
                 raise Fault("no_command", f"unknown method {method!r}")

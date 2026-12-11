@@ -120,7 +120,8 @@ app.implements("Note", "std.content:Readable", {"get": "read"})
   calls).
 - `app.implements(resource_type, interface, {interface_op: your_op})`: works for types you don't own too.
 - To fail, raise `lisse.Fault("not_found", "no note 42")`. Any other exception becomes the fault `failed`.
-- Streams: return a `lisse.Reader` or `lisse.Writer` subclass (`read()` returns an item or `lisse.END`), or a
+- Streams: return a `lisse.Reader` or `lisse.Writer` subclass (`read()` returns an item or `lisse.END`; a writer
+  commits in `close()`, and `abort()` is called instead when the execution ends without closing it), or a
   `lisse.RetainedLog().reader(...)`. Watches: return a `lisse.Cell` and `publish` new values to it.
 
 ## Running programs

@@ -397,6 +397,16 @@
   Mismatch.prototype.mismatch = true;
   Mismatch.prototype.name = "Mismatch";
 
+  // [name, required] pairs as a call sees them. A host command (or one with some fields bound by `@`) is called
+  // with one record, not one argument per field: one parameter, required when a field still is (0 or 1 arguments).
+  function _call_params(value, params_of) {
+    const base = value instanceof L.values.Partial ? value.fn : value;
+    if (base !== null && typeof base === "object" && typeof base.field_types === "function") {
+      return [["input", params_of(value).some(p => p[1])]];
+    }
+    return params_of(value);
+  }
+
   function mismatch(label, t, v, path = null) { return new Mismatch(label, t, v, path); }
 
   function is_mismatch(f) { return f !== null && typeof f === "object" && f.mismatch === true; }
@@ -627,7 +637,7 @@
     if (c === "Fn") {
       const { is_fn, params_of } = L.stdlib;
       if (!is_fn(value)) throw mismatch(ctx.label, t, value, path);
-      const ps = params_of(value);
+      const ps = _call_params(value, params_of);
       const n = a[0].length;
       const required = ps.filter(p => p[1]).length;
       const rest = value !== null && typeof value === "object" && Boolean(value.rest);

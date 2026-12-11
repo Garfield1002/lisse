@@ -4,8 +4,16 @@
 
 let interface = (id, shape) => {id: id, shape: shape};
 
-// the implementation for a reference's resource type, its operations bound to the reference
-let resolve = (i, ref) => native.resolve({interface: i, ref: ref});
+// the implementation for a reference's resource type, its operations bound to the reference. Given an interface
+// value, the dictionary is checked against its shape (applied to the resource type's name): an operation missing is
+// the fault contract at once, and each operation's arguments and result are checked when it is called, so a
+// provider that implements the interface with the wrong types fails there, naming the interface. (A provider's
+// operation takes one record, so its arity always fits: a missing field fails at the call, against its input.)
+let resolve = (i, ref) => match i {
+  {id, shape} => Extension.map(native.resolve({interface: i, ref: ref}), d =>
+    check(d, shape(ref.type), "interfaces.resolve: " + id + " for " + ref.type)),
+  _ => native.resolve({interface: i, ref: ref})
+};
 
 // the implementations whose operations this context allows for args (never asks; an actual invocation is still
 // decided again)

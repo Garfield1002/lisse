@@ -1,0 +1,88 @@
+# env: findings
+
+Provider `cu-env` (coreutils/providers/env, namespace `env`), modelled on grovy's env plugin (variables part).
+Tests: coreutils/tests/test_env.py (13 tests).
+
+| type | id | implements |
+|---|---|---|
+| `Var` | the variable's name (any text without `=` or NUL; case-sensitive) | Readable, Openable (one chunk), Stat (kind file, size = value's bytes, modified unknown), Writable (set on close), Removable (unset), Searchable |
+| `Env` | `env` only | Listable (the variables this context may see), Stat (kind dir) |
+
+Other operations: `get`, `set({of, value})`, `vars({})` (domain), `export({})` (domain: the readable variables as a
+record, for `proc.exec({env})`).
+
+## The answer: does a consumer written once work on an env var?
+
+Yes, zero glue: `cu.cat`, `head`, `tail`, `wc`, `grep`, `stat` on `ref("Var", "PATH")`; `cu.ls`, `tree`, `du` on
+`ref("Env", "env")`; `cu.rm` unsets; `cu.cp(job.stdout, ref("Var", "X"))` sets a variable from a program's output;
+`cu.search` finds variables next to processes. Readable alone would have been enough for the text consumers (cu.open
+falls back to it); Openable was one more operation.
+
+## Findings
+
+### 1. What "set" means for a provider that is a separate process. Designed, recorded
+
+cu-env's environment is its own copy, inherited from the host when the host started it. `set`/`remove`/Writable
+change that copy and nothing else (test_set_and_remove_change_this_providers_copy_only checks each):
+
+- not the host (`os.environ` unchanged),
+- not another provider: a program cu-proc starts sees cu-proc's environment (the host's), not cu-env's copy,
+- not another instance of cu-env (a second runtime's), and not the user's shell,
+- and it is lost when the provider restarts.
+
+Lisse gives providers no channel to each other (by design: authority only flows through programs and policies), so
+"set a variable for the programs I'll run" can only be a composition in the program: read here, pass to the
+launcher. `env.export({})` returns the variables the context may read as a `Map<Str>`, which `proc.exec({argv, env,
+clear_env: true})` takes as is (test_to_give_a_program_variables_the_program_passes_them): 2 lines of glue, and the
+child gets exactly what the policy let the program read (test_export_under_a_policy_keeps_secrets_out_of_the_child).
+Alternatives rejected: a shared file both providers read (couples them, and the policy wouldn't see it); env as a
+namespace inside proc (then "env" is a property of a launcher, not a resource). So `set` is honest only as "this
+provider's scratch copy"; its doc says so.
+
+### 2. Two providers, one secret: a hidden variable reaches a child process. Open (host)
+
+Every provider process inherits the host's whole environment: `ProcessProvider(argv, stderr)` has no `env` (or
+`cwd`) parameter, so the host can't give a provider less. A policy that hides `TOKEN` from `env.get` doesn't stop
+`proc.exec({argv: ["printenv", "TOKEN"]})`: cu-proc passes its own environment to its children, and the program reads
+the child's output (test_a_hidden_variable_reaches_a_child_unless_the_policy_requires_clear_env). Authority over one
+secret lives in two providers, and the policy can only close the gap by looking at exec's *arguments*
+(`r.args?.clear_env ?? false`), not in terms of the variable. Proposed fixes: `ProcessProvider(argv, env=...)` so the
+administrator decides what each provider inherits (lisse/sdk.py: one parameter passed to Popen); and cu-proc could
+start children with an empty environment unless given one (a provider choice; I left the Unix default so `exec`
+behaves like a shell would, and recorded it). The test also shows the workaround: the strict policy plus `export`.
+
+### 3. Revealing names vs values: two actions, the policy picks. Helped
+
+grovy showed every variable's name to everyone and hid non-"plain" values. Here listing (`vars`, Env's Listable,
+search by name) asks `env.entry.read` for each variable before revealing even its name, and values (`get`, `open`,
+`export`, search by value) need `env.content.read`. A policy can reproduce grovy (allow entry.read for all,
+content.read for PLAIN names) or hide names too (test_a_refused_variable_is_never_revealed: neither ls, vars, export
+nor tree shows a refused name; refused and unset variables give the same message). grovy's PLAIN list becomes policy
+data instead of provider code, which is where it belongs.
+
+### 4. Roots: every provider invents a singleton container. Open (catalogue)
+
+`Listable` is targeted (`list({of})`), so `cu.ls`/`tree`/`du` on "the environment" need a reference to a container:
+`ref("Env", "env")` (and cu-proc's `ref("Processes", "all")`). The domain operation `vars({})` says the same thing
+in a form no generic consumer uses. A user must know each provider's magic root id. Suggest a discoverable root:
+an interface like `cu.tree:Roots` with a domain operation `roots({}) -> List<{ref, name, kind}>`, so `cu.ls_roots()`
+(via `interfaces.discover`) shows `/`, `env`, `processes`, every git repo... across providers.
+
+### 5. Text only: names and values that aren't UTF-8 are left out. Open (minor)
+
+A `Ref` id is a `Str`, so a variable whose name isn't UTF-8 can't be named at all; one whose value isn't could have
+been served as Bytes through Openable, but Readable and `export` (a `Map<Str>`) couldn't, so such variables are
+skipped entirely. Rare on Linux; recorded.
+
+### 6. Writable via the fs workstream's `Out::Writer`. Helped
+
+`create({of})` returns a writer; the value is set when it is closed (nothing changes before, nor if the writer is
+abandoned), capped at 1 MiB, refused unless UTF-8 without NUL (test_writable_cp_into_a_variable,
+test_write_needs_its_action).
+
+### 7. Small things
+
+- `modified` is `unknown("the environment keeps no times")`: Known made that honest instead of 0.
+- Canonicalization is purely syntactic (no `=`, no NUL, not empty), no case folding; whether a variable is set is the
+  operation's to say (`not_found`), so a refused name and an unset one are indistinguishable to a refused context.
+- Kind "file" for a variable (it has content) works with every consumer; kind "dir" for Env.

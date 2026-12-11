@@ -1,0 +1,170 @@
+# archive: findings
+
+Workstream: `providers/archive` (binary `cu-archive`), tests `tests/test_archive.py` (32 tests: 30 pass, 2 expected
+failures that pin open Lisse bugs). Std only: tar (ustar, GNU long names, pax `path`/`size`/`mtime`), tar.gz
+(gzip + a std-only streaming inflate, `src/inflate.rs`, ~300 lines, puff-style bit-by-bit Huffman decoding: 16 MB in
+0.7 s in a debug build) and zip (stored + deflate, CRC-32 checked).
+
+## What was built
+
+* Resource type `Member`: `<archive path>!<inner path>`. The archive path absolute and lexical (`.`/empty parts
+  dropped, `..` refused, no `!`); the inner path relative (`.`/empty parts dropped; `..`, a leading `/`, control
+  characters and backslashes refused). `PATH!` is the archive's root. `@NAME!` is a *staged* archive (below).
+* `list` (cu.tree:Listable), `stat` (cu.entry:Stat), `open` (cu.content:Openable, 64 KiB Bytes chunks through the
+  SDK's fallible `Out::Reader`), `get` (std.content:Readable, 1 MiB), `create` (cu.content:Writable, staged roots
+  only), `entries` (every entry as recorded, with why a refused one is not a member).
+* Experiments: `decode_list`/`decode_open` (an archive given as Bytes), `decode_stream` (a Reader as an argument),
+  `--files` (implements cu.tree:Listable for fs's `File`).
+* Hostile archives: names refused as above (listed by `entries` with the reason, never members); a name below a
+  file, or a file and a folder of the same name, refused; at most 200 000 entries, 1 MiB of long-name/pax headers
+  per entry, 16 MiB of zip central directory; zip64 and multi-disk refused; encrypted and other methods listed but
+  unreadable; a declared size over 1 GiB, or over what deflate can produce from the compressed size (1032:1),
+  refused before reading; inflate never produces more than the declared size (the size lie fails at byte 101 of
+  a 5 MB bomb claiming 100); entries whose data overlap (the overlapping-file zip bomb) refuse the whole archive;
+  CRC and size checked at a member's end (a read fault, not a short file); a damaged tar.gz refused at listing
+  (its whole gzip stream and CRC are checked once, then the index is cached by dev/inode/size/mtime/ctime). The
+  archive file is opened with O_NOFOLLOW|O_NONBLOCK after an lstat, and the descriptor's inode compared (a link
+  or a swapped file is refused); streams reopen it through `/proc/self/fd/N` (same inode, own offset).
+
+## The matrix (consumers of lib/cu.lis × Member)
+
+| consumer | Member | how |
+|---|---|---|
+| cat, head, wc, grep, content, diff | free | Openable |
+| tail | free (slow path) | no Seekable: reads the whole member (plain-tar and stored-zip members could be Seekable cheaply: not done) |
+| hash | free (Adler-32 in Lisse) | no Hashable implemented |
+| stat, ls, ls_long, tree, find, du, grep_tree | free | Stat, Listable; all three formats, same code |
+| cp from a member | free | to fs `File`, to a staged archive, to anything Writable |
+| cp to a member | glue/n.a. | only a staged root `@NAME!` is writable (archive files are read-only here) |
+| rm | n/a | read-only |
+| search | n/a | no Searchable (a domain search over members would need a domain of archives: none is configured) |
+
+Every cell above is exercised by `Consumers`, `Nested`, `RealProviders` (cu-http, cu-proc, cu-fs) in the test file.
+
+## The key experiment: an archive that is not a local file
+
+A provider process can't call another provider: the protocol's only provider→host message is `allows`. So
+cu-archive can't open an http Url, a git blob or a process's stdout itself. Four routes were tried; all are tested.
+
+### 1. Bytes through a Lisse adapter — works, not composable
+
+```lisse
+let slurp = r => Extension.flat_map(cu.open(r), rd => Extension.map(stream.collect(rd), bytes.concat));
+Extension.flat_map(slurp(ref("Blob", "tgz")), b => archive.decode_list({data: b}))
+```
+
+* Glue: two lines of Lisse, plus two provider operations that exist only for this (`decode_list`,
+  `decode_open`).
+* Cost: the whole archive in host memory, then base64 in one JSON line (+33%), then in provider memory (capped at
+  64 MiB); re-sent and re-indexed on every call.
+* What is lost: nothing inside gets a reference, so no consumer (`cat`, `tree`, `stat`...) works on the contents;
+  `decode_open` gives a reader, nothing more. There is no resource for a policy to decide on either: the action
+  (`archive.decode.read`) is invented, with no resources.
+* `decode_*` are pure functions of their input, but the Rust SDK has no `pure` operations (the protocol has
+  `kind: "pure"`): they must be effects, which policies must allow. **Open** (Rust SDK).
+* `stream.collect` concatenates its list on every item (`concat([acc, [x]])`): quadratic in chunks. Not visible at
+  250 chunks (16 MB); would be at thousands. **Open** (lisse/std/stream.lis).
+
+### 2. A stream as an argument — impossible today, and it breaks the provider
+
+`archive.decode_stream({source: r})` with `source: Any`: the contract admits the reader (a dictionary of closures),
+then `lisse/sdk.py` fails serializing it: `failed: archive.decode_stream failed: TypeError: Object of type Closure
+is not JSON serializable` (`r.handle`: `... StreamHandle is not JSON serializable`). The provider never sees the call.
+
+**Bug (open, severe; lisse/sdk.py, owned by the fs workstream):** `ProcessProvider._call_locked` sets
+`self._in_step = False` *before* `_exchange` serializes the message; `json.dumps` raises a `TypeError` (not a
+`Fault`), nothing was sent, but `_in_step` stays False. Every later request to that provider, from every context,
+fails with "out of step with the host", and every reference to its resource types is refused at canonicalization
+(so programs see `denied` everywhere). Any program can do this with any `Any`-typed argument and a stream or a
+function: a denial of service of a whole provider for all principals. Fix: encode the message before clearing
+`_in_step` (or catch non-Fault exceptions in `_send` before anything is written), and refuse non-encodable
+arguments with a `contract` fault. Pinned by `NotAFile.test_a_stream_argument_leaves_the_provider_usable`
+(expectedFailure).
+
+What Lisse would need for real stream arguments (none of this exists):
+
+1. A wire form for a stream argument, e.g. `{"$stream": S}`, S a host-side id valid for the invocation.
+2. Provider→host callbacks to use it: `{"call": k, "method": "read", "stream": S}` (and `close`; and `open_at` for
+   a `std.stream:Seekable` source, which zip needs: its directory is at the end). Each read decided like any read
+   (under the restrictions around the use).
+3. The host answering such a callback by reading another *process* provider's stream. Today a callback that would
+   call a process provider is refused (`_CALLBACK.depth`: "can't be called while a provider's callback is being
+   answered"), to avoid deadlocks. The deadlock is only real for a cycle (the same process, or A waiting on B
+   waiting on A); reading a different process's stream from inside A's callback is safe if the host tracks which
+   processes are waiting.
+
+With that, `Member` could name its container (`ref("Member", ...)` over a `Url` or an `Entry`), and tar members
+could stream without staging; zip would need (2)'s `open_at`.
+
+### 3. The open world: cu.tree:Listable for fs's `File` — works mechanically, wrong unit of dispatch
+
+`cu-archive --files` implements `cu.tree:Listable` for `File` (a type it doesn't declare), reading the archive file
+itself.
+
+* With fs registered, `interfaces.resolve(Listable, File)` is `ambiguous` (fs lists folders). `rt.prefer` chooses
+  per (interface, resource type), not per resource: preferring cu-archive makes archive files listable and real
+  folders unlistable ("not a regular file") (`OpenWorld.test_prefer_is_per_type_not_per_resource`). There is no
+  way to say "this implementation applies to the Files that are archives".
+* Authorization is preserved (the policy decides on the `File` reference, with cu-archive's action `tree.read`), but
+  enforcement is duplicated: cu-archive re-implements fs's opening rules (no link followed, regular files only).
+* Coupling: cu-archive must know fs's id grammar, and re-check it against its own (`!` is a legal file name for fs,
+  not in a Member id): a File fs accepts may be one cu-archive can't name members under.
+* Impossible for `Url` (cu-archive would have to reimplement HTTP) and for a git `Entry` (its id,
+  `<commit>:<path>`, doesn't name the repository: that's cu-git's command-line argument).
+* An implementation for a type nobody declares registers silently: `interfaces.resolve` succeeds (`{list:
+  Partial}`), and the call is then `denied` with the generic message (unknown resource type). Misleading for whoever
+  debugs it. **Open** (hosting: warn, or `no_implementation`).
+* The working glue is in the consumer: `cu.find(ref("File", d), "todo", {via: e => if ends_with(e.name, ".zip")
+  then some(ref("Member", e.ref.ref + "!")) else none})` (consumers' `walk` option). It names the archive provider's
+  type and id grammar: coupling in the consumer, but explicit and local. Works with the real cu-fs
+  (`RealProviders.test_fs`).
+
+What would remove the glue: per-resource dispatch (an implementation that declares which resources it applies to,
+e.g. by a predicate over `stat`, or a resource "kind" the resolver consults), or a resolver that tries
+implementations in an order the host sets and takes the first that doesn't refuse.
+
+### 4. Staging through cu.content:Writable — works with zero new consumer code
+
+`create({of: ref("Member", "@NAME!")})` returns a writer; on close the bytes become the staged archive `@NAME`. So
+`cp`, written once, brings an archive from anywhere:
+
+```lisse
+cu.cp(ref("Url", "http://127.0.0.1:8000/t.tar.gz"), ref("Member", "@web!"));   // then cu.tree(ref("Member", "@web!"))
+```
+
+Tested with an in-process blob, a git blob (`test_git.Consumers.test_a_zip_in_git_through_cp`), the real cu-http,
+the real cu-proc (`tar cf -` stdout), and a member of another archive (a zip inside a tar.gz). `stream.copy` pipes
+natively: the bytes never become Lisse values. This is the best answer found, and it is the same shape as a shell's
+"download to a temp file, then open it". Costs, all real:
+
+* The program picks a name and needs `content.write` on `Member @NAME!`.
+* Memory: the staged archive is held whole in the provider (zip needs random access; 64 MiB each, 256 MiB, 16
+  archives). Nothing frees it but replacing it or the provider exiting (no Removable implemented).
+* **Authority decoupling**: the staged copy is a new resource, decided by policies on `Member @NAME`, not on where
+  it came from. A principal refused the `Blob` reads its staged copy (`test_staging_through_writable`). It is the
+  same as copying to a file, but here the namespace is global to the provider process: shared across contexts and
+  principals, outliving the execution. Lisse has no execution-scoped resources (streams and handles end with their
+  execution; resources never do), which is what a private scratch archive would need. **Open**.
+* **A failed copy commits**: when the source fails mid-copy (a bomb's size lie, a damaged member), the host closes
+  the writer instead of aborting it (docs/PROTOCOL.md, "Limits"), and close is the commit: a good `@s` is replaced
+  by the bytes copied before the failure (`test_a_failed_copy_does_not_replace_a_staged_archive`, expectedFailure).
+  **Open** (host core: abort open writers when an execution fails).
+* `cu.cp` opens the source before it resolves and creates the destination: with the write denied, the source was
+  still opened (nothing read) (`Policies.test_staging_needs_write`). Harmless here; for a source whose `open` has a
+  cost or a side effect (http, a process), the consumer should create the writer first. **Open** (lib/cu.lis,
+  consumers workstream).
+
+## Other findings
+
+| # | where | what | status |
+|---|---|---|---|
+| A1 | sdk/rust `Out::Stream` | My first version had no way to fail a read: an iterator ending early reads as a complete stream (silent truncation). I pre-decompressed every zip member once to check its CRC (2× the work) and emitted `#error(...)` items for late failures. The fs workstream added `Out::Reader` (fallible reads) during the night; with it a CRC mismatch is a fault on the last read | fixed (SDK) |
+| A2 | sdk/rust `Json` | No Bytes value: `{"$bytes": base64}` arguments decoded by hand (I wrote a decoder; the SDK now exports `base64_decode`) | fixed (SDK) |
+| A3 | resource ids | Ids are strings: a nested identity (`<archive>!<inner>`) needs a separator and an escape rule. I refuse `!` in archive paths, so a file named `a!b.zip` can't be opened as an archive. Policies parse ids with `contains`/`starts_with`; `contains(x.ref, "!docs/notes")` also matches an archive whose *path* contains that text. Structured references (`ref("Member", {archive: ref("File", p), path})`) or provider-declared parents would make this exact | open (core) |
+| A4 | cu.tree:Listable | No place for entries that exist but aren't members (traversal names, non-UTF-8 names): generic `ls`/`tree` don't show them at all; only the provider-specific `entries` does, with the reason | open (interface) |
+| A5 | resource ids | Ids are Unicode text: an entry whose name isn't UTF-8 has no reference (listed by `entries` as refused) | open (core) |
+| A6 | stat | Known<T> fits: a zip's DOS time has no time zone, so `modified` is `unknown("...")` unless the entry has the UT extra field; a folder's size is unknown | helped |
+| A7 | canonicalization | Lexical only (cheap, pure, no file access), so a refused reference is indistinguishable from a deny (`Canonical.test_refused_references`). Existence is only learned after the policy allowed the call | helped |
+| A8 | fault codes | interfaces.lis says failures are `failed`/`not_found`; cu-fs answers `invalid` for "not a folder" (`cu.ls` on an archive File): consumers can't branch on one code | open (cross-workstream) |
+| A9 | limits | Lisse has no byte accounting: `max_effects` counts calls, so a program can read a 1 GiB member chunk by chunk; every bomb bound is the provider's own | open (host) |
+| A10 | protocol | One request at a time per provider, no cancel: indexing a large tar.gz (decompressing all of it) blocks every other archive call from every context | open (protocol) |

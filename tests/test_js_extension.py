@@ -153,6 +153,34 @@ SOURCES = {
     "pure_bad": "util.count(1)",
     "bytes_ops": '[bytes.len(bytes.from_text("é😀")), bytes.text(bytes.concat([bytes.from_text("a"), '
                  'bytes.from_text("b")])), bytes.from_text("x") == bytes.from_text("x")]',
+    # coreutils: byte-level access for consumers that split lines and count bytes across chunks
+    "bytes_more": 'let b = bytes.from_text("ab\\ncd\\n"); let nl = bytes.from_text("\\n"); '
+                  '[bytes.find(b, nl, 0), bytes.find(b, nl, 3), bytes.find(b, nl, 6), bytes.find(b, bytes.from_text(""), 6), '
+                  'bytes.find(b, bytes.from_text(""), 7), bytes.text(bytes.slice(b, 1, 99)), bytes.len(bytes.slice(b, 9, 3)), '
+                  'bytes.len(bytes.slice(b, 4, 2)), bytes.to_list(bytes.slice(b, 0, 3)), bytes.text(bytes.from_list([104, 105])), '
+                  'bytes.text_lossy(bytes.from_list([104, 255, 105, 226, 130, 65])), '
+                  'bytes.text_lossy(bytes.from_list([240, 159, 152, 128, 237, 160, 128, 192, 175]))]',
+    "stream_fold": 'do Extension { r <- stream.of_list([1, 2, 3, 4, 5]); a <- stream.fold(r, 0, (a, x) => '
+                   'if x > 3 then #stop(a) else #more(a + x)); r2 <- stream.of_list(["x", "y"]); '
+                   'b <- stream.fold(r2, "", (a, x) => #more(a + x)); c <- r.read(); <- Extension.pure([a, b, c]) }',
+    # coreutils: resolving with an interface value checks the implementation against the shape
+    "shape_ok": 'do Extension { d <- interfaces.resolve(interfaces.interface("std.content:Readable", '
+                'T => {get: Fn([], Extension<Str>)}), ref("File", "/public/a.md")); <- d.get() }',
+    "shape_bad": 'do Extension { d <- interfaces.resolve(interfaces.interface("std.content:Readable", '
+                 'T => {get: Fn([], Extension<Int>)}), ref("File", "/public/a.md")); <- d.get() }',
+    "shape_missing": 'interfaces.resolve(interfaces.interface("std.content:Readable", '
+                     'T => {get: Fn([], Extension<Str>), put: Fn([], Extension<Null>)}), ref("File", "/public/a.md"))',
+    "command_arity": f'len([check(files.read @ {{of: {R}}}, Fn([], Any)), '
+                     f'check(files.read, Fn<{{of: Ref<File>}}, Any>), '
+                     f'check(files.write, Fn<{{of: Ref<File>, text: Str}}, Any>)])',
+    "command_arity_bad": f'check(files.read @ {{of: {R}}}, Fn([Int, Int], Any))',
+    "cut_copy": "do Extension { a <- cut.source({}); b <- cut.sink({}); r <- attempt(stream.copy(a, b)); "
+                "<- Extension.pure(match r { ok(_) => 0, err(e) => e.code }) }",
+    "cut_open": 'do Extension { b <- cut.sink({}); _ <- b.write(bytes.from_text("x")); <- Extension.pure(1) }',
+    "cut_closed": 'do Extension { b <- cut.sink({}); _ <- b.write(bytes.from_text("x")); <- b.close() }',
+    "bytes_bad_slice": 'bytes.slice(bytes.from_text("a"), -1, 2)',
+    "bytes_bad_list": 'bytes.from_list([1, 256])',
+    "bytes_bad_find": 'bytes.find(bytes.from_text("a"), "a", 0)',
     "state_ops": "do Extension { r <- stream.of_list([1]); a <- r.read(); b <- r.read(); <- Extension.pure([a, b]) }",
 }
 WRITE_LATER = ('async.spawn(Extension.flat_map(async.sleep(0.05), _ => files.write({of: ref("File", "/public/x"), '
@@ -715,6 +743,43 @@ def scenarios():
         return r + [w.out("copy_fail_close"), show(events)]
 
     @sc
+    def unfinished_writers():
+        w = W()
+        events = []
+
+        class Src(Reader):
+            def __init__(self):
+                self.items = [b"a", b"b"]
+
+            def read(self):
+                if not self.items:
+                    raise Fault("failed", "the connection broke")
+                return self.items.pop(0)
+
+            def close(self):
+                events.append("src.close")
+
+        class Sink(Writer):
+            def write(self, item):
+                events.append(item)
+
+            def close(self):
+                events.append("commit")
+
+            def abort(self):
+                events.append("abort")
+        p = simple("cut", "source", lambda ctx: Src())
+        p.effect("sink", output="Any")(lambda ctx: Sink())
+        w.rt.register(p)
+        r = [w.out("cut_copy"), show(events)]
+        events.clear()
+        r += [w.aout("cut_copy"), show(events)]
+        events.clear()
+        r += [w.out("cut_open"), show(events)]
+        events.clear()
+        return r + [w.out("cut_closed"), show(events)]
+
+    @sc
     def sdk_extras():
         w = W()
 
@@ -726,7 +791,11 @@ def scenarios():
         u.pure("count", input="{text: Str}", output="Int")(lambda text: len(text))
         w.rt.register(u)
         return [w.out("async_handler"), w.aout("async_handler"), outcome(lambda: w.ev("pure_count")),
-                outcome(lambda: w.ev("pure_bad")), show(w.ev("bytes_ops")), w.aout("state_ops")]
+                outcome(lambda: w.ev("pure_bad")), show(w.ev("bytes_ops")), w.aout("state_ops"),
+                show(w.ev("bytes_more")), outcome(lambda: w.ev("bytes_bad_slice")),
+                outcome(lambda: w.ev("bytes_bad_list")), outcome(lambda: w.ev("bytes_bad_find")),
+                w.aout("stream_fold"), w.out("shape_ok"), w.out("shape_bad"), w.out("shape_missing"),
+                outcome(lambda: w.ev("command_arity")), outcome(lambda: w.ev("command_arity_bad"))]
 
     @sc
     def review3_scopes():

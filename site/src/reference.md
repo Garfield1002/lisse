@@ -44,8 +44,8 @@ In an extension environment, also:
 | `resource` | `ref` `uri` |
 | `async` | `spawn` `await` `poll` `cancel` `all` `race` `timeout` `sleep` |
 | `watch` | `snapshot` `next` `map` `zip` |
-| `stream` | `map` `filter` `take` `concat` `collect` `copy` `of_list` `reader_of` `writer_of` `Replayable` `Seekable` `Retained` |
-| `bytes` | `len` `text` `from_text` `concat` |
+| `stream` | `map` `filter` `take` `concat` `collect` `fold` `copy` `of_list` `reader_of` `writer_of` `Replayable` `Seekable` `Retained` |
+| `bytes` | `len` `text` `from_text` `concat` `slice` `find` `to_list` `from_list` `text_lossy` |
 
 ## Faults
 

@@ -440,6 +440,107 @@ class Streams(World):
         self.assertEqual(self.go('extension.sudo(do Extension { r <- secret.open({}); <- r.read() })').value, 1)
 
 
+class ByteAccess(World):
+    """coreutils: a consumer splitting lines across chunks (a chunk may end mid-line or mid-UTF-8 sequence) needs to
+    find and cut bytes; before, Bytes had only len, text, from_text and concat (findings/consumers.md)."""
+
+    def test_find_slice_and_lines_across_chunks(self):
+        v = self.rt.run('let b = bytes.concat([bytes.from_text("ab\\nc"), bytes.from_text("d\\n")]); '
+                        'let nl = bytes.from_text("\\n"); '
+                        'match bytes.find(b, nl, 0) { some(i) => [bytes.text(bytes.slice(b, 0, i)), '
+                        'bytes.find(b, nl, i + 1), bytes.len(bytes.slice(b, i + 1, 99))], none => [] }')
+        self.assertEqual(lisse.show(v), '["ab", some(5), 3]')
+        self.assertEqual(self.rt.run('bytes.find(bytes.from_text("ab"), bytes.from_text("x"), 0)').tag, "none")
+
+    def test_byte_values_and_lossy_text(self):
+        self.assertEqual(self.rt.run('bytes.to_list(bytes.from_text("é"))'), [195, 169])
+        self.assertEqual(self.rt.run('bytes.text(bytes.from_list([104, 105]))'), "hi")
+        # a chunk cut inside "é": strict text refuses it, lossy text marks it
+        self.assertEqual(self.rt.run('bytes.text_lossy(bytes.from_list([104, 195]))'), "h\ufffd")
+        with self.assertRaises(Fault) as c:
+            self.rt.run('bytes.text(bytes.from_list([104, 195]))')
+        self.assertEqual(c.exception.code, "arg")
+        for src, code in (('bytes.from_list([256])', "arg"), ('bytes.slice(bytes.from_text("a"), -1, 1)', "type"),
+                          ('bytes.find(bytes.from_text("a"), "a", 0)', "type")):
+            with self.assertRaises(Fault) as c:
+                self.rt.run(src)
+            self.assertEqual(c.exception.code, code, src)
+
+
+class UnfinishedWriters(World):
+    """coreutils (findings/http.md F1): a copy failing half-way, or a writer a program never closed, used to be
+    closed when the execution ended, and close is commit: half a download became the file. Now it is aborted."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        ev = self.events
+
+        class Src(Reader):
+            def __init__(self):
+                self.items = [b"a", b"b"]
+
+            def read(self):
+                if not self.items:
+                    raise Fault("failed", "the connection broke")
+                return self.items.pop(0)
+
+            def close(self):
+                ev.append("src.close")
+
+        class Sink(Writer):
+            def write(self, item):
+                ev.append(item)
+
+            def close(self):
+                ev.append("commit")
+
+            def abort(self):
+                ev.append("abort")
+        p = Provider("org.example.cut", namespace="cut")
+        p.effect("source", output="Any")(lambda ctx: Src())
+        p.effect("sink", output="Any")(lambda ctx: Sink())
+        self.rt.register(p)
+
+    def test_a_failed_copy_is_aborted(self):
+        v = self.go('do Extension { a <- cut.source({}); b <- cut.sink({}); <- attempt(stream.copy(a, b)) }')
+        self.assertEqual(v.tag, "err")
+        self.assertEqual(self.events, [b"a", b"b", "src.close", "abort"])
+
+    def test_a_writer_left_open_is_aborted_and_a_closed_one_committed(self):
+        self.go('do Extension { b <- cut.sink({}); _ <- b.write(bytes.from_text("x")); <- Extension.pure(1) }')
+        self.assertEqual(self.events, [b"x", "abort"])
+        self.events.clear()
+        self.go('do Extension { b <- cut.sink({}); _ <- b.write(bytes.from_text("x")); <- b.close() }')
+        self.assertEqual(self.events, [b"x", "commit"])
+
+    def test_async_too(self):
+        v = asyncio.run(self.rt.execute_async(self.rt.run(
+            'do Extension { a <- cut.source({}); b <- cut.sink({}); <- attempt(stream.copy(a, b)) }'), context=self.ctx))
+        self.assertEqual(v.tag, "err")
+        self.assertEqual(self.events, [b"a", b"b", "src.close", "abort"])
+
+
+class StreamFold(World):
+    """coreutils: consumers (wc, grep, a hash) fold a byte stream without collecting it; before, stream had collect
+    and copy only, and every consumer wrote the loop itself (findings/consumers.md)."""
+
+    def test_fold_stops_early_and_closes(self):
+        log = []
+        p = Provider("org.example.nums", namespace="nums")
+
+        @p.effect(output="Any")
+        def count(ctx):
+            return ListReader(range(10**9), log)
+        self.rt.register(p)
+        v = self.go('do Extension { r <- nums.count({}); <- stream.fold(r, 0, (a, x) => '
+                    'if x >= 4 then #stop(a) else #more(a + x)) }')
+        self.assertEqual(v, 0 + 1 + 2 + 3)
+        self.assertLessEqual(len(log), 6)
+        self.assertEqual(self.go('do Extension { r <- stream.of_list(["a", "b"]); '
+                                 '<- stream.fold(r, "", (a, x) => #more(a + x)) }'), "ab")
+
+
 class Retained(World):
     def setUp(self):
         super().setUp()
@@ -690,6 +791,51 @@ class StreamInterfaces(World):
     def test_a_type_without_the_interface_has_no_implementation(self):
         f = self.fault('interfaces.resolve(stream.Retained, ref("Blob", "a"))')
         self.assertEqual(f.code, "no_implementation")
+
+    def test_resolving_an_interface_value_checks_its_shape(self):
+        # coreutils: a provider implementing an interface with the wrong types used to be found only when a consumer
+        # tripped over its result, far away (findings/consumers.md); the std shapes of no-argument operations were
+        # also written Fn<[], R> (one argument, an empty tuple), unnoticed because nothing checked them
+        p = Provider("org.example.badseek", namespace="badseek")
+        p.resource_type("Tape")
+
+        @p.effect(input="{of: Ref<Tape>}", output="Any", authorization={"action": "read", "target": "of"})
+        def rewind(ctx, of):
+            return ListReader([1])
+
+        @p.effect(input="{of: Ref<Tape>}", output="Int", authorization={"action": "read", "target": "of"})
+        def size(ctx, of):
+            return 3
+        p.implements("Tape", "std.stream:Seekable", {"open_at": "rewind"})       # no offset
+        p.implements("Tape", "std.stream:Replayable", {"open": "size"})          # not a reader
+        self.rt.register(p)
+        f = self.fault('do Extension { d <- interfaces.resolve(stream.Seekable, ref("Tape", "t")); '
+                       '<- d.open_at({offset: 1}) }')
+        self.assertEqual(f.code, "contract")                                    # at the call: rewind has no offset
+        self.assertEqual(self.log, [])
+        p2 = Provider("org.example.half", namespace="half")
+        p2.resource_type("Half")
+        p2.effect("bounds", input="{of: Ref<Half>}", output="Any",
+                  authorization={"action": "read", "target": "of"})(lambda ctx, of: {"start": 0, "end": 0})
+        p2.implements("Half", "std.stream:Retained", {"bounds": "bounds"})      # tail missing
+        self.rt.register(p2)
+        f = self.fault('interfaces.resolve(stream.Retained, ref("Half", "h"))')
+        self.assertEqual(f.code, "contract")                                    # at once: an operation is missing
+        self.assertIn("std.stream:Retained for Half", f.message)
+        # commands are called with one record: the shape's one-record operations accept them
+        self.assertEqual(self.go(f'({FROM})(ref("Blob", "a"), 3)'), [4])
+        self.assertEqual(self.go('do Extension { d <- interfaces.resolve("std.stream:Replayable", ref("Tape", "t")); '
+                                 '<- d.open() }'), 3)                          # by id: unchecked, as before
+        f = self.fault('do Extension { d <- interfaces.resolve(interfaces.interface("std.stream:Replayable", '
+                       'T => {open: Fn([], Extension<Str>)}), ref("Tape", "t")); <- d.open() }')
+        self.assertEqual(f.code, "contract")
+        self.assertIn("std.stream:Replayable for Tape.open: result", f.message)
+        # the std shapes accept the std providers' (correct) implementations
+        self.assertEqual(self.go('do Extension { d <- interfaces.resolve(stream.Replayable, ref("Blob", "a")); '
+                                 'r <- d.open(); <- stream.collect(r) }'), [1, 2, 3, 4])
+        self.build.append(b"ab")
+        v = self.go('do Extension { d <- interfaces.resolve(stream.Retained, ref("Log", "build")); <- d.bounds() }')
+        self.assertEqual(v, {"start": 0, "end": 2})
 
 
 class Discovery(World):

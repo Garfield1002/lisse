@@ -182,11 +182,16 @@ class Reader:
 
 
 class Writer:
-    """A provider's writable stream: `write(item)`, `close()`; either may be async."""
+    """A provider's writable stream: `write(item)`, `close()` (finish: commit what was written), `abort()` (release
+    without committing: called instead of close for a writer its execution ended without closing, as when a copy
+    failed half-way); any may be async."""
     def write(self, item):
         raise NotImplementedError
 
     def close(self):
+        pass
+
+    def abort(self):
         pass
 
 

@@ -98,7 +98,11 @@ or just its id. Implementations are registered by providers (`provider.implement
 {op: local_op})`), for resource types of their own or not (open world). Structural compatibility registers nothing.
 
 * `interfaces.resolve(I, ref)` (an Extension): the implementation for `ref`'s resource type, its operations bound
-  to `ref` by partial application (`{get: files.read @ {of: ref}}`). Several implementations: the fault
+  to `ref` by partial application (`{get: files.read @ {of: ref}}`). Given an interface value (not just its id),
+  the dictionary is checked against `shape(ref.type)`: an operation the shape has and the implementation lacks is
+  the fault `contract` at once, and each operation is wrapped by its `Fn` contract, so wrong arguments or a result
+  of the wrong type fail at the call, naming the interface and the resource type (a no-argument operation is
+  `Fn([], R)`; `Fn<[], R>` is one argument, an empty tuple). Several implementations: the fault
   `ambiguous` unless the administrator chose one with `prefer` (**E4**: registration order never decides). None:
   `no_implementation`. Resolution isn't authorization: each invocation is decided.
 * `interfaces.discover(I, args)` (an Extension): the implementations (one dictionary each, all its operations) that
@@ -151,11 +155,17 @@ restrict itself declines with a fault. A provider's failure is a fault, never an
 * **Stream**: a Reader is `{read: () => Extension<Option<T>>, close: () => Extension<Null>}`, a Writer `{write,
   close}`. A provider returns a `Reader`/`Writer` object; the computation gets the dictionary (with its `handle`).
   `stream.map`, `filter` (pure, incremental), `take`, `concat`, `of_list` (Extensions: their position is
-  host-held state), `collect`, `copy` (natively between two host streams: bulk bytes never become Lisse values).
+  host-held state), `collect`, `copy` (natively between two host streams: bulk bytes never become Lisse values), `fold(input, init, step)` (step
+  gives `#more(acc)` or `#stop(acc)`; the input is closed either way).
   End is `none`, distinct from failure. Each read and write is decided again, after any wait too, under the
   restrictions around the use as well as those it was obtained under; a reader can't be written (or a writer
   read); a provider's stream failure is the fault `failed`. Streams, watches and state handles end with their
-  execution (`closed` afterwards). `Bytes` is a value kind (`bytes.len/text/from_text/concat`).
+  execution (`closed` afterwards): a reader still open is closed, a writer still open is **aborted** (`abort()`,
+  never `close()`, which commits: a copy that failed half-way, or a writer the program never closed, must not
+  replace the destination with part of the data). `Bytes` is a value kind (`bytes.len/text/from_text/concat`; `bytes.slice(b, start, end)` with both clamped to
+  the length, `bytes.find(b, needle, start)` giving `some(index)` or `none`, `bytes.to_list`/`from_list` (Ints 0 to
+  255) and `bytes.text_lossy` (each invalid UTF-8 sequence, maximal subpart, becomes U+FFFD) for consumers that cut
+  lines across chunks: a chunk may end inside a character, but `"\n"` never occurs inside one).
 * **Retained** byte streams: `RetainedLog(retain)` (a provider's), `log.reader(offset, follow)`: items `{offset,
   data}`, and `#gap({from, to})` when data was dropped before the reader got to it.
 * **Stream interfaces** (behaviour beyond reading once, GROVY_PLAN §13): `stream.Replayable` (`{open: () =>

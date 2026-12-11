@@ -2,9 +2,39 @@
 //! `notes DIR`. Every note it opens is logged on stderr ("open NAME"), so a host can check which resources were
 //! actually touched.
 
-use lisse_provider::{Effect, EffectError, Item, Json, Out, Provider};
+use lisse_provider::{Effect, EffectError, Item, Json, Out, Provider, Sink};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+
+/// A note being written: into a hidden temporary file, renamed in place when the program closes the stream (so a
+/// reader never sees half a note), removed if it is abandoned.
+struct NoteWriter {
+    tmp: PathBuf,
+    dest: PathBuf,
+    file: fs::File,
+}
+
+impl Sink for NoteWriter {
+    fn write(&mut self, item: Item) -> Result<(), EffectError> {
+        let data = match item {
+            Item::Bytes(b) => b,
+            Item::Value(Json::Str(s)) => s.into_bytes(),
+            Item::Value(_) => return Err(EffectError::new("type", "a note is written as Bytes or Str")),
+        };
+        self.file.write_all(&data).map_err(|e| EffectError::new("failed", &e.to_string()))
+    }
+    fn finish(self: Box<Self>) -> Result<(), EffectError> {
+        let r = self.file.sync_all().and_then(|_| fs::rename(&self.tmp, &self.dest));
+        r.map_err(|e| {
+            let _ = fs::remove_file(&self.tmp);
+            EffectError::new("failed", &format!("the note wasn't saved: {e}"))
+        })
+    }
+    fn abort(self: Box<Self>) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
 
 fn valid(name: &str) -> Option<String> {
     let ok = !name.is_empty() && name.len() <= 200 && !name.starts_with('.')
@@ -43,8 +73,9 @@ fn main() {
                 .collect();
             names.sort();
             let mut out = vec![];
-            for n in names {
-                if !ctx.allows("content.read", "Note", &n) {
+            let ok = ctx.allows_each("content.read", "Note", &names); // one exchange for all of them
+            for (n, ok) in names.into_iter().zip(ok) {
+                if !ok {
                     continue; // the restricted domain: never opened, never counted
                 }
                 eprintln!("open {n}");
@@ -71,6 +102,19 @@ fn main() {
             let data = fs::read(d.join(&name)).map_err(|_| EffectError::new("not_found", "no such note"))?;
             let chunks: Vec<Vec<u8>> = data.chunks(chunk).map(|c| c.to_vec()).collect();
             Ok(Out::Stream(Box::new(chunks.into_iter().map(Item::Bytes))))
+        },
+    );
+
+    let d = dir.clone();
+    p.effect(
+        Effect::new("create", "{of: Ref<Note>}", "Any").action("content.write").target("of")
+            .doc("Replace a note's content (or create it) from a stream of Bytes or Str: saved when it is closed."),
+        move |_ctx, args| {
+            let name = valid(args.get("of")?.ref_id()?).ok_or_else(|| EffectError::new("arg", "not a note"))?;
+            let tmp = d.join(format!(".{name}.tmp"));
+            let file = fs::File::create(&tmp).map_err(|e| EffectError::new("failed", &e.to_string()))?;
+            eprintln!("create {name}");
+            Ok(Out::Writer(Box::new(NoteWriter { tmp, dest: d.join(&name), file })))
         },
     );
 

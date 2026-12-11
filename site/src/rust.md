@@ -43,10 +43,21 @@ fn main() {
 - `Effect::new(name, input, output)` with Lisse types as text (the host checks them), then `.action(a)`,
   `.target(arg)` for the argument naming the resource, `.domain()` for an operation over everything available,
   and `.doc(text)`.
-- A handler gets a context and the arguments as `Json`, and returns `Out::Value(json)`, `Out::Bytes(bytes)` or
-  `Out::Stream(iterator)` (items made only when the host reads them), or an `EffectError(code, message)`.
+- A handler gets a context and the arguments as `Json`, and returns `Out::Value(json)`, `Out::Bytes(bytes)`,
+  `Out::Stream(iterator)` (items made only when the host reads them), `Out::Reader(iterator)` (the same, for
+  reads that can fail: an `Err` item is that read's fault, never a silent end) or `Out::Writer(sink)`, or an
+  `EffectError(code, message)`. `Json::as_i64`, `as_bool` and `Json::tagged("known", Some(v))` help with
+  arguments and results.
+- A writer is a `Sink`: `write(item)` gets each item the program writes (`Item::Bytes` for binary data, sent as
+  raw byte frames), `finish()` runs when the program closes the stream and can fail (the program sees the close
+  fail: use it to commit, e.g. rename a temporary file in place), and `abort()` when it is abandoned instead (a
+  failed write, or the host gone). After a failed write the SDK aborts the sink and never finishes it.
+  `sdk/rust/examples/notes.rs` has one (`notes.create`).
 - In a domain operation, ask before touching each resource: `ctx.allows("notes.read", "Note", id)`. The host's
-  policy answers; your code never sees what it may not.
+  policy answers; your code never sees what it may not. `ctx.allows_each(action, type, &ids)` asks about many in
+  one exchange (a walk asking for a whole folder's entries), and `allows` takes `&self`, so several closures of one
+  handler can ask.
+- `args.get("of")?` for a required field, `args.opt("depth")` for an optional one (`{depth?: Int}`).
 - `resource_type(name, canonicalize)`: `canonicalize(id)` returns the canonical id, or `None` to refuse it. It runs
   before the policy decides, even for calls the policy will refuse: keep it cheap and free of side effects.
 - `implements(type, interface, &[(interface_op, your_op)])`.

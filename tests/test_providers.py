@@ -144,7 +144,7 @@ class Interop(unittest.TestCase):
     def test_manifests_are_portable(self):
         rust = self.procs[0]
         self.assertEqual(rust.id, "org.example.notes")
-        self.assertEqual(sorted(rust.effects), ["open", "read", "search"])
+        self.assertEqual(sorted(rust.effects), ["create", "open", "read", "search"])
         self.assertEqual(rust.effects["read"]["targets"], ["of"])
         py = lisse.Provider("x.y")
 
@@ -154,6 +154,35 @@ class Interop(unittest.TestCase):
         a = {k: v for k, v in py.manifest()["operations"][0].items() if k != "doc"}
         rust_read = [o for o in _describe(rust) if o["name"] == "read"][0]
         self.assertEqual({k: rust_read[k] for k in a}, a)          # the same portable description
+
+
+    def test_rust_writer_commits_on_close(self):
+        n = self.go('do Extension { r <- notes.open({of: ref("Note", "pub-big"), chunk: 4096}); '
+                    'w <- notes.create({of: ref("Note", "pub-copy")}); <- stream.copy(r, w) }')
+        self.assertEqual(n, 25)
+        with open(os.path.join(self.notes, "pub-copy")) as f:
+            self.assertEqual(f.read(), "x" * 100000)
+        self.assertEqual(self.go('notes.read({of: ref("Note", "pub-copy")})'), "x" * 100000)
+        self.assertFalse([n for n in os.listdir(self.notes) if n.endswith(".tmp")])     # renamed in place
+
+    def test_rust_writer_failed_commit_is_the_close_fault(self):
+        os.makedirs(os.path.join(self.notes, "pub-dir", "inside"))        # can't be replaced by a file
+        with self.assertRaises(Fault) as cm:
+            self.go('do Extension { w <- notes.create({of: ref("Note", "pub-dir")}); _ <- w.write("text"); '
+                    '<- w.close() }')
+        self.assertEqual(cm.exception.code, "failed")
+        self.assertIn("wasn't saved", cm.exception.message)
+        self.assertFalse([n for n in os.listdir(self.notes) if n.endswith(".tmp")])     # cleaned up
+        v = self.go('do Extension { w <- notes.create({of: ref("Note", "pub-dir")}); _ <- w.write("text"); '
+                    '<- attempt(w.close()) }')
+        self.assertEqual(v.tag, "err")                                      # catchable
+
+    def test_rust_sdk_unit_tests(self):
+        r = subprocess.run(["cargo", "test", "--offline", "--quiet", "--lib"], cwd=RUST,
+                           env=dict(os.environ, CARGO_TARGET_DIR=os.path.join(tempfile.gettempdir(),
+                                                                              "lisse-rust-target")),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
 
 
 def _describe(pp):
@@ -255,6 +284,122 @@ class Review2(unittest.TestCase):
             self.assertEqual(rt.execute(rt.run('rw.count({})'), context=ctx), 3)
         finally:
             rw.close()
+
+
+class Writers(unittest.TestCase):
+    """Writers in provider processes: a close can fail, binary writes are byte frames, a writer can be abandoned."""
+
+    def test_a_writers_failed_close_is_a_fault(self):
+        rw = _provider("wprov.py")
+        try:
+            rt = lisse.Runtime()
+            rt.register(rw)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            with self.assertRaises(Fault) as cm:
+                rt.execute(rt.run('do Extension { w <- rw.bad_sink({}); _ <- w.write("x"); <- w.close() }'),
+                           context=ctx)
+            self.assertEqual((cm.exception.code, cm.exception.message), ("conflict", "the target changed meanwhile"))
+            with self.assertRaises(Fault) as cm:                 # through stream.copy too
+                rt.execute(rt.run('do Extension { a <- rw.source({}); b <- rw.bad_sink({}); <- stream.copy(a, b) }'),
+                           context=ctx)
+            self.assertEqual(cm.exception.code, "conflict")
+        finally:
+            rw.close()
+
+    def test_binary_writes_are_byte_frames(self):
+        tmp = tempfile.mkdtemp(prefix="lisse-raw-")
+        try:
+            for frames in (True, False):
+                log = os.path.join(tmp, f"log{frames}")
+                raw = _provider("rawprov.py", log, *(["frames"] if frames else []))
+                try:
+                    rt = lisse.Runtime()
+                    rt.register(raw)
+                    ctx = rt.create_context("agent", "auth.allow_all")
+                    rt.execute(rt.run('do Extension { w <- raw.sink({}); _ <- w.write(bytes.from_text("h\u00e9\\nllo")); '
+                                      '_ <- w.write("text"); <- w.close() }'), context=ctx)
+                finally:
+                    raw.close()
+                with open(log) as f:
+                    got = f.read().splitlines()
+                if frames:
+                    self.assertEqual(got, ["frame 7 h\u00e9", "llo", 'json "text"', "close"])
+                else:                                            # a provider that didn't say it reads frames
+                    self.assertEqual(got, ['json {"$bytes": "aMOpCmxsbw=="}', 'json "text"', "close"])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_serve_reads_byte_frames_and_aborts(self):
+        import types
+        rw = _provider("wprov.py")
+        try:
+            self.assertTrue(rw.write_frames)
+            rt = lisse.Runtime()
+            rt.register(rw)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            rt.execute(rt.run('do Extension { w <- rw.sink({}); _ <- w.write(bytes.from_text("caf\u00e9")); '
+                              '_ <- w.write("plain"); <- w.close() }'), context=ctx)
+            self.assertEqual(rt.execute(rt.run('rw.items({})'), context=ctx), ["caf\u00e9", "plain"])
+            w = rw.effects["bad_sink"]["handler"](types.SimpleNamespace(principal=None))
+            w.write(b"partial")
+            w.abort()                                            # abandoned: the provider's abort, never its close
+            self.assertEqual(rt.execute(rt.run('rw.items({})'), context=ctx), ["caf\u00e9", "plain", "partial",
+                                                                               "aborted"])
+        finally:
+            rw.close()
+
+
+class Transport(unittest.TestCase):
+    def test_an_unsendable_argument_is_a_fault_and_leaves_the_provider_usable(self):
+        rw = _provider("wprov.py")
+        try:
+            rt = lisse.Runtime()
+            rt.register(rw)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            for arg in ("y => y", "rw.source({})"):
+                with self.assertRaises(Fault) as cm:
+                    rt.execute(rt.run(f'do Extension {{ s <- extension.pure({arg}); <- rw.echo({{x: s}}) }}'),
+                               context=ctx)
+                self.assertEqual(cm.exception.code, "type")
+            v = rt.execute(rt.run('do Extension { r <- rw.source({}); a <- attempt(rw.echo({x: r})); '
+                       'n <- rw.count({}); <- Extension.pure([match a { ok(_) => "ok", err(e) => e.code }, n]) }'),
+                       context=ctx)
+            self.assertEqual(v, ["type", 0])                     # caught, and the next call works
+            self.assertEqual(rt.execute(rt.run('rw.echo({x: [1, "a"]})'), context=ctx), [1, "a"])
+        finally:
+            rw.close()
+
+    def test_a_providers_environment_is_the_hosts_choice(self):
+        os.environ["LISSE_TEST_SECRET"] = "s3cret"
+        try:
+            for env, want in ((None, "s3cret"), ({"PATH": os.environ.get("PATH", "")}, None)):
+                rw = _provider("wprov.py", env=env)
+                try:
+                    rt = lisse.Runtime()
+                    rt.register(rw)
+                    v = rt.execute(rt.run('rw.env_var({name: "LISSE_TEST_SECRET"})'),
+                                   context=rt.create_context("agent", "auth.allow_all"))
+                    self.assertEqual(v.value if v.tag == "some" else None, want)
+                finally:
+                    rw.close()
+        finally:
+            del os.environ["LISSE_TEST_SECRET"]
+        with self.assertRaises(TypeError):
+            ProcessProvider(["true"], env={"A": 1})
+
+    def test_a_long_answer_isnt_read_a_byte_at_a_time(self):
+        # the provider's output was an unbuffered pipe: readline made one system call per byte (5 s for 4 MB)
+        import time
+        big = _provider("bigprov.py", str(4 << 20))
+        try:
+            rt = lisse.Runtime()
+            rt.register(big)
+            t = time.perf_counter()
+            v = rt.execute(rt.run("big.text({})"), context=rt.create_context("agent", "auth.allow_all"))
+            self.assertEqual(len(v), 4 << 20)
+            self.assertLess(time.perf_counter() - t, 2.0)
+        finally:
+            big.close()
 
 
 if __name__ == "__main__":
