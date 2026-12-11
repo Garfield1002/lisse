@@ -17,6 +17,9 @@
 //   `proc.stop` (stop). A read-only policy allows exactly the actions `search` and `*.read`. A provider with finer
 //   actions keeps that suffix (`fs.content.read` is a read, `fs.chmod` is not).
 // * Kinds (stat's and list's `kind`): "file" (has content), "dir" (has children: Listable), "link", "other".
+//   Having children is not a kind: a stat record or a list entry may say `container: true` (it is Listable: walks
+//   descend into it) or `container: false`; without the field, a container is exactly kind "dir". A process says
+//   kind "other" (no content) and container true (its children); cu.is_container reads it.
 // * Failures are faults: `not_found` for a resource that doesn't exist, `failed` for anything else.
 
 // The whole content as text (the existing std interface: small things only). get({of}) -> Str
@@ -36,10 +39,18 @@ let Writable = interfaces.interface("cu.content:Writable", T => {create: Fn([], 
 let Stat = interfaces.interface("cu.entry:Stat", T => {stat: Fn([], Extension<{kind: Str, size: Known<Int>,
   modified: Known<Num>, name: Str, ...}>)});
 
-// The children of a container: list({of}) -> List<{ref: Ref, name: Str, kind: Str}>, sorted by name. A child's
-// ref may be of another provider's resource type (that is how a tree crosses providers).
+// The children of a container: list({of}) -> List<{ref: Ref, name: Str, kind: Str, container?: Bool, ...}>, sorted
+// by name. A child's ref may be of another provider's resource type (that is how a tree crosses providers).
 let Listable = interfaces.interface("cu.tree:Listable", T => {list: Fn([], Extension<List<{ref: Any, name: Str,
-  kind: Str}>>)});
+  kind: Str, container?: Bool, ...}>>)});
+
+// Make children in a container (added for cu.cp_r, see findings/consumers.md): child({of, name}) -> Ref, the
+// reference a child named `name` has or would have (nothing is created or checked: write it through its own type's
+// Writable); mkdir({of, name}) -> Ref, a new empty container named `name` in it (`exists` if something is there).
+// name is one component; the provider refuses one it can't name ("/", "..", ...). With it a consumer creates children
+// without knowing the container's id grammar.
+let Creatable = interfaces.interface("cu.tree:Creatable", T => {child: Fn<{name: Str}, Extension<Any>>,
+  mkdir: Fn<{name: Str}, Extension<Any>>});
 
 // Remove a resource: remove({of}) -> Null (a container only when empty; not_found when it doesn't exist).
 let Removable = interfaces.interface("cu.entry:Removable", T => {remove: Fn([], Extension<Null>)});
@@ -54,11 +65,13 @@ let Searchable = interfaces.interface("std.search:Searchable", T => {search: Fn<
 
 // Added by the consumer workstream (see findings/consumers.md):
 
-// A content digest computed where the bytes are: digest({of, algorithm: Str}) -> Str (lower-case hex).
-// algorithm is "sha256" at least. Lisse has no bitwise operations and no digest primitive, so a generic `hash`
-// can't compute a real digest itself; cu.hash uses this when it is implemented and says so when it isn't.
+// A content digest computed where the bytes are: digest({of, algorithm: Str}) -> Str (lower-case hex), in exactly
+// that algorithm ("sha256" at least; another one the provider doesn't know is an `arg` fault, never a substitute).
+// Lisse has no bitwise operations and no digest primitive, so a generic consumer can't compute a real digest itself:
+// cu.hash asks for this and fails (no_implementation) where it is missing, rather than give a weaker digest.
 let Hashable = interfaces.interface("cu.content:Hashable", T => {digest: Fn<{algorithm: Str}, Extension<Str>>});
 
 // Every interface above, by name (for tables and the matrix).
 let all = {Readable: Readable, Openable: Openable, Writable: Writable, Stat: Stat, Listable: Listable,
-           Removable: Removable, Stoppable: Stoppable, Searchable: Searchable, Hashable: Hashable};
+           Removable: Removable, Stoppable: Stoppable, Searchable: Searchable, Hashable: Hashable,
+           Creatable: Creatable};

@@ -53,7 +53,10 @@ provider answers it with an error, which is the program's fault for that close (
 write leaves the writer failed: the provider discards what was written, and the later close fails again, so half a
 result is never committed. `abort` is the other end of a writer: abandoned, never committed; a provider also aborts
 every writer still open when its input ends. The Python host aborts the writers an execution leaves open (a program
-that failed between two writes, a `stream.copy` whose source failed), so they are never committed.
+that failed between two writes, a `stream.copy` whose source failed), so they are never committed. A `stream.copy`
+that read its source to the end closes both ends whatever either close does (a source whose close fails still has
+its writer closed, the close sent and awaited); a writer whose close couldn't run (it would wait, under the
+synchronous `execute`; the copy was cancelled before it) is aborted, never left looking closed.
 
 While the host answers any provider's callback, requests to every process provider from that thread are refused
 (fault `failed`): a policy can't call a provider mid-callback, which would deadlock (the protocol is not reentrant,
@@ -61,8 +64,10 @@ and two providers waiting on each other would never finish). A callback is alway
 fails (a cancelled policy: the answer is false, later callbacks of the request are refused, and the failure is
 raised when the request ends), so the provider never takes the next request for its reply. A connection that
 breaks off mid-exchange is out of step: every later request to it fails. A provider's code that crashes (a Rust
-panic, a Python exception) fails that request (`failed`; a stream involved is dropped, a writer aborted), never the
-provider: it serves every context. The host reads a byte frame in pieces as it arrives and refuses one announced
+panic, a Python exception, a Python answer with no JSON form such as a set) fails that request (`failed`; a stream
+involved is dropped, a writer aborted), never the provider: it serves every context. The Rust SDK catches a panic
+in a handler, a canonicalizer, a stream's read/write/finish/abort and a stream's `Drop`; a provider built with
+`panic = "abort"` can't catch any, and isn't covered (a panic ends it, and the connection with it). The host reads a byte frame in pieces as it arrives and refuses one announced
 longer than 1 GiB (`failed`, out of step).
 
 ## Asynchronous executions and cancellation
@@ -72,9 +77,21 @@ the order they were asked, so the event loop, its timers and the execution's oth
 works: `async.timeout(slow_call, 0.5)` returns after 0.5 s, and two providers work at once. A callback (`allows`,
 `allows_each`) is answered by the context's policies on the event loop's thread (policies and the Lisse machine
 never run on two threads at once), and the rule above still holds: while a callback is answered, no provider can be
-called. Invocations, stream reads/writes/closes and the canonicalization of an invocation's targets run this way;
-pure functions stay synchronous (they are meant to be quick: a pure function of a provider busy with a slow request
-holds the event loop until that request ends). The synchronous `execute` is unchanged.
+called. Invocations, stream reads/writes/closes and the canonicalization of an invocation's targets run this way.
+The synchronous `execute` is unchanged.
+
+**A pure function never waits.** It runs during evaluation, which can't be suspended, so it stays synchronous, on the
+event loop's thread. Under `execute_async` it runs only if its provider is free: while the provider has a request
+running or queued (this execution's, another one's, another thread's), the call fails at once with `failed`
+("busy") instead of holding the event loop, its timers and the cancel of the very request it would wait for. The
+same holds for a canonicalization asked synchronously (`EffectContext.allows` about another provider's resource
+type, from an in-process provider's handler): it can't be done, so the answer is false (fail closed). A pure function
+of a free provider still runs on the event loop: keep it quick. (The busy state is checked before the answer reaches
+the waiting task: right after a call to a provider returns, its pure functions run.)
+
+The end of an execution releases its streams (a reader closed, a writer left open aborted) without waiting: from a
+thread running an event loop, a release is always queued for the provider's worker, never run on the loop's thread
+(a provider slow to abort would hold it).
 
 When a task waiting for a request is cancelled (`async.timeout`, `async.race`, `task.cancel()`, the end of the
 execution), the host:
@@ -90,9 +107,17 @@ execution), the host:
   read may have consumed an item, so the stream can't be trusted afterwards: abandoning it means an item is never
   lost silently. (A cancelled close of a writer may already have committed: the program doesn't learn which.)
 
+**Cancels are sent in order**, by one sender thread per provider (and the grace below is kept by one watchdog thread
+per provider: two threads however many requests are cancelled, started at the first cancel, ended by `close`). A
+cancel of a request answered meanwhile is skipped. The host may still write `{"cancel": n}` before request `n`'s own
+line has been written (the cancel is decided as the request is sent), and a cancel may arrive after its request was
+answered. So a provider keeps **the highest id cancelled** (`max`, never the last one received) and treats request `n`
+as cancelled when that is `n`: a stale cancel never un-cancels the request being served, and a cancel read before its
+request still applies to it. Both SDKs do this.
+
 **A provider that ignores the cancel** (an old provider, a handler that doesn't look): the host waits for its answer
 for `cancel_grace` seconds (`ProcessProvider(argv, cancel_grace=5.0)`; `None`: however long it takes). Past them it
-stops the process and the connection is out of step: every later request fails `failed` ("was stopped"). It is not
+stops the process (killed and reaped) and the connection is out of step: every later request fails `failed` ("was stopped"). It is not
 restarted: a new process would have lost the provider's state (its streams, the jobs it runs) while references to
 it are still held, so failing closed is the only answer that is never wrong. Meanwhile the connection is busy: later
 requests to that provider wait behind the cancelled one (each can itself be bounded by a timeout).
@@ -130,7 +155,8 @@ description is identical).
 ## Limits of version 0
 
 * One request at a time per provider (no multiplexing, see above). A synchronous `execute` can't cancel anything; a
-  provider's pure functions are synchronous even under `execute_async`.
+  provider's pure functions are synchronous even under `execute_async`, and fail `failed` ("busy") rather than wait
+  for a busy provider.
 * No version negotiation: the manifest's `version` is the provider's, recorded, not checked.
 * A provider's callbacks about its own resource types are taken as canonical (it canonicalizes them itself).
 * Remote providers on other machines: the protocol is transport-agnostic (lines and frames), but only pipes to a

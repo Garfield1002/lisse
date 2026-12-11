@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """The horizontal-composability matrix (coreutils/PLAN.md): every generic consumer of lib/cu.lis x every resource
-type the registered providers declare, each cell tried on a sample resource and classified
+type the registered providers declare, each cell run on a sample whose truth is known (the fixture's bytes, children,
+sizes; what is left after a remove or a stop) and classified
 
-    free   works with no glue
-    glue   works only through an adapter (GLUE below says which and why)
-    n/a    the type doesn't implement the interface the consumer needs, and it makes no sense for it to (NA below)
-    gap    should work, doesn't, because of Lisse (a finding)
-    missing  would make sense, but the provider doesn't implement the interface (the provider's call, not Lisse's)
-    fail   implemented, but the call failed on the sample (a provider bug, or the fixture's)
-    -      no sample of that type (no fixture knows how to make one yet)
+    free      works with no glue, and the result is the true one
+    free*     works, with a caveat stated in CAVEATS (the result is right, but means less than the name says)
+    glue      works only through an adapter (say which and why)
+    degraded  only a weaker result is possible, and only on request (hash: adler32 computed in Lisse, never sha256)
+    missing   would make sense; the provider doesn't implement it (the provider's call, not Lisse's)
+    n/a       meaningless for the type (the reason is in OVERRIDES and checked against the providers)
+    gap       should work, can't, because of Lisse or the catalogue (a finding)
+    fail      wrong result, an unexpected fault, or a recorded reason that no longer holds
+
+Every cell that isn't free carries its reason, and each reason is checked when the matrix runs (an n/a "has no
+content" checks that the type implements no content interface, a missing "only the staging root is writable"
+checks that the write is refused so). Types that aren't resources (http's Address, a connection target for
+policies) are left out of the matrix.
 
     python3 coreutils/matrix.py                  # print the table
     python3 coreutils/matrix.py --write          # and write it into coreutils/FINDINGS.md between the markers
-    python3 coreutils/matrix.py --mock           # with the in-process mock providers too
+    python3 coreutils/matrix.py --mock           # the in-process mock providers' types too
     python3 coreutils/matrix.py -v               # each cell's outcome
 
 Fixtures are built here, in a temporary directory: files and directories, a tar and a zip made with Python, a git
@@ -22,6 +29,7 @@ repository, a local http.server serving the directory, and processes started thr
 import argparse
 import contextlib
 import functools
+import hashlib
 import http.server
 import io
 import json
@@ -32,7 +40,9 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,49 +51,7 @@ import lisse  # noqa: E402
 
 FINDINGS = os.path.join(HERE, "FINDINGS.md")
 START, END = "<!-- matrix:start -->", "<!-- matrix:end -->"
-
-# consumer -> (Lisse source with {r} for the sample (and {w} for a writable scratch of the same type), interfaces it
-# needs (any of: for the n/a test), what success must satisfy (a Python predicate on the result))
-CONSUMERS = {
-    "cat": ("cu.cat({r})", ["Openable", "Readable"], lambda v: isinstance(v, str)),
-    "head": ("cu.head({r}, 2)", ["Openable", "Readable"], lambda v: isinstance(v, list)),
-    "tail": ("cu.tail({r}, 2)", ["Openable", "Readable"], lambda v: isinstance(v, list)),
-    "wc": ("cu.wc({r})", ["Openable", "Readable"], lambda v: isinstance(v, dict) and "bytes" in v),
-    "grep": ('cu.grep({r}, "e")', ["Openable", "Readable"], lambda v: isinstance(v, list)),
-    "hash": ("cu.hash({r})", ["Openable", "Readable", "Hashable"], lambda v: isinstance(v, dict) and v.get("digest")),
-    "cp from": ('cu.cp({r}, ref("KvKey", "matrix-dst"))', ["Openable", "Readable"], lambda v: isinstance(v, int)),
-    "cp to": ('cu.cp(ref("KvKey", "greeting"), {w})', ["Writable"], lambda v: isinstance(v, int)),
-    "diff": ("cu.diff({r}, {r})", ["Openable", "Readable"], lambda v: isinstance(v, dict) and v.get("same") is True),
-    "stat": ("cu.stat({r})", ["Stat"], lambda v: isinstance(v, dict) and "kind" in v),
-    "ls": ("cu.ls({c})", ["Listable"], lambda v: isinstance(v, list)),
-    "tree": ("cu.tree({c})", ["Listable"], lambda v: isinstance(v, list)),
-    "find": ('cu.find({c}, "")', ["Listable"], lambda v: isinstance(v, list)),
-    "du": ("cu.du({c})", ["Stat"], lambda v: isinstance(v, dict) and "bytes" in v),
-    "rm": ("cu.rm({x})", ["Removable"], lambda v: v is None),
-    "stop": ("cu.stop({k})", ["Stoppable"], lambda v: v is None),
-    "search": ("cu.search({q})", ["Searchable"], lambda v: isinstance(v, list)),
-}
-
-# (consumer, type) -> why the interface makes no sense there (checked: the cell is n/a only if the type indeed lacks it)
-NA = {
-    **{(c, "Process"): "a process has no content of its own (its Exec's outputs do)"
-       for c in ("cat", "head", "tail", "wc", "grep", "hash", "cp from", "diff")},
-    **{(c, t): "not a container" for c in ("ls", "tree", "find") for t in ("File", "Var", "Url", "Output", "Address")},
-    **{(c, t): "has no content" for c in ("cat", "head", "tail", "wc", "grep", "hash", "cp from", "diff")
-       for t in ("Processes", "Env", "Address", "Commit")},
-    **{("cp to", t): "read-only by nature" for t in ("Process", "Processes", "Exec", "Output", "Url", "Address",
-                                                       "Member", "Commit", "Entry", "Env")},
-    **{("rm", t): "read-only by nature" for t in ("Processes", "Output", "Url", "Address", "Member", "Commit",
-                                                    "Entry", "Env")},
-    **{("rm", "Process"): "a process is stopped, not removed"},
-    **{(c, "Address"): "a connection target for policies, not a resource" for c in CONSUMERS},
-    **{("stop", t): "not something that runs" for t in ("File", "Var", "Env", "Url", "Address", "Member", "Commit",
-                                                          "Entry", "Output", "Processes", "KvKey", "MockFile",
-                                                          "Other")},
-}
-
-# (consumer, type) -> (Lisse source using {r} etc., the glue and why). Tried only when the plain consumer fails.
-GLUE = {}
+NOT_RESOURCES = {"Address": "http's connection target (host:port) for policies: no content, children or state"}
 
 
 class Fixtures:
@@ -164,6 +132,7 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 
 A_TXT = b"alpha\nbeta\ngamma\n"
+GREETING = b"hello\nworld\n"                # the kv sample every write copies from
 
 
 def q(s):
@@ -174,78 +143,671 @@ def ref(t, i):
     return f"ref({q(t)}, {q(i)})"
 
 
-# type -> function(fixtures, session) -> {r: content sample, c: container sample, w: writable scratch,
-# x: something to remove/stop, q: a search query} (Lisse source; any may be missing). Run once per matrix.
-def samples(fx, s):
+def tree_of(path):
+    """An fs directory as {name: bytes | dict} (what cp -r made, or the fixture's truth)."""
     out = {}
-    out["File"] = {"r": ref("File", fx.path("tree/a.txt")), "c": ref("File", fx.path("tree")),
-                   "w": ref("File", fx.path("scratch.txt")), "x": ref("File", fx.path("victim.txt")), "q": q("alpha"),
-                   "e": A_TXT}
-    out["Url"] = {"r": ref("Url", fx.url + "/tree/a.txt"), "c": ref("Url", fx.url + "/tree/"),
-                  "w": ref("Url", fx.url + "/scratch.txt"), "x": ref("Url", fx.url + "/victim.txt"), "q": q("alpha"),
-                  "e": A_TXT}
-    out["Address"] = {"r": ref("Address", f"127.0.0.1:{fx.port}"), "c": ref("Address", f"127.0.0.1:{fx.port}")}
-    out["Var"] = {"r": ref("Var", "HOME"), "e": os.environ["HOME"].encode(), "w": ref("Var", "CU_MATRIX_SCRATCH"), "x": ref("Var", "CU_MATRIX_VICTIM"),
-                  "q": q("HOME")}
-    out["Env"] = {"r": ref("Env", "env"), "c": ref("Env", "env"), "q": q("HOME")}
-    out["Processes"] = {"r": ref("Processes", "all"), "c": ref("Processes", "all"), "q": q("python")}
-    out["Process"] = {"r": ref("Process", str(os.getpid())), "c": ref("Process", "1"), "q": q("python")}
-    out["Member"] = {"r": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "c": ref("Member", fx.path("t.tar") + "!"),
-                     "w": ref("Member", "@matrix!"), "q": q("alpha"), "e": A_TXT}
-    out["Commit"] = {"r": ref("Commit", fx.head), "c": ref("Commit", fx.head), "q": q("hello")}
-    out["Entry"] = {"r": ref("Entry", fx.head + ":README"), "c": ref("Entry", fx.head + ":src"), "q": q("hello"),
-                    "e": b"hello from git\nsecond line\n"}
-    out["MockFile"] = {"r": ref("MockFile", "/docs/a.txt"), "c": ref("MockFile", "/docs"),
-                       "w": ref("MockFile", "/scratch"), "x": ref("MockFile", "/noeol.txt"), "q": q("alpha")}
-    out["KvKey"] = {"r": ref("KvKey", "greeting"), "w": ref("KvKey", "scratch"), "x": ref("KvKey", "greeting2"),
-                    "q": q("hello")}
-    # processes started through the proc provider: an Exec and its stdout
-    if "proc" in {p.namespace for p in s.rt.providers.values()}:
-        def exec_(argv):
-            try:
-                return s.run(f"proc.exec({{argv: {json.dumps(argv)}}})")
-            except Exception:
-                return None
-        e = exec_(["echo", "hello exec"])
-        if e:
-            with contextlib.suppress(Exception):
-                s.run(f"proc.wait({{of: {lisse.show(e['exec'])}, seconds: 5}})")
-            done = exec_(["true"])
-            if done:
-                with contextlib.suppress(Exception):
-                    s.run(f"proc.wait({{of: {lisse.show(done['exec'])}, seconds: 5}})")
-            running = exec_(["sleep", "30"])
-            running2 = exec_(["sleep", "30"])
-            out["Exec"] = {"r": lisse.show(e["exec"]), "c": lisse.show(e["exec"]), "q": q("hello"),
-                           "e": b"hello exec\n"}
-            cat = None
-            with contextlib.suppress(Exception):
-                cat = s.run('proc.exec({argv: ["cat"], pipe_stdin: true})')
-            if cat:
-                out["Exec"]["w"] = lisse.show(cat["exec"])          # its stdin
-            if done:
-                out["Exec"]["x"] = lisse.show(done["exec"])
-            if running:
-                out["Exec"]["k"] = lisse.show(running["exec"])
-            out["Output"] = {"r": lisse.show(e["stdout"]), "c": lisse.show(e["stdout"]), "q": q("hello"),
-                             "e": b"hello exec\n"}
-            if running2 and running2["process"].tag == "known":
-                out["Process"]["k"] = lisse.show(running2["process"].value)
+    for n in sorted(os.listdir(path)):
+        p = os.path.join(path, n)
+        if os.path.isdir(p) and not os.path.islink(p):
+            out[n] = tree_of(p)
+        else:
+            with open(p, "rb") as f:
+                out[n] = f.read()
     return out
 
 
+def tree_lines(t, depth=0):
+    """What cu.tree shows for a {name: bytes | dict} tree."""
+    out = []
+    for n, v in sorted(t.items()):
+        out.append("  " * depth + n + ("/" if isinstance(v, dict) else ""))
+        if isinstance(v, dict):
+            out += tree_lines(v, depth + 1)
+    return out
+
+
+def du_of(t):
+    files = [v for v in _leaves(t)]
+    return {"bytes": sum(len(v) for v in files), "files": len(files), "unknown": 0}
+
+
+def _leaves(t):
+    for v in t.values():
+        if isinstance(v, dict):
+            yield from _leaves(v)
+        else:
+            yield v
+
+
+def changed(e):
+    """e with its first line replaced: what diff is compared with."""
+    first, sep, rest = e.partition(b"\n")
+    return b"changed\n" + rest if sep else b"changed\n"
+
+
+def start_of(pid):
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        st = f.read()
+    return int(st[st.rindex(b")") + 2:].split()[19])
+
+
+def pid_state(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            st = f.read()
+        return st[st.rindex(b")") + 2:].split()[0].decode()
+    except (OSError, ValueError):
+        return None
+
+
+def children_of(pid):
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            with contextlib.suppress(OSError, ValueError):
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    st = f.read()
+                if int(st[st.rindex(b")") + 2:].split()[1]) == pid:
+                    out.append(int(d))
+    return sorted(out)
+
+
+def eventually(pred, seconds=3.0):
+    end = time.time() + seconds
+    while True:
+        v = pred()
+        if v or time.time() > end:
+            return v
+        time.sleep(0.05)
+
+
+# ------------------------------------------------------------------------------------------------- samples
+
+def samples(fx, s):
+    """type -> its sample: Lisse sources for the references each consumer needs, and the truth to check against.
+
+    r: a thing with content, e: its bytes; st: what stat of r (or c) must say (fields given only); c: a container,
+    kids: its children's names, tree: cu.tree's lines (or a check), du: {bytes, files, unknown} (of c, else r),
+    ctree: what cp -r of c into an fs folder must make; w: a writable thing, back(cx): its bytes read back;
+    into: a container to cp -r into, into_back(cx): the tree made there; x: a thing to remove, gone(cx); k: a running
+    thing, stopped(cx); f: a Retained stream, follow: its lines; q: a search query, hit: (type, id) it must find.
+    Checks are values or functions(got) -> None | what's wrong."""
+    out = {}
+    kv = s.rt.providers["org.lisse.coreutils.kv"].store
+    fs_tree = tree_of(fx.path("tree"))
+    os.makedirs(fx.path("into"), exist_ok=True)
+    os.makedirs(fx.path("cpr"), exist_ok=True)
+    out["File"] = {"r": ref("File", fx.path("tree/a.txt")), "e": A_TXT,
+                   "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
+                   "c": ref("File", fx.path("tree")), "kids": ["a.txt", "bin.dat", "empty", "sub"],
+                   "tree": tree_lines(fs_tree), "du": du_of(fs_tree), "ctree": fs_tree,
+                   "w": ref("File", fx.path("scratch.txt")), "back": lambda cx: _read(fx.path("scratch.txt")),
+                   "into": ref("File", fx.path("into")), "into_back": lambda cx: tree_of(fx.path("into/cpr-in")),
+                   "x": ref("File", fx.path("victim.txt")), "gone": lambda cx: not os.path.exists(fx.path("victim.txt")),
+                   "q": "alpha", "hit": ("File", fx.path("tree/a.txt"))}
+    out["Url"] = {"r": ref("Url", fx.url + "/tree/a.txt"), "e": A_TXT,
+                  "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
+                  "du": {"bytes": 17, "files": 1, "unknown": 0},
+                  "w": ref("Url", fx.url + "/scratch-url.txt"), "back": lambda cx: _read(fx.path("scratch-url.txt")),
+                  "into": ref("Url", fx.url + "/into/"), "x": ref("Url", fx.url + "/victim.txt"), "q": "alpha"}
+    home = os.environ["HOME"]
+    out["Var"] = {"r": ref("Var", "HOME"), "e": home.encode(),
+                  "st": {"kind": "file", "size": ("known", len(home.encode())), "name": "HOME"},
+                  "du": {"bytes": len(home.encode()), "files": 1, "unknown": 0},
+                  "w": ref("Var", "CU_MATRIX_SCRATCH"),
+                  "back": lambda cx: cx.run('cu.cat(ref("Var", "CU_MATRIX_SCRATCH"))').encode(),
+                  "x": ref("Var", "CU_MATRIX_VICTIM"),
+                  "gone": lambda cx: cx.fault_code('cu.stat(ref("Var", "CU_MATRIX_VICTIM"))') == "not_found",
+                  "q": "HOME", "hit": ("Var", "HOME")}
+
+    def env_truth(cx):
+        names = [e["name"] for e in cx.run('cu.ls(ref("Env", "env"))')]
+        want = set(os.environ) | {"CU_MATRIX_SCRATCH", "CU_MATRIX_VICTIM"}
+        if set(names) != want:
+            raise _Wrong(f"names differ: {sorted(set(names) ^ want)[:5]}")
+        vals = {n: (os.environ[n] if n in os.environ else cx.run(f'cu.cat(ref("Var", {q(n)}))')).encode()
+                for n in names}
+        return names, vals
+
+    def env_kids(got):
+        want = set(os.environ) | {"CU_MATRIX_SCRATCH", "CU_MATRIX_VICTIM"}
+        return None if set(got) == want and len(got) == len(want) else f"names differ: {sorted(set(got) ^ want)[:5]}"
+    out["Env"] = {"c": ref("Env", "env"), "st": {"kind": "dir", "name": "env"}, "kids": env_kids,
+                  "tree": lambda got: env_kids([x for x in got]),
+                  "du": lambda got, cx: _eq(got, du_of(env_truth(cx)[1])),
+                  "ctree": lambda got, cx: _eq(got, env_truth(cx)[1]), "q": "HOME"}
+    out["Member"] = {"r": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "e": A_TXT,
+                     "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
+                     "c": ref("Member", fx.path("t.tar") + "!"), "kids": ["tree"],
+                     "tree": tree_lines({"tree": fs_tree}), "du": du_of(fs_tree), "ctree": {"tree": fs_tree},
+                     "w": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "into": ref("Member", fx.path("t.tar") + "!"),
+                     "x": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "q": "alpha"}
+    git_tree = {"README": b"hello from git\nsecond line\n", "src": {"main.c": b"int main() { return 0; }\n"}}
+    out["Commit"] = {"c": ref("Commit", fx.head), "st": {"kind": "dir", "name": fx.head},
+                     "kids": ["README", "src"], "tree": tree_lines(git_tree), "du": du_of(git_tree), "ctree": git_tree,
+                     "w": ref("Commit", fx.head), "into": ref("Commit", fx.head), "x": ref("Commit", fx.head),
+                     "q": "hello", "hit": ("Commit", fx.head)}
+    out["Entry"] = {"r": ref("Entry", fx.head + ":README"), "e": git_tree["README"],
+                    "st": {"kind": "file", "size": ("known", 27), "name": "README"},
+                    "c": ref("Entry", fx.head + ":src"), "kids": ["main.c"], "tree": ["main.c"],
+                    "du": du_of(git_tree["src"]), "ctree": git_tree["src"],
+                    "w": ref("Entry", fx.head + ":README"), "into": ref("Entry", fx.head + ":src"),
+                    "x": ref("Entry", fx.head + ":README"), "q": "hello", "hit": ("Entry", fx.head + ":README")}
+    out["Processes"] = {"c": ref("Processes", "all"), "st": {"kind": "dir", "name": "processes"},
+                        "kids": lambda got: None if str(os.getpid()) in got and all(n.isdigit() for n in got)
+                        else "not the process table",
+                        "tree": lambda got: None if str(os.getpid()) in got and all(not x.startswith(" ") for x in got)
+                        else "not the flat table"}
+    if "proc" in {p.namespace for p in s.rt.providers.values()}:
+        _proc_samples(fx, s, out)
+    out["Address"] = {}
+    out["MockFile"] = {"r": ref("MockFile", "/docs/a.txt"), "e": A_TXT, "c": ref("MockFile", "/docs/deep"),
+                       "kids": ["c.md"], "tree": ["c.md"], "du": {"bytes": 24, "files": 1, "unknown": 0},
+                       "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
+                       "ctree": {"c.md": b"# title\nbody with alpha\n"},
+                       "w": ref("MockFile", "/scratch"), "x": ref("MockFile", "/noeol.txt"),
+                       "into": ref("MockFile", "/docs/empty"), "q": "alpha", "hit": ("MockFile", "/docs/a.txt")}
+    out["KvKey"] = {"r": ref("KvKey", "greeting"), "e": GREETING, "w": ref("KvKey", "scratch"),
+                    "st": {"kind": "file", "size": ("known", 12), "name": "greeting"},
+                    "du": {"bytes": 12, "files": 1, "unknown": 0}, "back": lambda cx: kv.get("scratch")}
+    if "MockFile" in {t for p in s.rt.providers.values() for t in p.resource_types}:
+        mock = s.rt.providers["org.lisse.coreutils.mock"].tree
+        out["MockFile"]["back"] = lambda cx: mock.get("scratch")
+        out["MockFile"]["gone"] = lambda cx: "noeol.txt" not in mock
+        out["MockFile"]["into_back"] = lambda cx: _mock_tree(mock["docs"]["empty"]["cpr-in"])
+    return out
+
+
+def _mock_tree(t):
+    return {k: _mock_tree(v) if isinstance(v, dict) else v for k, v in t.items()}
+
+
+def _proc_samples(fx, s, out):
+    def exec_(argv, **kw):
+        extra = "".join(f", {k}: {lisse.show(v)}" for k, v in kw.items())
+        return s.run(f"proc.exec({{argv: {json.dumps(argv)}{extra}}})")
+
+    def wait(e):
+        s.run(f"proc.wait({{of: {lisse.show(e['exec'])}, seconds: 5}})")
+    e = exec_(["echo", "hello exec"])
+    wait(e)
+    done = exec_(["true"])
+    wait(done)
+    bye = exec_(["echo", "bye"])
+    wait(bye)
+    running = exec_(["sleep", "30"])
+    sleeper = exec_(["sleep", "30"])
+    cat = exec_(["cat"], pipe_stdin=True)
+    chain = exec_(["sh", "-c", "sh -c 'sleep 30 & wait' & wait"])     # sh -> sh -> sleep: a process tree
+    a = chain["process"].value
+    apid = int(a.ref.split("@")[0])
+    b = eventually(lambda: children_of(apid))
+    c = eventually(lambda: children_of(b[0]) if b else []) if b else []
+    show = lisse.show
+    out["Exec"] = {"r": show(e["exec"]), "e": b"hello exec\n", "c": show(e["exec"]),
+                   "st": {"kind": "dir", "name": e["exec"].ref.split("/")[-1]},
+                   "kids": ["stderr", "stdout"], "tree": ["stderr", "stdout"],
+                   "du": {"bytes": 11, "files": 2, "unknown": 0}, "ctree": {"stderr": b"", "stdout": b"hello exec\n"},
+                   "w": show(cat["exec"]),
+                   "back": lambda cx: (cx.run(f"proc.wait({{of: {show(cat['exec'])}, seconds: 5}})"),
+                                       cx.run(f"cu.cat({show(cat['stdout'])})").encode())[1],
+                   "into": show(e["exec"]),
+                   "x": show(done["exec"]),
+                   "gone": lambda cx: cx.fault_code(f"proc.status({{of: {show(done['exec'])}}})") == "not_found",
+                   "k": show(running["exec"]),
+                   "stopped": lambda cx: (lambda st: st["state"] == "exited" and st["signal"].value == "TERM")(
+                       cx.run(f"proc.wait({{of: {show(running['exec'])}, seconds: 5}})")),
+                   "q": "hello exec"}
+    out["Output"] = {"r": show(e["stdout"]), "e": b"hello exec\n",
+                     "st": {"kind": "file", "size": ("known", 11), "name": "stdout"},
+                     "du": {"bytes": 11, "files": 1, "unknown": 0}, "w": show(e["stdout"]),
+                     "f": show(e["stdout"]), "follow": ["hello exec"],
+                     "x": show(bye["stdout"]),
+                     "gone": lambda cx: cx.fault_code(f"cu.cat({show(bye['stdout'])})") == "not_found",
+                     "q": "hello exec"}
+    sp = sleeper["process"].value
+    spid = int(sp.ref.split("@")[0])
+    out["Process"] = {"c": show(a), "st": {"kind": "other", "container": True, "name": "sh"},
+                      "kids": [str(x) for x in b], "tree": [f"{b[0]}/", f"  {c[0]}/"] if b and c else ["?"],
+                      "k": show(sp), "stopped": lambda cx: eventually(lambda: pid_state(spid) in (None, "Z")),
+                      "x": show(a), "q": "sleep", "hit": ("Process", f"{c[0]}@{start_of(c[0])}") if c else None}
+    fx.stop_later = [chain["exec"], running["exec"], cat["exec"]]
+
+
+def _read(path):
+    with contextlib.suppress(OSError):
+        with open(path, "rb") as f:
+            return f.read()
+    return None
+
+
+def _eq(got, want):
+    return None if got == want else f"{lisse.show(got, limit=100)} != {lisse.show(want, limit=100)}"
+
+
+class _Wrong(Exception):
+    pass
+
+
 def setup_extra(s):
-    """Things some samples need beyond files: the env scratch variables (through the provider, if it can set)."""
+    """Things some samples need beyond files: the env scratch variables (through the provider), the kv keys."""
     for name in ("CU_MATRIX_SCRATCH", "CU_MATRIX_VICTIM"):
         with contextlib.suppress(Exception):
             s.run(f'env.set({{of: ref("Var", {q(name)}), value: "x"}})')
-    with contextlib.suppress(Exception):
-        s.rt.providers["org.lisse.coreutils.kv"].store["greeting2"] = b"bye\n"
 
 
-# Across providers: the consumers composing resources of different providers in one call. (name, types needed,
-# Lisse source (format fields from Fixtures: {d} its directory, {url}, {head}), success predicate, the class when
-# it works, a note). A scenario that needs a type no provider declares is skipped.
+# ------------------------------------------------------------------------------------------------- consumers
+
+class Cx:
+    """One cell: the session, the type, its sample, what it implements; run() a Lisse source."""
+
+    def __init__(self, s, fx, rtype, smp, caps, types=()):
+        self.s, self.fx, self.type, self.smp, self.caps, self.types = s, fx, rtype, smp, caps, set(types)
+        self.outcome = None
+        self.kv = s.rt.providers["org.lisse.coreutils.kv"].store
+
+    def run(self, src):
+        return self.s.run(src)
+
+    def fault_code(self, src):
+        try:
+            self.run(src)
+        except lisse.Fault as f:
+            return f.code
+        return None
+
+    def check(self, want, got):
+        if callable(want):
+            try:
+                return want(got, self) if want.__code__.co_argcount == 2 else want(got)
+            except _Wrong as w:
+                return str(w)
+        return _eq(got, want)
+
+
+def expected_content(consumer, e):
+    text = e.decode("utf-8", "replace")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return {
+        "cat": text, "head": lines[:2], "tail": lines[-2:],
+        "wc": {"lines": e.count(b"\n"), "words": len(text.split()), "chars": len(text), "bytes": len(e)},
+        "grep": [{"n": i + 1, "text": x} for i, x in enumerate(lines) if "e" in x],
+    }[consumer]
+
+
+def check_expected(consumer, v, e):
+    """What a content consumer must give for a sample whose content is e (bytes): None if right, else why not."""
+    if consumer == "hash":
+        if v.get("algorithm") != "sha256":
+            return f"asked for sha256, got {v.get('algorithm')}"
+        return None if v.get("digest") == hashlib.sha256(e).hexdigest() else f"digest {v}"
+    want = expected_content(consumer, e)
+    return None if v == want else f"{lisse.show(v, limit=80)} != {lisse.show(want, limit=80)}"
+
+
+def _content(name, src):
+    def run(cx):
+        return check_expected(name, cx.run(src.format(r=cx.smp["r"])), cx.smp["e"])
+    return run
+
+
+def _cp_from(cx):
+    cx.kv.pop("matrix-dst", None)
+    cx.run(f'cu.cp({cx.smp["r"]}, ref("KvKey", "matrix-dst"))')
+    return _eq(cx.kv.get("matrix-dst"), cx.smp["e"])
+
+
+def _cp_to(cx):
+    cx.run(f'cu.cp(ref("KvKey", "greeting"), {cx.smp["w"]})')
+    return _eq(cx.smp["back"](cx), GREETING)
+
+
+def _cpr_from(cx):
+    if "File" in cx.types:
+        dest = cx.fx.path("cpr")
+        r = cx.run(f'cu.cp_r({cx.smp["c"]}, ref("File", {q(dest)}), {q(cx.type)})')
+        got = tree_of(os.path.join(dest, cx.type))
+    else:                                       # the mocks alone: into the mock's own tree
+        mock = cx.s.rt.providers["org.lisse.coreutils.mock"].tree
+        mock.setdefault("cpr", {})
+        r = cx.run(f'cu.cp_r({cx.smp["c"]}, ref("MockFile", "/cpr"), {q(cx.type)})')
+        got = _mock_tree(mock["cpr"][cx.type])
+    bad = cx.check(cx.smp["ctree"], got)
+    return bad or (None if not r["skipped"] else f"skipped {lisse.show(r['skipped'], limit=80)}")
+
+
+def _cpr_to(cx):
+    src = cx.fx.path("tree/sub") if cx.type != "MockFile" else None
+    srcref = ref("File", src) if src else ref("MockFile", "/docs/deep")
+    want = tree_of(src) if src else {"c.md": b"# title\nbody with alpha\n"}
+    cx.run(f'cu.cp_r({srcref}, {cx.smp["into"]}, "cpr-in")')
+    return _eq(cx.smp["into_back"](cx), want)
+
+
+def _diff(cx):
+    e = cx.smp["e"]
+    cx.kv["matrix-other"] = changed(e)
+    v = cx.run(f'cu.diff({cx.smp["r"]}, ref("KvKey", "matrix-other"))')
+    first, rest = (e.split(b"\n", 1) + [b""])[:2]
+    want = sorted(["- " + first.decode("utf-8", "replace"), "+ changed"] +
+                  ["  " + x for x in rest.decode("utf-8", "replace").split("\n") if x != ""])
+    if v["same"] or sorted(v["lines"]) != want:
+        return f"lines {lisse.show(v['lines'], limit=100)}"
+    if len(v["hunks"]) != 1 or v["hunks"][0]["a"] != 1:
+        return f"hunks {lisse.show(v['hunks'], limit=100)}"
+    return None
+
+
+def _stat(cx):
+    v = cx.run(f'cu.stat({cx.smp.get("r") or cx.smp["c"]})')
+    for k, want in cx.smp["st"].items():
+        got = v.get(k)
+        if isinstance(want, tuple):
+            got = (got.tag, got.value) if got is not None else None
+        if got != want:
+            return f"{k}: {lisse.show(v.get(k))}, not {want}"
+    return None
+
+
+def _ls(cx):
+    return cx.check(cx.smp["kids"], [e["name"] for e in cx.run(f'cu.ls({cx.smp["c"]})')])
+
+
+def _tree(cx):
+    return cx.check(cx.smp["tree"], cx.run(f'cu.tree({cx.smp["c"]})'))
+
+
+def _find(cx):
+    got = sorted(e["name"] for e in cx.run(f'cu.find({cx.smp["c"]}, "")'))
+    t = cx.smp["tree"]
+    if callable(t):                             # a check of names (a changing truth: the process table)
+        return cx.check(t, got)
+    want = sorted(x.strip().rstrip("/") for x in t)
+    return None if got == want else f"{got[:6]} != {want[:6]}"
+
+
+def _du(cx):
+    return cx.check(cx.smp["du"], cx.run(f'cu.du({cx.smp.get("c") or cx.smp["r"]})'))
+
+
+def _follow(cx):
+    v = cx.run(f'cu.follow({cx.smp["f"]}, {{from: "start"}})')
+    return _eq(v["lines"], cx.smp["follow"])
+
+
+def _rm(cx):
+    cx.run(f'cu.rm({cx.smp["x"]}, true)')
+    return None if cx.smp["gone"](cx) else "still there"
+
+
+def _stop(cx):
+    cx.run(f'cu.stop({cx.smp["k"]})')
+    return None if cx.smp["stopped"](cx) else "still running"
+
+
+def _search(cx):
+    v = cx.run(f'cu.search({q(cx.smp.get("q", "e"))})')
+    hits = {(x["ref"].type, x["ref"].ref) for x in v}
+    want = cx.smp.get("hit")
+    if want and want in hits:
+        return None
+    return f"no {want} among {len(hits)} hits" if want else "no expected hit recorded"
+
+
+CONTENT = ["Openable", "Readable"]
+# consumer -> (the interfaces it needs, any of; the check run on the sample)
+CONSUMERS = {
+    "cat": (CONTENT, _content("cat", "cu.cat({r})")),
+    "head": (CONTENT, _content("head", "cu.head({r}, 2)")),
+    "tail": (CONTENT, _content("tail", "cu.tail({r}, 2)")),
+    "wc": (CONTENT, _content("wc", "cu.wc({r})")),
+    "grep": (CONTENT, _content("grep", 'cu.grep({r}, "e")')),
+    "hash": (CONTENT + ["Hashable"], _content("hash", "cu.hash({r})")),
+    "cp from": (CONTENT, _cp_from),
+    "cp to": (["Writable"], _cp_to),
+    "cp -r from": (["Listable"], _cpr_from),
+    "cp -r into": (["Creatable"], _cpr_to),
+    "diff": (CONTENT, _diff),
+    "stat": (["Stat"], _stat),
+    "ls": (["Listable"], _ls),
+    "tree": (["Listable"], _tree),
+    "find": (["Listable"], _find),
+    "du": (["Stat"], _du),
+    "follow": (["Retained"], _follow),
+    "rm": (["Removable"], _rm),
+    "stop": (["Stoppable"], _stop),
+    "search": ([], _search),                 # a domain operation: discovered, never resolved for a type
+}
+
+
+# ------------------------------------------------------------------------------------------------- reasons
+# Why a cell isn't free, each with a check that the reason holds on the providers as they are (a reason that stops
+# holding makes the cell `fail`, so this table can't go stale silently). (consumer, type) -> (class, reason, check);
+# check(cx) is None when the reason holds, else what contradicts it.
+
+def lacks(*names):
+    def check(cx):
+        have = [n for n in names if n in cx.caps]
+        return f"it implements {', '.join(have)}" if have else None
+    return check
+
+
+def faulted(code, part=""):
+    def check(cx):
+        o = cx.outcome
+        if o is None or o[0] != "fault":
+            return f"it didn't fail ({o[0] if o else 'not run'})"
+        f = o[1]
+        return None if f.code == code and part in f.message else f"{f.code}: {f.message}"
+    return check
+
+
+def both(*checks):
+    def check(cx):
+        for c in checks:
+            bad = c(cx)
+            if bad:
+                return bad
+        return None
+    return check
+
+
+def no_size(cx):
+    v = cx.run(f'cu.stat({cx.smp.get("c") or cx.smp.get("r")})')
+    return None if v["size"].tag == "unknown" else "it has a size"
+
+
+def not_container(cx):
+    v = cx.run(f'cu.stat({cx.smp.get("r") or cx.smp.get("c")})')
+    return None if not cx.run(f"cu.is_container({lisse.show(v)})") else "it is a container"
+
+
+def nothing_under_is_a_file(cx):
+    es = cx.run(f'cu.find({cx.smp["c"]}, "", {{max_depth: 2}})')
+    return None if es and all(e["kind"] != "file" for e in es) else "something under it is a file"
+
+
+def adler32_only(cx):
+    bad = faulted("no_implementation", "cu.content:Hashable")(cx)
+    if bad:
+        return bad
+    v = cx.run(f'cu.hash({cx.smp["r"]}, "adler32")')
+    want = "%08x" % zlib.adler32(cx.smp["e"])
+    return None if v == {"algorithm": "adler32", "digest": want, "where": "lisse"} else f"adler32 {v}"
+
+
+def no_search_hit(cx):
+    v = cx.run(f'cu.search({q(cx.smp.get("q", "e"))})')
+    hits = [x for x in v if x["ref"].type == cx.type]
+    return f"{len(hits)} hits of this type" if hits else None
+
+
+def stoppable(cx):
+    return None if "Stoppable" in cx.caps else "it isn't Stoppable"
+
+
+NO_CONTENT = "no content of its own"
+_CONTENT_ROWS = ("cat", "head", "tail", "wc", "grep", "hash", "cp from", "diff")
+OVERRIDES = {
+    # content
+    **{(c, t): ("n/a", NO_CONTENT + (" (its children are what it holds)" if t != "Process" else
+                                     " (its output belongs to whoever started it: an Exec's Outputs)"),
+                both(lacks(*CONTENT, "Hashable"), no_size))
+       for c in _CONTENT_ROWS for t in ("Env", "Processes", "Process")},
+    **{(c, "Commit"): ("missing", "a commit's message is content git could serve (git show -s); the provider "
+                                  "doesn't", lacks(*CONTENT, "Hashable")) for c in _CONTENT_ROWS},
+    **{("hash", t): ("degraded", "no Hashable where the bytes are, and Lisse can't compute sha256 (no bitwise "
+                                 "operations): only adler32, asked for by name (cu.hash(r, \"adler32\"))",
+                     both(lacks("Hashable"), adler32_only))
+       for t in ("Member", "Var", "Entry", "Exec", "Output", "KvKey")},
+    # writing
+    ("cp to", "Var"): ("free*", "sets cu-env's own copy of the environment: not the host's, not what cu-proc's "
+                                "programs get (findings/env.md 1)", None),
+    ("cp to", "Exec"): ("free*", "writes the program's stdin; reading the Exec back gives its stdout, which equals "
+                                 "the input only because the program is `cat` (findings/proc.md 3)", None),
+    ("cp to", "Member"): ("missing", "only a staged archive's root (@NAME!) is writable; replacing a member "
+                                     "(rewriting the archive) isn't implemented",
+                          faulted("failed", "only a staged archive's root")),
+    ("cp to", "Entry"): ("missing", "the git provider is read-only (writing would be a commit)", lacks("Writable")),
+    ("cp to", "Commit"): ("n/a", "a commit has no content to replace", lacks("Writable")),
+    ("cp to", "Output"): ("n/a", "only its program writes its output", lacks("Writable")),
+    **{("cp to", t): ("n/a", NO_CONTENT, lacks("Writable")) for t in ("Env", "Processes", "Process")},
+    # cp -r
+    **{("cp -r from", t): ("n/a", "not a container (cp copies it)", both(lacks("Listable"), not_container))
+       for t in ("Var", "Url", "Output", "KvKey")},
+    **{("cp -r from", t): ("n/a", "processes have no content: a copy is empty folders (a process's children) or "
+                                  "nothing (the flat table)", nothing_under_is_a_file) for t in ("Process", "Processes")},
+    ("cp -r into", "Member"): ("missing", "a staged archive could take new members; the provider can't add any",
+                               lacks("Creatable")),
+    ("cp -r into", "Url"): ("missing", "http could name children by joining URLs (then PUT them); plain HTTP has no "
+                                       "mkdir (WebDAV's MKCOL)", lacks("Creatable")),
+    **{("cp -r into", t): ("missing", "the git provider is read-only (it would be a commit)", lacks("Creatable"))
+       for t in ("Commit", "Entry")},
+    ("cp -r into", "Env"): ("n/a", "the environment is flat: variables, no folders", lacks("Creatable")),
+    **{("cp -r into", t): ("n/a", "not a container", lacks("Creatable")) for t in ("Var", "Output", "KvKey")},
+    **{("cp -r into", t): ("n/a", "its children are made by running programs, not by copying", lacks("Creatable"))
+       for t in ("Exec", "Process", "Processes")},
+    # entries
+    **{(c, t): ("n/a", "not a container", both(lacks("Listable"), not_container))
+       for c in ("ls", "tree", "find") for t in ("Var", "Url", "Output", "KvKey")},
+    ("du", "Url"): ("free*", "http has no folders: du of a URL is that one resource (a URL ending in / is an "
+                             "HTML page, and du gives the page's size)", None),
+    **{("du", t): ("n/a", "processes have no sizes: nothing under them is a file",
+                   both(no_size, nothing_under_is_a_file)) for t in ("Process", "Processes")},
+    # follow (std.stream:Retained)
+    ("follow", "File"): ("missing", "fs could follow a growing file (poll its size, read what was appended); it "
+                                    "implements Seekable, not Retained", lacks("Retained")),
+    ("follow", "Exec"): ("missing", "its stdout Output is Retained (follow that); the Exec doesn't forward it",
+                         lacks("Retained")),
+    ("follow", "Url"): ("n/a", "a response isn't appended to", lacks("Retained")),
+    **{("follow", t): ("n/a", "a value is replaced, not appended to", lacks("Retained")) for t in ("Var", "KvKey")},
+    **{("follow", t): ("n/a", "immutable content", lacks("Retained")) for t in ("Member", "Entry")},
+    ("follow", "MockFile"): ("missing", "the mock has no Retained", lacks("Retained")),
+    **{("follow", t): ("n/a", NO_CONTENT, lacks("Retained")) for t in ("Commit", "Env", "Process", "Processes")},
+    # rm
+    ("rm", "Var"): ("free*", "unsets cu-env's own copy only (findings/env.md 1)", None),
+    ("rm", "Url"): ("missing", "http could DELETE; the provider doesn't", lacks("Removable")),
+    ("rm", "Member"): ("missing", "removing a member means rewriting the archive; not implemented",
+                       lacks("Removable")),
+    ("rm", "Entry"): ("missing", "the git provider is read-only (it would be a commit)", lacks("Removable")),
+    ("rm", "Commit"): ("n/a", "history is immutable: a commit becomes unreachable when no branch names it, and "
+                              "branches aren't resources here", lacks("Removable")),
+    ("rm", "Process"): ("n/a", "a process is stopped, not removed", both(lacks("Removable"), stoppable)),
+    ("rm", "Processes"): ("n/a", "the process table itself", lacks("Removable")),
+    ("rm", "Env"): ("n/a", "the environment itself (rm -r would unset every variable: use rm on a Var)",
+                    lacks("Removable")),
+    ("rm", "KvKey"): ("missing", "the mock kv store has no remove", lacks("Removable")),
+    # stop
+    **{("stop", t): ("n/a", "doesn't run", lacks("Stoppable"))
+       for t in ("File", "Var", "Env", "Url", "Member", "Commit", "Entry", "Processes", "KvKey", "MockFile")},
+    ("stop", "Output"): ("n/a", "stop its Exec", lacks("Stoppable")),
+    # search (std.search:Searchable is a domain operation: each provider searches its own domain)
+    ("search", "Url"): ("n/a", "http has no index to search", no_search_hit),
+    ("search", "Member"): ("n/a", "no domain: an archive search would open every archive (search fs, list the "
+                                  "archive)", no_search_hit),
+    **{("search", t): ("missing", "proc could search its jobs' command lines and output; it searches processes",
+                       no_search_hit) for t in ("Exec", "Output")},
+    ("search", "Env"): ("n/a", "the container: its variables are what is searched", no_search_hit),
+    ("search", "Processes"): ("n/a", "the container: its processes are what is searched", no_search_hit),
+    ("search", "KvKey"): ("missing", "the mock kv store has no search", no_search_hit),
+}
+
+# extra interfaces `caps` probes beyond the catalogue's (lib/interfaces.lis `all`)
+EXTRA_IFACES = {"Retained": "stream.Retained", "Seekable": "stream.Seekable"}
+
+
+def caps_of(s, r):
+    if not r:
+        return []
+    try:
+        out = list(s.run(f"cu.caps({r})"))
+    except lisse.Fault:
+        out = []
+    for name, expr in EXTRA_IFACES.items():
+        with contextlib.suppress(lisse.Fault):
+            if s.run(f"attempt(interfaces.resolve({expr}, {r}))").tag == "ok":
+                out.append(name)
+    return out
+
+
+def classify(cx, consumer):
+    needs, check = CONSUMERS[consumer]
+    over = OVERRIDES.get((consumer, cx.type))
+    impl = consumer == "search" or any(n in cx.caps for n in needs)
+    if impl:
+        try:
+            bad = check(cx)
+            cx.outcome = ("ok", bad)
+        except KeyError as k:
+            cx.outcome = ("nosample", str(k))
+        except lisse.Fault as f:
+            cx.outcome = ("fault", f)
+        except _Wrong as w:
+            cx.outcome = ("ok", str(w))
+        except Exception as ex:                     # a protocol failure, a crash
+            cx.outcome = ("error", f"{type(ex).__name__}: {ex}")
+    else:
+        cx.outcome = ("absent", None)
+    if over:
+        cls, reason, verify = over
+        if cls in ("free*", "glue"):
+            if cx.outcome[0] == "ok" and cx.outcome[1] is None:
+                return (cls, reason)
+            return ("fail", f"recorded as {cls} ({reason}), but: {_why(cx.outcome)}")
+        bad = verify(cx)
+        return (cls, reason) if bad is None else ("fail", f"recorded as {cls} ({reason}), but {bad}")
+    if not impl:
+        return ("fail", f"implements none of {', '.join(needs)}, and no reason is recorded (OVERRIDES)")
+    if cx.outcome[0] == "ok" and cx.outcome[1] is None:
+        return ("free", "")
+    return ("fail", _why(cx.outcome))
+
+
+def _why(o):
+    if o[0] == "fault":
+        return f"{o[1].code}: {o[1].message}"[:200]
+    if o[0] == "nosample":
+        return f"no sample for {o[1]}"
+    return str(o[1])[:200]
+
+
+# ------------------------------------------------------------------------------------------------- across providers
+# The consumers composing resources of several providers in one call. (name, types needed, Lisse source (format
+# fields: {d} the fixture directory, {url}, {head}), check of the result, the class when it holds, a note). A
+# scenario that needs a type no provider declares is skipped.
+
+def _tree_into_archives(v):
+    return sum(1 for x in v if x.strip() == "a.txt") >= 3 and any(x.strip() == "c.txt" for x in v)
+
+
+def _grep_fs_with_archives(v):
+    binary = sorted(h["ref"].ref.rsplit("/", 1)[-1] for h in v if h.get("binary"))
+    texts = [h["text"] for h in v if not h.get("binary")]
+    return binary == ["bin.dat", "t.tar", "z.zip"] and texts == ["alpha"]
+
+
 SCENARIOS = [
     ("cp git file -> fs file, then diff them", ("Entry", "File"),
      'do Extension {{ _ <- cu.cp(ref("Entry", "{head}:README"), ref("File", "{d}/from-git")); '
@@ -260,28 +822,52 @@ SCENARIOS = [
     ("diff tar member vs fs file", ("Member", "File"),
      'cu.diff(ref("Member", "{d}/t.tar!tree/a.txt"), ref("File", "{d}/tree/a.txt"))',
      lambda v: v["same"] is True, "free", ""),
-    ("diff zip member (deflate) vs http", ("Member", "Url"),
-     'cu.diff(ref("Member", "{d}/z.zip!a.txt"), ref("Url", "{url}/tree/a.txt"))', lambda v: v["same"] is True,
+    ("diff zip member (deflate) vs an http download", ("Member", "Url", "File"),
+     'do Extension {{ _ <- cu.cp(ref("Url", "{url}/tree/a.txt"), ref("File", "{d}/a2.txt")); '
+     '<- cu.diff(ref("Member", "{d}/z.zip!a.txt"), ref("File", "{d}/a2.txt")) }}', lambda v: v["same"] is True,
      "free", ""),
     ("diff exec stdout vs env var", ("Exec", "Var"),
      'do Extension {{ e <- proc.exec({{argv: ["printenv", "HOME"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
-     '<- cu.diff(e.stdout, ref("Var", "HOME")) }}', lambda v: v["lines"][0].strip().endswith(os.environ["HOME"]),
-     "free", "printenv's trailing newline vs the bare value: same text, one line each"),
+     '<- cu.diff(e.stdout, ref("Var", "HOME")) }}', lambda v: v["lines"] == ["  " + os.environ["HOME"]],
+     "free", "printenv's trailing newline vs the bare value: the same line"),
     ("cp env var -> git entry (git is read-only: refused cleanly)", ("Var", "Entry"),
      'attempt(cu.cp(ref("Var", "HOME"), ref("Entry", "{head}:README")))',
      lambda v: v.tag == "err" and v.value["code"] == "no_implementation", "free", "a clean no_implementation"),
+    ("cp -r a commit's tree into an fs folder", ("Commit", "File"),
+     'do Extension {{ n <- cu.cp_r(ref("Commit", "{head}"), ref("File", "{d}"), "checkout"); '
+     '<- Extension.map(cu.cat(ref("File", "{d}/checkout/src/main.c")), t => [n, t]) }}',
+     lambda v: v[0] == {"files": 2, "dirs": 2, "skipped": []} and v[1] == "int main() { return 0; }\n", "free",
+     "Creatable on the destination: no id grammar in the consumer"),
+    ("cp -r a tar's folder into an fs folder", ("Member", "File"),
+     'cu.cp_r(ref("Member", "{d}/t.tar!tree/sub"), ref("File", "{d}"), "untarred")',
+     lambda v: v == {"files": 2, "dirs": 2, "skipped": []}, "free", ""),
     ("tree of a fs dir, into its archives", ("File", "Member"),
-     'cu.tree(ref("File", "{d}"), {{max_depth: 3, via: e => if ends_with(e.name, ".tar") || ends_with(e.name, ".zip") '
-     'then some(ref("Member", e.ref.ref + "!")) else none}})', lambda v: any("a.txt" in x for x in v) and
-     sum(1 for x in v if x.strip() == "a.txt") >= 3, "glue",
+     'cu.tree(ref("File", "{d}"), {{max_depth: 4, via: e => if ends_with(e.name, ".tar") || ends_with(e.name, ".zip") '
+     'then some(ref("Member", e.ref.ref + "!")) else none}})', _tree_into_archives, "glue",
      "via: a mount table (names Member and its id syntax): fs's File is Listable as a directory, and one type has "
      "one Listable, so an archive file can't also list as a folder by itself"),
+    ("grep_tree over a fs dir with archives in it", ("File",),
+     'cu.grep_tree(ref("File", "{d}/g"), "alpha")', _grep_fs_with_archives, "free",
+     "the tar, the zip and bin.dat are binary: one {binary: true} entry each, not searched"),
     ("find across a commit's tree", ("Commit",),
      'cu.find(ref("Commit", "{head}"), "main.c")', lambda v: len(v) == 1, "free", ""),
     ("grep_tree over a commit", ("Commit",),
-     'cu.grep_tree(ref("Commit", "{head}"), "hello")', lambda v: len(v) >= 1, "free", ""),
-    ("search everything", (),
-     'cu.search("hello")', None, "free", ""),
+     'cu.grep_tree(ref("Commit", "{head}"), "hello")', lambda v: [h["n"] for h in v] == [1], "free", ""),
+    ("search everything", (), 'cu.search("hello")',
+     lambda v: {"Commit", "Entry"} <= {r["ref"].type for r in v}, "free", ""),
+    ("pstree: tree of a process (sh -> sh -> sleep)", ("Process",),
+     'do Extension {{ e <- proc.exec({{argv: ["sh", "-c", "sh -c \'sleep 5 & wait\' & wait"]}}); _ <- async.sleep(0.3); '
+     'p <- Extension.pure(match e.process {{ known(p) => p, unknown(_) => e.exec }}); t <- cu.tree(p); '
+     '_ <- cu.stop(e.exec); <- Extension.pure(t) }}',
+     lambda v: len(v) == 2 and v[1].startswith("  "), "free", "a process is a container (Stat/list `container`)"),
+    ("rm -r a finished exec (its outputs, then the job)", ("Exec",),
+     'do Extension {{ e <- proc.exec({{argv: ["echo", "x"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
+     '_ <- cu.rm(e.exec, true); <- attempt(proc.status({{of: e.exec}})) }}',
+     lambda v: v.tag == "err" and v.value["code"] == "not_found", "free", ""),
+    ("tail -f a running program (follow)", ("Output",),
+     'do Extension {{ e <- proc.exec({{argv: ["sh", "-c", "echo 1; sleep 0.2; echo 2; sleep 0.2; echo 3"]}}); '
+     '<- cu.follow(e.stdout, {{from: "start"}}) }}', lambda v: v["lines"] == ["1", "2", "3"] and not v["gaps"],
+     "free", "std.stream:Retained, following until the program closes its output"),
     ("an archive served over http: stage it, then any consumer", ("Url", "Member"),
      'do Extension {{ _ <- cu.cp(ref("Url", "{url}/t.tar"), ref("Member", "@m!")); '
      '<- cu.cat(ref("Member", "@m!tree/a.txt")) }}', lambda v: v == "alpha\nbeta\ngamma\n", "glue",
@@ -290,7 +876,7 @@ SCENARIOS = [
      'do Extension {{ data <- cu.content(ref("Url", "{url}/z.zip")); rd <- archive.decode_open({{data: data, '
      'path: "a.txt"}}); xs <- stream.collect(rd); <- Extension.pure(bytes.text(bytes.concat(xs))) }}',
      lambda v: v == "alpha\nbeta\ngamma\n", "glue", "names archive's own operation; the archive crosses as one Bytes"),
-    ("tail of a growing exec output (Seekable + Stat)", ("Output",),
+    ("tail of a finished exec output (Seekable + Stat)", ("Output",),
      'do Extension {{ e <- proc.exec({{argv: ["seq", "1", "5000"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
      '<- cu.tail(e.stdout, 2) }}', lambda v: v == ["4999", "5000"], "free", ""),
 ]
@@ -298,6 +884,11 @@ SCENARIOS = [
 
 def scenarios(s, fx):
     types = {t for p in s.rt.providers.values() for t in p.resource_types}
+    os.makedirs(fx.path("g"), exist_ok=True)
+    for n in ("t.tar", "z.zip"):
+        shutil.copy(fx.path(n), fx.path("g/" + n))
+    shutil.copy(fx.path("tree/a.txt"), fx.path("g/a.txt"))
+    shutil.copy(fx.path("tree/bin.dat"), fx.path("g/bin.dat"))
     out = []
     for name, need, src, good, kind, note in SCENARIOS:
         if not set(need) <= types:
@@ -306,127 +897,68 @@ def scenarios(s, fx):
         code = src.format(d=fx.dir, url=fx.url, head=fx.head)
         try:
             v = s.run(code)
-            if name == "search everything":
-                ts = sorted({r["ref"].type for r in v})
-                out.append((name, "free" if len(ts) > 1 else "fail", "types: " + ", ".join(ts)))
-                continue
-            if good(v):
-                out.append((name, kind, note))
-            else:
-                out.append((name, "fail", "unexpected result " + lisse.show(v, limit=100)))
+            out.append((name, kind, note) if good(v) else (name, "fail", "unexpected result " + lisse.show(v, limit=160)))
         except Exception as ex:
             msg = f"{ex.code}: {ex.message}" if isinstance(ex, lisse.Fault) else f"{type(ex).__name__}: {ex}"
             out.append((name, "fail", msg[:200]))
     return out
 
 
-def check_expected(consumer, v, e):
-    """What a content consumer must give for a sample whose content is e (bytes): None if right, else why not."""
-    import hashlib
-    import zlib
-    text = e.decode("utf-8", "replace")
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    want = {
-        "cat": text, "head": lines[:2], "tail": lines[-2:],
-        "wc": {"lines": e.count(b"\n"), "words": len(text.split()), "chars": len(text), "bytes": len(e)},
-        "grep": [{"n": i + 1, "text": x} for i, x in enumerate(lines) if "e" in x],
-    }
-    if consumer == "hash":
-        good = {"sha256": hashlib.sha256(e).hexdigest(), "adler32": "%08x" % zlib.adler32(e)}
-        return None if v.get("digest") == good.get(v.get("algorithm")) else f"digest {v}"
-    if consumer in want and v != want[consumer]:
-        return f"{lisse.show(v, limit=80)} != {lisse.show(want[consumer], limit=80)}"
-    return None
-
-
-def classify(s, consumer, rtype, smp, caps):
-    src, needs, good = CONSUMERS[consumer]
-    slot = next((k for k in "cwxkq" if "{" + k + "}" in src), "r")
-    if consumer == "search":
-        if "Searchable" not in caps:
-            return ("n/a", "a provider's search is implemented on one type (its domain); not this one")
-        try:
-            v = s.run(src.format(q=smp.get("q", '"e"')))
-        except lisse.Fault as f:
-            return ("fail", f"{f.code}: {f.message}")
-        hits = [x for x in v if getattr(x.get("ref"), "type", None) == rtype]
-        return ("free", f"{len(hits)} hits") if hits else ("fail", "no hit of this type")
-    if slot == "c" and "c" not in smp and "r" in smp:
-        slot = "r"                              # du of a single thing; ls of a file (n/a, or the provider's say)
-    if not any(n in caps for n in needs):
-        why = NA.get((consumer, rtype))
-        if why:
-            return ("n/a", why)
-        return ("missing", f"doesn't implement {' or '.join(needs)}")
-    if slot not in smp:
-        return ("-", f"no sample ({slot})")
-    e = smp.get("e")
-    expr = src.replace("{" + next((k for k in "cwxkqr" if "{" + k + "}" in src), slot) + "}", smp[slot])
-    try:
-        v = s.run(expr)
-        ok = good(v)
-        if ok and e is not None and slot == "r":
-            bad = check_expected(consumer, v, e)
-            if bad:
-                return ("fail", f"wrong result: {bad}")
-        if ok:
-            return ("free", lisse.show(v, limit=60))
-        err = "unexpected result " + lisse.show(v, limit=60)
-    except lisse.Fault as f:
-        err = f"{f.code}: {f.message}"
-    except Exception as ex:                     # a protocol failure, a crash
-        err = f"{type(ex).__name__}: {ex}"
-    g = GLUE.get((consumer, rtype))
-    if g:
-        try:
-            v = s.run(g[0].format(**smp))
-            if good(v):
-                return ("glue", g[1])
-        except Exception:
-            pass
-    return ("fail", err[:200])
-
+# ------------------------------------------------------------------------------------------------- the matrix
 
 def compute(mock=False, verbose=False, bin_dir=None):
+    """Run every cell: (types [(namespace, type)], {(consumer, type): (class, reason)}, skipped providers,
+    scenarios)."""
     fx = Fixtures()
-    extra = []
     sys.path.insert(0, os.path.join(HERE, "tests"))
     import mock_provider
     extra = [mock_provider.make_kv] + ([mock_provider.make_mock] if mock else [])
     pargs = {"git": [fx.repo], "fs": [fx.path("tree")]}
     s = lsh.Session("allow-all", bin_dir=bin_dir, provider_args=pargs, extra=extra, out=io.StringIO(),
                     err=io.StringIO(), provider_stderr=subprocess.DEVNULL)
+    fx.stop_later = []
     try:
         setup_extra(s)
+        s.rt.providers["org.lisse.coreutils.kv"].store["greeting"] = GREETING
         smp = samples(fx, s)
         types = []
         for p in sorted(s.rt.providers.values(), key=lambda p: p.namespace):
             if p.namespace == "kv" and not mock:
                 continue
             for t in sorted(p.resource_types):
-                types.append((p.namespace, t))
+                if t not in NOT_RESOURCES:
+                    types.append((p.namespace, t))
+        all_types = [t for _, t in types] + ["KvKey"]
         cells = {}
         for ns, t in types:
             sm = smp.get(t, {})
-            r = sm.get("r") or sm.get("c")
-            try:
-                caps = s.run(f"cu.caps({r})") if r else []
-            except lisse.Fault:
-                caps = []
+            cx_caps = caps_of(s, sm.get("r") or sm.get("c"))
             for c in CONSUMERS:
-                cells[(c, t)] = classify(s, c, t, sm, caps)
+                cx = Cx(s, fx, t, sm, cx_caps, all_types)
+                cells[(c, t)] = classify(cx, c)
                 if verbose:
-                    print(f"{ns}:{t:10} {c:8} {cells[(c, t)][0]:5} {cells[(c, t)][1]}", file=sys.stderr)
+                    print(f"{ns}:{t:10} {c:11} {cells[(c, t)][0]:8} {cells[(c, t)][1][:150]}", file=sys.stderr)
         cross = scenarios(s, fx)
         if verbose:
             for row in cross:
                 print("across:", *row, file=sys.stderr)
         return types, cells, s.skipped, cross
     finally:
+        for e in getattr(fx, "stop_later", []):
+            with contextlib.suppress(Exception):
+                s.run(f"cu.stop({lisse.show(e)})")
         s.close()
         fx.close()
+
+
+CLASSES = ("free", "free*", "glue", "degraded", "missing", "n/a", "gap", "fail", "-")
+
+
+def totals(cells):
+    t = {}
+    for (k, _) in cells.values():
+        t[k] = t.get(k, 0) + 1
+    return t
 
 
 def table(types, cells, skipped, cross=()):
@@ -435,25 +967,33 @@ def table(types, cells, skipped, cross=()):
     rows = [head, sep]
     for c in CONSUMERS:
         rows.append(f"| {c} | " + " | ".join(cells[(c, t)][0] for _, t in types) + " |")
-    totals = {}
-    for (c, t), (k, _) in cells.items():
-        totals[k] = totals.get(k, 0) + 1
-    notes = [f"Totals: " + ", ".join(f"{k} {v}" for k, v in sorted(totals.items())) + "."]
-    fails = [(c, t, why) for (c, t), (k, why) in sorted(cells.items()) if k in ("fail", "gap", "glue")]
-    if fails:
-        notes.append("")
-        notes.append("Cells that aren't free or n/a:")
-        notes.append("")
-        for c, t, why in fails:
-            notes.append(f"- {c} × {t}: {cells[(c, t)][0]}: {why}".replace("|", "\\|"))
+    tot = totals(cells)
+    n = len(cells)
+    na = tot.get("n/a", 0)
+    works = tot.get("free", 0) + tot.get("free*", 0)
+    notes = [f"{n} cells ({len(CONSUMERS)} consumers x {len(types)} resource types; not counted: "
+             + "; ".join(f"{k}, {v}" for k, v in NOT_RESOURCES.items()) + "). "
+             + ", ".join(f"{k} {tot[k]}" for k in CLASSES if tot.get(k)) + ".",
+             f"Of the {n - na} cells that make sense (not n/a), {works} work with no glue "
+             f"({tot.get('free', 0)} free, {tot.get('free*', 0)} with a caveat); "
+             f"{tot.get('degraded', 0)} degraded, {tot.get('missing', 0)} missing in a provider, "
+             f"{tot.get('gap', 0)} gaps, {tot.get('fail', 0)} failures."]
+    groups = {}
+    for (c, t), (k, why) in cells.items():
+        if k not in ("free",):
+            groups.setdefault((k, why), []).append(f"{c} × {t}")
+    notes += ["", "Why each cell that isn't free is what it is (each reason is checked when the matrix runs):", "",
+              "| class | cells | reason |", "|---|---|---|"]
+    order = {k: i for i, k in enumerate(CLASSES)}
+    for (k, why), where in sorted(groups.items(), key=lambda x: (order.get(x[0][0], 99), x[0][1])):
+        notes.append(f"| {k} | {', '.join(where)} | {why.replace('|', '/')} |")
     if cross:
         notes += ["", "Across providers (one call, resources of several providers):", "",
                   "| scenario | result | note |", "|---|---|---|"]
         for name, kind, note in cross:
             notes.append(f"| {name} | {kind} | {note.replace('|', '/')} |")
     if skipped:
-        notes.append("")
-        notes.append("Providers skipped: " + ", ".join(f"{n} ({w})" for n, w in skipped) + ".")
+        notes += ["", "Providers skipped: " + ", ".join(f"{n} ({w})" for n, w in skipped) + "."]
     return "\n".join(rows + [""] + notes)
 
 

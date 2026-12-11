@@ -1,11 +1,19 @@
 //! One HTTP exchange to one pinned address: http:// over std's TcpStream (HTTP/1.1, written here), https:// by
 //! running curl (an argument array, no shell) with the address pinned by --resolve. Either way the answer is a
 //! status, headers and a body read incrementally.
+//!
+//! Every wait observes the host's cancel (`Cancel`, the connection's token: it says whether the request being
+//! served *then* is cancelled, so a stream's later read sees its own cancel): socket reads and writes wait in slices
+//! of POLL, curl's output is read through a channel, and the lookup and the connection run on a thread that is
+//! abandoned when the request is cancelled (it ends by its own bound). A cancelled request ends within ~POLL, so the
+//! host never has to stop the provider (cancel_grace, docs/PROTOCOL.md).
 
 use crate::url::Url;
+use lisse_provider::Cancel;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,6 +26,31 @@ const CURL_ERR_MAX: u64 = 8 << 10;
 const EOF_BEFORE_ANSWER: &str = "the server closed the connection before answering";
 pub const HEADERS_MAX: usize = 200;
 pub const UA: &str = "lisse-cu-http/0.1";
+/// How often a waiting read, write, lookup or connection looks at the host's cancel.
+pub const POLL: Duration = Duration::from_millis(20);
+/// The message of everything that stopped because the host cancelled the request.
+pub const CANCELLED: &str = "cancelled by the host";
+
+fn cancelled_io() -> io::Error {
+    io::Error::other(CANCELLED) // (not Interrupted: read_until and the Body iterator would retry it)
+}
+
+/// `f` run on a thread of its own while the request isn't cancelled: its result, or None when the host cancelled
+/// first (the thread is abandoned; `f` must be bounded on its own: a lookup, a connection with a timeout).
+pub fn unless_cancelled<T: Send + 'static>(cancel: &Cancel, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    loop {
+        match rx.recv_timeout(POLL) {
+            Ok(v) => return Some(v),
+            Err(mpsc::RecvTimeoutError::Timeout) if !cancel.is_cancelled() => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => return None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the waiting thread panicked"),
+        }
+    }
+}
 
 pub struct Config {
     /// the longest wait for any one read or write (and for the connection)
@@ -64,11 +97,12 @@ impl Method {
     }
 }
 
-pub fn exchange(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+pub fn exchange(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method, cancel: &Cancel)
+                -> Result<Response, String> {
     if url.scheme == "https" {
-        curl(cfg, url, addr, method)
+        curl(cfg, url, addr, method, cancel)
     } else {
-        plain(cfg, url, addr, method)
+        plain(cfg, url, addr, method, cancel)
     }
 }
 
@@ -83,53 +117,88 @@ pub fn clip(s: &str, max: usize) -> &str {
     &s[..i]
 }
 
-/// A connection read under two bounds: no read waits more than `idle` (--timeout), and nothing is read past
-/// `deadline` (--max-time, for the whole exchange). Every reader above it (heads, Content-Length, chunked, until
-/// close) is bounded by it, so a server dripping a byte a second can't hold the provider.
+/// How long the next slice of a wait may be: Err when the request is cancelled, the exchange is past `deadline`
+/// (--max-time) or nothing came for `idle` (--timeout) since `since`.
+fn slice(cancel: &Cancel, since: Instant, idle: Duration, deadline: Instant) -> io::Result<Duration> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_io());
+    }
+    let now = Instant::now();
+    let left = deadline.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the exchange took longer than --max-time"));
+    }
+    let idle_left = idle.saturating_sub(now - since);
+    if idle_left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "nothing came for --timeout"));
+    }
+    Ok(POLL.min(left).min(idle_left))
+}
+
+fn would_block(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+/// A connection read under three bounds: no read waits more than `idle` (--timeout), nothing is read past
+/// `deadline` (--max-time, for the whole exchange), and a read stops when the host cancels the request. Every
+/// reader above it (heads, Content-Length, chunked, until close) is bounded by it, so a server dripping a byte a
+/// second can't hold the provider, and a cancelled request ends at once.
 struct Timed {
     s: TcpStream,
     idle: Duration,
     deadline: Instant,
+    cancel: Cancel,
 }
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "the exchange took longer than --max-time"));
-        }
-        self.s.set_read_timeout(Some(self.idle.min(left)))?;
-        match (&self.s).read(buf) {
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                let why = if Instant::now() >= self.deadline {
-                    "the exchange took longer than --max-time"
-                } else {
-                    "nothing came for --timeout"
-                };
-                Err(io::Error::new(io::ErrorKind::TimedOut, why))
+        let since = Instant::now();
+        loop {
+            self.s.set_read_timeout(Some(slice(&self.cancel, since, self.idle, self.deadline)?))?;
+            match (&self.s).read(buf) {
+                Err(e) if would_block(&e) => continue,
+                r => return r,
             }
-            r => r,
         }
     }
 }
 
-fn connect(cfg: &Config, addr: SocketAddr) -> Result<TcpStream, String> {
-    let s = TcpStream::connect_timeout(&addr, cfg.timeout).map_err(|e| format!("connect {addr}: {e}"))?;
-    s.set_read_timeout(Some(cfg.timeout)).ok();
-    s.set_write_timeout(Some(cfg.timeout)).ok();
+/// All of `b` sent, under the same bounds as `Timed` (each write waits at most `idle`; cancel seen within POLL).
+fn send_all(s: &TcpStream, mut b: &[u8], idle: Duration, deadline: Instant, cancel: &Cancel) -> io::Result<()> {
+    let mut since = Instant::now();
+    while !b.is_empty() {
+        s.set_write_timeout(Some(slice(cancel, since, idle, deadline)?))?;
+        match (&*s).write(b) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                b = &b[n..];
+                since = Instant::now();
+            }
+            Err(e) if would_block(&e) || e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn connect(cfg: &Config, addr: SocketAddr, cancel: &Cancel) -> Result<TcpStream, String> {
+    let t = cfg.timeout;
+    let s = unless_cancelled(cancel, move || TcpStream::connect_timeout(&addr, t))
+        .ok_or(CANCELLED)?
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     Ok(s)
 }
 
-fn plain(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+fn plain(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method, cancel: &Cancel) -> Result<Response, String> {
     let deadline = Instant::now() + cfg.max_time;
-    let s = connect(cfg, addr)?;
+    let s = connect(cfg, addr, cancel)?;
     let range = method.range().map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
     let req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {UA}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n{range}Connection: close\r\n\r\n",
         method.name(), url.target, url.authority()
     );
-    (&s).write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
-    let mut r = BufReader::with_capacity(64 << 10, Timed { s, idle: cfg.timeout, deadline });
+    send_all(&s, req.as_bytes(), cfg.timeout, deadline, cancel).map_err(|e| format!("send: {e}"))?;
+    let mut r = BufReader::with_capacity(64 << 10, Timed { s, idle: cfg.timeout, deadline, cancel: cancel.clone() });
     let mut budget = HEAD_MAX; // shared by every head of the exchange: endless 1xx answers run out of it
     loop {
         let (status, reason, headers) = read_head(&mut r, &mut budget, deadline)?;
@@ -379,7 +448,62 @@ fn spawn_curl(cmd: &mut Command) -> Result<(Child, JoinHandle<String>), String> 
     Ok((child, err))
 }
 
-fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+/// curl's output, read on a thread of its own into a small channel, so that a read waits in slices and sees the
+/// host's cancel (a pipe has no read timeout in std). Dropped: the thread's next send fails and it ends (curl is
+/// killed by whoever holds it).
+struct Pumped {
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+    cancel: Cancel,
+}
+
+impl Pumped {
+    fn new(mut out: ChildStdout, cancel: Cancel) -> Pumped {
+        let (tx, rx) = mpsc::sync_channel(4);
+        std::thread::spawn(move || loop {
+            let mut b = vec![0u8; 64 << 10];
+            match out.read(&mut b) {
+                Ok(0) => return,
+                Ok(n) => {
+                    b.truncate(n);
+                    if tx.send(Ok(b)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        });
+        Pumped { rx, buf: vec![], pos: 0, cancel }
+    }
+}
+
+impl Read for Pumped {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.buf.len() {
+            match self.rx.recv_timeout(POLL) {
+                Ok(Ok(b)) => {
+                    self.buf = b;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) if self.cancel.is_cancelled() => return Err(cancelled_io()),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue, // (curl bounds its own waits: --max-time)
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.buf.len() - self.pos);
+        buf[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method, cancel: &Cancel) -> Result<Response, String> {
     let deadline = Instant::now() + cfg.max_time;
     let mut cmd = curl_command(cfg, url, addr);
     if matches!(method, Method::Head) {
@@ -392,7 +516,7 @@ fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Re
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, err) = spawn_curl(&mut cmd)?;
     let out = child.stdout.take().unwrap();
-    let mut r = BufReader::with_capacity(64 << 10, out);
+    let mut r = BufReader::with_capacity(64 << 10, Pumped::new(out, cancel.clone()));
     let mut budget = HEAD_MAX;
     let head = loop {
         match read_head(&mut r, &mut budget, deadline) {
@@ -404,9 +528,10 @@ fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Re
     let (status, reason, headers) = match head {
         Ok(h) => h,
         Err(e) => {
-            // Refused here while curl may still be sending (a head too big, then a body): curl is stopped and its
-            // output dropped before it is waited for (waiting first, with the pipe full, would never end). Only
-            // when curl itself ended the output (it failed: couldn't connect, TLS...) is its own message the news.
+            // Refused here while curl may still be sending (a head too big, then a body), or cancelled: curl is
+            // stopped and its output dropped before it is waited for (waiting first, with the pipe full, would never
+            // end). Only when curl itself ended the output (it failed: couldn't connect, TLS...) is its own message
+            // the news.
             drop(r);
             let ended_by_curl = e == EOF_BEFORE_ANSWER;
             if !ended_by_curl {
@@ -433,7 +558,7 @@ fn finish(child: &mut Child, err: Option<JoinHandle<String>>) -> Result<(), Stri
 }
 
 struct CurlBody {
-    r: BufReader<ChildStdout>,
+    r: BufReader<Pumped>,
     child: Option<Child>,
     err: Option<JoinHandle<String>>,
 }
@@ -465,28 +590,30 @@ impl Drop for CurlBody {
 /// A PUT whose body is written as the program writes it: chunked over http://, curl's stdin over https://. The
 /// answer is read once the body is complete (`finish`).
 pub enum Upload {
-    Plain { s: TcpStream, idle: Duration, deadline: Instant },
+    Plain { s: TcpStream, idle: Duration, deadline: Instant, cancel: Cancel },
     Curl {
         child: Child,
         stdin: Option<std::process::ChildStdin>,
         out: Option<JoinHandle<Vec<u8>>>,
         err: Option<JoinHandle<String>>,
+        cancel: Cancel,
     },
 }
 
 pub type Head = (u16, String, Vec<(String, String)>);
 
 impl Upload {
-    pub fn start(cfg: &Config, url: &Url, addr: SocketAddr) -> Result<Upload, String> {
+    pub fn start(cfg: &Config, url: &Url, addr: SocketAddr, cancel: &Cancel) -> Result<Upload, String> {
         let deadline = Instant::now() + cfg.max_time;
+        let cancel = cancel.clone();
         if url.scheme == "http" {
-            let s = connect(cfg, addr)?;
+            let s = connect(cfg, addr, &cancel)?;
             let req = format!(
                 "PUT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {UA}\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
                 url.target, url.authority()
             );
-            (&s).write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
-            return Ok(Upload::Plain { s, idle: cfg.timeout, deadline });
+            send_all(&s, req.as_bytes(), cfg.timeout, deadline, &cancel).map_err(|e| format!("send: {e}"))?;
+            return Ok(Upload::Plain { s, idle: cfg.timeout, deadline, cancel });
         }
         let mut cmd = curl_command(cfg, url, addr);
         cmd.args(["--upload-file", "-", "-H", "Expect:", "-H", "Content-Type: application/octet-stream"]);
@@ -502,7 +629,7 @@ impl Upload {
             let _ = io::copy(&mut stdout, &mut io::sink());
             b
         });
-        Ok(Upload::Curl { child, stdin, out: Some(out), err: Some(err) })
+        Ok(Upload::Curl { child, stdin, out: Some(out), err: Some(err), cancel })
     }
 
     pub fn write(&mut self, b: &[u8]) -> Result<(), String> {
@@ -510,12 +637,14 @@ impl Upload {
             return Ok(()); // (a chunk of 0 bytes would end the body)
         }
         match self {
-            Upload::Plain { s, .. } => {
+            Upload::Plain { s, idle, deadline, cancel } => {
                 let mut frame = format!("{:X}\r\n", b.len()).into_bytes();
                 frame.extend_from_slice(b);
                 frame.extend_from_slice(b"\r\n");
-                (&*s).write_all(&frame).map_err(|e| format!("sending the body: {e}"))
+                send_all(s, &frame, *idle, *deadline, cancel).map_err(|e| format!("sending the body: {e}"))
             }
+            // (a blocking pipe: a write waits while curl doesn't read, which curl bounds by --timeout through
+            // --speed-time; the host's cancel isn't seen meanwhile)
             Upload::Curl { stdin, .. } => {
                 stdin.as_mut().ok_or("closed")?.write_all(b).map_err(|e| format!("sending the body to curl: {e}"))
             }
@@ -525,9 +654,9 @@ impl Upload {
     /// The body is complete: the server's answer.
     pub fn finish(self) -> Result<Head, String> {
         match self {
-            Upload::Plain { s, idle, deadline } => {
-                (&s).write_all(b"0\r\n\r\n").map_err(|e| format!("sending the body: {e}"))?;
-                let mut r = BufReader::new(Timed { s, idle, deadline });
+            Upload::Plain { s, idle, deadline, cancel } => {
+                send_all(&s, b"0\r\n\r\n", idle, deadline, &cancel).map_err(|e| format!("sending the body: {e}"))?;
+                let mut r = BufReader::new(Timed { s, idle, deadline, cancel });
                 let mut budget = HEAD_MAX;
                 loop {
                     let h = read_head(&mut r, &mut budget, deadline)?;
@@ -536,9 +665,19 @@ impl Upload {
                     }
                 }
             }
-            Upload::Curl { mut child, stdin, mut out, err } => {
+            Upload::Curl { mut child, stdin, mut out, err, cancel } => {
                 drop(stdin); // the end of the body
-                let bytes = out.take().unwrap().join().unwrap_or_default();
+                let o = out.take().unwrap();
+                while !o.is_finished() {
+                    if cancel.is_cancelled() {
+                        let _ = child.kill(); // (its output ends: the thread draining it too)
+                        let _ = child.wait();
+                        let _ = o.join();
+                        return Err(CANCELLED.into());
+                    }
+                    std::thread::sleep(POLL);
+                }
+                let bytes = o.join().unwrap_or_default();
                 finish(&mut child, err)?;
                 let mut r = io::Cursor::new(bytes);
                 let mut budget = HEAD_MAX;

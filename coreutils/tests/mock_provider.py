@@ -74,8 +74,9 @@ def _canon_path(p):
 
 def make_mock(tree=None, log=None, chunk=CHUNK, rtype="MockFile", ns="mock", mounts=None):
     """The `mock` provider over `tree` (nested dicts of name -> bytes | dict). rtype/ns: to register a second one.
-    mounts: {path: (resource type, id)}: a directory entry whose reference is another provider's (kind "dir"), so a
-    walk crosses providers."""
+    mounts: {path: (resource type, id[, kind])}: a directory entry whose reference is another provider's (kind "dir",
+    or the kind given with `container: true`: a container that isn't a "dir", like a process), so a walk crosses
+    providers."""
     mounts = mounts or {}
     tree = tree if tree is not None else default_tree()
     log = log if log is not None else []
@@ -154,7 +155,7 @@ def make_mock(tree=None, log=None, chunk=CHUNK, rtype="MockFile", ns="mock", mou
                 "modified": lisse.values.Tagged("known", m) if m else lisse.values.Tagged("unknown", "the mock keeps no times"),
                 "name": of.ref.rsplit("/", 1)[-1] or "/"}
 
-    @p.effect(input=f"{{of: Ref<{rtype}>}}", output="List<{ref: Any, name: Str, kind: Str}>",
+    @p.effect(input=f"{{of: Ref<{rtype}>}}", output="List<{ref: Any, name: Str, kind: Str, container?: Bool}>",
               authorization={"action": "tree.read", "target": "of"})
     def list(ctx, of):
         log.append(("list", of.ref))
@@ -163,10 +164,11 @@ def make_mock(tree=None, log=None, chunk=CHUNK, rtype="MockFile", ns="mock", mou
             raise lisse.Fault("failed", f"{of.ref} is not a directory")
         base = of.ref.rstrip("/")
         out = [{"ref": R(base + "/" + k), "name": k, "kind": kind(v)} for k, v in sorted(n.items())]
-        for path, (t, i) in sorted(mounts.items()):
+        for path, (t, i, *k) in sorted(mounts.items()):
             head, _, name = path.rpartition("/")
             if (head or "/") == of.ref:
-                out.append({"ref": lisse.RefValue(t, i), "name": name, "kind": "dir"})
+                out.append({"ref": lisse.RefValue(t, i), "name": name, "kind": "dir"} if not k else
+                           {"ref": lisse.RefValue(t, i), "name": name, "kind": k[0], "container": True})
         return sorted(out, key=lambda e: e["name"])
 
     @p.effect(input=f"{{of: Ref<{rtype}>}}", output="Null", authorization={"action": "entry.remove", "target": "of"})
@@ -208,7 +210,30 @@ def make_mock(tree=None, log=None, chunk=CHUNK, rtype="MockFile", ns="mock", mou
             raise lisse.Fault("arg", f"unknown algorithm {algorithm}")
         return hashlib.new(algorithm, n).hexdigest()
 
+    def component(name):
+        if not name or name in (".", "..") or "/" in name:
+            raise lisse.Fault("arg", f"{name!r}: not a name")
+        return name
+
+    @p.effect(input=f"{{of: Ref<{rtype}>, name: Str}}", output="Any",
+              authorization={"action": "tree.read", "target": "of"})
+    def child(ctx, of, name):
+        return R(of.ref.rstrip("/") + "/" + component(name))
+
+    @p.effect(input=f"{{of: Ref<{rtype}>, name: Str}}", output="Any",
+              authorization={"action": "entry.create", "target": "of"})
+    def mkdir(ctx, of, name):
+        log.append(("mkdir", of.ref, name))
+        d = node(of.ref)
+        if not isinstance(d, dict):
+            raise lisse.Fault("failed", f"{of.ref} is not a directory")
+        if component(name) in d:
+            raise lisse.Fault("exists", f"{name} exists")
+        d[name] = {}
+        return R(of.ref.rstrip("/") + "/" + name)
+
     p.implements(rtype, "std.content:Readable", {"get": "get"})
+    p.implements(rtype, "cu.tree:Creatable", {"child": "child", "mkdir": "mkdir"})
     p.implements(rtype, "cu.content:Openable", {"open": "open"})
     p.implements(rtype, "cu.content:Writable", {"create": "create"})
     p.implements(rtype, "std.stream:Seekable", {"open_at": "open_at"})

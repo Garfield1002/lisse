@@ -258,7 +258,7 @@ class Output(Base):
         v = self.go('do Extension { j <- proc.exec({argv: ["sleep", "30"]}); t <- cu.tree(j.exec); '
                     'ks <- cu.ls(j.exec); s <- cu.stat(ks[0].ref); _ <- cu.stop(j.exec); '
                     '<- Extension.pure([t, ks[0].ref.type, s.name]) }')
-        self.assertEqual(v[0], ["process", "stderr", "stdout"])
+        self.assertEqual(v[0], ["process/", "stderr", "stdout"])     # a process is a container (consumers.md R2)
         self.assertEqual(v[1:], ["Process", "sleep"])
 
 

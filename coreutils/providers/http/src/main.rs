@@ -48,12 +48,19 @@ struct Opened {
     resp: Response,
 }
 
+fn cancelled() -> EffectError {
+    EffectError::new("cancelled", fetch::CANCELLED)
+}
+
 /// The addresses of u's host the policy allows connecting to, in the lookup's order (the lookup is done here,
-/// after the policy allowed the URL, never in the canonicalizer). None allowed: denied, and nothing was sent.
+/// after the policy allowed the URL, never in the canonicalizer; on a thread, so a cancel is seen while it waits).
+/// None allowed: denied, and nothing was sent.
 fn authorized_addresses(ctx: &mut Ctx, action: &str, u: &url::Url) -> Result<Vec<std::net::SocketAddr>, EffectError> {
     let mut refused = vec![];
     let mut ok = vec![];
-    for a in net::resolve(&u.host, u.port).map_err(fail)? {
+    let (host, port) = (u.host.clone(), u.port);
+    let found = fetch::unless_cancelled(&ctx.cancel_token(), move || net::resolve(&host, port)).ok_or_else(cancelled)?;
+    for a in found.map_err(fail)? {
         let t = net::addr_text(net::class_connect(a.ip()), a);
         if ctx.allows(action, "Address", &t) {
             ok.push(a);
@@ -76,8 +83,9 @@ fn exchange(cfg: &Config, ctx: &mut Ctx, action: &str, u: &url::Url, method: &Me
     let mut last = String::new();
     for addr in authorized_addresses(ctx, action, u)? {
         eprintln!("connect {addr} {}", u.text());
-        match fetch::exchange(cfg, u, addr, method) {
+        match fetch::exchange(cfg, u, addr, method, &ctx.cancel_token()) {
             Ok(r) => return Ok(r),
+            Err(_) if ctx.cancelled() => return Err(cancelled()),
             Err(e) if e.starts_with("connect ") => last = e,
             Err(e) => return Err(fail(e)),
         }
@@ -311,7 +319,7 @@ fn main() {
             let u = url::canon(args.get("of")?.ref_id()?).map_err(|e| EffectError::new("arg", &e))?;
             let addr = authorized_addresses(ctx, "content.write", &u)?[0];
             eprintln!("connect {addr} {}", u.text());
-            let up = fetch::Upload::start(&c, &u, addr).map_err(fail)?;
+            let up = fetch::Upload::start(&c, &u, addr, &ctx.cancel_token()).map_err(fail)?;
             Ok(Out::Writer(Box::new(Put { up, url: u.text() })))
         },
     );

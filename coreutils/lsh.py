@@ -6,6 +6,9 @@
     python3 coreutils/lsh.py --policy read-only -c '...' -c '...'
     echo 'cu.ls(ref("File", "/tmp"))' | python3 coreutils/lsh.py
 
+cu-proc is started with only a few safe variables of the host's environment (SAFE_ENV: PATH, HOME, LANG...), so
+what a policy hides from env.get can't reach a program through proc.exec; the other providers get it whole.
+
 It registers every provider binary built under coreutils/target/debug/cu-* (skipping missing or broken ones), loads
 lib/ (the module `cu` and the catalogue as `iface`), and evaluates each input as a Lisse program. A result that is an
 Extension is executed in the session's context, under the chosen policy:
@@ -49,6 +52,18 @@ ASK = 'r => if r.action == "search" || ends_with(r.action, ".read") then auth.al
 NEEDS_ARGS = {"git": "needs a repository: --arg git=REPO"}
 POLICIES = ("allow-all", "read-only", "ask", "ask-each")
 
+# The environment cu-proc is started with (and so what the programs it runs inherit): only these variables of the
+# host's, so a variable a policy hides from env.get can't reach a program through proc.exec (findings/env.md 2). A
+# program that needs more passes it in exec's `env`, where the policy sees it. Session(provider_env=...) overrides.
+SAFE_ENV = ("PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ", "USER", "LOGNAME",
+            "SHELL", "TMPDIR")
+RESTRICTED_ENV = {"proc"}
+
+
+def safe_env(environ=None):
+    environ = os.environ if environ is None else environ
+    return {k: environ[k] for k in SAFE_ENV if k in environ}
+
 
 def lib_loader(name):
     """The coreutils library as modules: `cu` (lib/cu.lis), `iface` (lib/interfaces.lis), and any other lib/NAME.lis
@@ -71,7 +86,8 @@ class Session:
     """A runtime with the providers registered, a context, and the bindings made by earlier lines."""
 
     def __init__(self, policy="allow-all", bin_dir=None, provider_args=None, extra=(), prefer=(),
-                 ask=None, out=None, err=None, show_limit=4000, quiet=False, provider_stderr=None):
+                 ask=None, out=None, err=None, show_limit=4000, quiet=False, provider_stderr=None,
+                 provider_env=None):
         self.bin_dir = bin_dir or os.path.join(HERE, "target", "debug")
         self.provider_args = provider_args or {}
         self.extra = list(extra)                 # in-process providers (factories), e.g. the mocks
@@ -80,6 +96,7 @@ class Session:
         self.out, self.err = out or sys.stdout, err or sys.stderr
         self.show_limit, self.quiet = show_limit, quiet
         self.provider_stderr = provider_stderr       # where the providers' stderr goes (None: this process's)
+        self.provider_env = dict(provider_env or {})   # provider name -> its environment (None: the host's, whole)
         self.values = {}
         self._answers = {}
         self.policy_name = policy
@@ -100,7 +117,9 @@ class Session:
                 continue
             argv = [path] + list(self.provider_args.get(name, []))
             try:
-                p = ProcessProvider(argv, stderr=self.provider_stderr)
+                env = self.provider_env[name] if name in self.provider_env else (
+                    safe_env() if name in RESTRICTED_ENV else None)
+                p = ProcessProvider(argv, stderr=self.provider_stderr, env=env)
             except Exception as ex:                 # a placeholder that crashes, a binary from another platform
                 self.skipped.append((name, f"{type(ex).__name__}: {ex}"))
                 continue

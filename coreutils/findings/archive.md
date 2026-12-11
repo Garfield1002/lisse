@@ -1,7 +1,7 @@
 # archive: findings
 
-Workstream: `providers/archive` (binary `cu-archive`), tests `tests/test_archive.py` (32 tests: 30 pass, 2 expected
-failures that pin open Lisse bugs). Std only: tar (ustar, GNU long names, pax `path`/`size`/`mtime`), tar.gz
+Workstream: `providers/archive` (binary `cu-archive`), tests `tests/test_archive.py` (36 tests, all pass; the 2 expected
+failures that pinned Lisse bugs pass since those were fixed). Std only: tar (ustar, GNU long names, pax `path`/`size`/`mtime`), tar.gz
 (gzip + a std-only streaming inflate, `src/inflate.rs`, ~300 lines, puff-style bit-by-bit Huffman decoding: 16 MB in
 0.7 s in a debug build) and zip (stored + deflate, CRC-32 checked).
 
@@ -71,15 +71,15 @@ Extension.flat_map(slurp(ref("Blob", "tgz")), b => archive.decode_list({data: b}
 then `lisse/sdk.py` fails serializing it: `failed: archive.decode_stream failed: TypeError: Object of type Closure
 is not JSON serializable` (`r.handle`: `... StreamHandle is not JSON serializable`). The provider never sees the call.
 
-**Bug (open, severe; lisse/sdk.py, owned by the fs workstream):** `ProcessProvider._call_locked` sets
+**Bug (fixed, by the fs workstream: fs.md 9; was severe; lisse/sdk.py):** `ProcessProvider._call_locked` sets
 `self._in_step = False` *before* `_exchange` serializes the message; `json.dumps` raises a `TypeError` (not a
 `Fault`), nothing was sent, but `_in_step` stays False. Every later request to that provider, from every context,
 fails with "out of step with the host", and every reference to its resource types is refused at canonicalization
 (so programs see `denied` everywhere). Any program can do this with any `Any`-typed argument and a stream or a
 function: a denial of service of a whole provider for all principals. Fix: encode the message before clearing
 `_in_step` (or catch non-Fault exceptions in `_send` before anything is written), and refuse non-encodable
-arguments with a `contract` fault. Pinned by `NotAFile.test_a_stream_argument_leaves_the_provider_usable`
-(expectedFailure).
+arguments with a `contract` fault. Pinned by `NotAFile.test_a_stream_argument_leaves_the_provider_usable` (was
+expectedFailure, now passes: the arguments are encoded first, an unsendable one is a `type` fault).
 
 What Lisse would need for real stream arguments (none of this exists):
 
@@ -147,12 +147,12 @@ natively: the bytes never become Lisse values. This is the best answer found, an
   execution; resources never do), which is what a private scratch archive would need. **Open**.
 * **A failed copy commits**: when the source fails mid-copy (a bomb's size lie, a damaged member), the host closes
   the writer instead of aborting it (docs/PROTOCOL.md, "Limits"), and close is the commit: a good `@s` is replaced
-  by the bytes copied before the failure (`test_a_failed_copy_does_not_replace_a_staged_archive`, expectedFailure).
-  **Open** (host core: abort open writers when an execution fails).
+  by the bytes copied before the failure (`test_a_failed_copy_does_not_replace_a_staged_archive`, was
+  expectedFailure). **Fixed** (host core, consumers.md C4: a writer still open at the execution's end is aborted).
 * `cu.cp` opens the source before it resolves and creates the destination: with the write denied, the source was
   still opened (nothing read) (`Policies.test_staging_needs_write`). Harmless here; for a source whose `open` has a
-  cost or a side effect (http, a process), the consumer should create the writer first. **Open** (lib/cu.lis,
-  consumers workstream).
+  cost or a side effect (http, a process), the consumer should create the writer first. **Fixed** (lib/cu.lis,
+  consumers.md C4: cu.cp creates the writer first; the test checks the source is never opened).
 
 ## Other findings
 
@@ -167,7 +167,7 @@ natively: the bytes never become Lisse values. This is the best answer found, an
 | A7 | canonicalization | Lexical only (cheap, pure, no file access), so a refused reference is indistinguishable from a deny (`Canonical.test_refused_references`). Existence is only learned after the policy allowed the call | helped |
 | A8 | fault codes | interfaces.lis says failures are `failed`/`not_found`; cu-fs answers `invalid` for "not a folder" (`cu.ls` on an archive File): consumers can't branch on one code | open (cross-workstream) |
 | A9 | limits | Lisse has no byte accounting: `max_effects` counts calls, so a program can read a 1 GiB member chunk by chunk; every bomb bound is the provider's own | open (host) |
-| A10 | protocol | One request at a time per provider, no cancel: indexing a large tar.gz (decompressing all of it) blocks every other archive call from every context | open (protocol) |
+| A10 | protocol | One request at a time per provider: indexing a large tar.gz (decompressing all of it) blocks every other archive call from every context. The protocol has `cancel` now (docs/PROTOCOL.md, "Asynchronous executions and cancellation"), but cu-archive doesn't watch `ctx.cancelled()`: a cancelled index runs to its end, and past the host's `cancel_grace` (5 s) the host stops cu-archive and every later archive call fails | open (provider: watch the cancel; multiplexing: protocol) |
 
 ## Review round (adversarial review, 2026-12-11)
 
@@ -185,5 +185,5 @@ Each fixed with a regression test that fails on the old code (verified on a copy
 
 Left open: a tar.gz member open still re-inflates from the start up to the member (bounded by TGZ_MAX: seconds per
 open for a member near the end of a 1 GiB stream); a seek index or a faster table-driven Huffman decoder would cut it.
-No ratio cap (zeros compress ~1000:1 legitimately). A10 (one request at a time) still makes any slow index block
-every other archive call.
+No ratio cap (zeros compress ~1000:1 legitimately). A10 (one request at a time, the cancel not watched) still makes
+any slow index block every other archive call.

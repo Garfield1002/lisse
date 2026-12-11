@@ -4,7 +4,7 @@
 wait({seconds}) waits, watching ctx.cancelled; stubborn({seconds}) waits and ignores a cancel; ticks({seconds}) is a
 reader whose every read waits (watching the cancel); search({query}) is a domain operation asking allows after a
 short wait; read_doc({of}) reads a Doc (a canonicalized type); shout(s) is a pure function; sink() a writer that logs
-what it commits or aborts (a write of "bad" fails)."""
+what it commits or aborts (a write of "bad" fails); slow_sink() a sink whose abort takes 1.5 s."""
 import os
 import sys
 import time
@@ -100,6 +100,17 @@ class Sink(Writer):
 @p.effect(output="Any", authorization={"action": "w"})
 def sink(ctx):
     return Sink()
+
+
+class SlowSink(Sink):
+    def abort(self):
+        time.sleep(1.5)
+        log.write("slow abort\n")
+
+
+@p.effect(output="Any", authorization={"action": "w"})
+def slow_sink(ctx):
+    return SlowSink()
 
 
 serve(p)

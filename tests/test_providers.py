@@ -487,16 +487,20 @@ class Async(unittest.TestCase):
 
     def test_callbacks_are_answered_by_the_policy(self):
         # allows/allows_each of an exchange run on the worker thread are answered by the context's policy on the
-        # event loop's thread, while a pure function of the same provider is called meanwhile (no deadlock)
+        # event loop's thread, while a pure function of the same provider is called meanwhile (no deadlock: the
+        # provider is busy, so the pure call fails at once rather than wait)
         import threading
         out = []
         t = threading.Thread(target=lambda: out.append(self.go(
-            'async.all([slow.search({query: "q"}), Extension.map(async.sleep(0.05), _ => slow.shout("a"))])')[0]),
+            'async.all([slow.search({query: "q"}), attempt(Extension.map(async.sleep(0.05), _ => slow.shout("a")))])')[0]),
             daemon=True)
         t.start()
         t.join(10)
         self.assertFalse(t.is_alive(), "deadlocked")
-        self.assertEqual(out, [[["a", "b"], "A"]])
+        self.assertEqual(out[0][0], ["a", "b"])
+        self.assertEqual((out[0][1].tag, out[0][1].value["code"]), ("err", "failed"))
+        self.assertIn("busy", out[0][1].value["message"])
+        self.assertEqual(self.go('Extension.pure(slow.shout("b"))')[0], "B")     # free again: it runs
         self.assertEqual(self.rt.execute(self.rt.run('slow.search({query: "q"})'), context=self.ctx), ["a", "b"])
 
     def test_a_policy_calling_the_provider_mid_callback_is_refused_not_deadlocked(self):
@@ -644,6 +648,250 @@ class Review3(unittest.TestCase):
         from lisse.sdk import _WireContext
         conn = types.SimpleNamespace(ask=lambda m: [True, False] if m["method"] == "allows_each" else None)
         self.assertEqual(_WireContext(conn, None).allows_each("read", "Doc", ["a", "b"]), [True, False])
+
+
+class AsyncReview(unittest.TestCase):
+    """The second review of asynchronous executions and cancellation (docs/PROTOCOL.md): regressions."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lisse-arev-")
+        self.log = os.path.join(self.tmp, "log")
+        open(self.log, "w").close()
+        self.provs = []
+        self.rt = lisse.Runtime()
+        self.ctx = None
+
+    def tearDown(self):
+        for p in self.provs:
+            p.close()
+        shutil.rmtree(self.tmp)
+
+    def start(self, ns="slow", **kw):
+        p = _provider("slowprov.py", self.log, ns, **kw)
+        self.provs.append(p)
+        self.rt.register(p)
+        return p
+
+    def context(self):
+        if self.ctx is None:
+            self.ctx = self.rt.create_context("agent", "auth.allow_all")
+        return self.ctx
+
+    async def timed(self, src):
+        import time
+        t = time.monotonic()
+        try:
+            v = await self.rt.execute_async(self.rt.run(src), context=self.context())
+        except Fault as f:
+            v = f
+        return v, time.monotonic() - t
+
+    def logged(self, line, wait=3.0):
+        import time
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            with open(self.log) as f:
+                got = f.read().splitlines()
+            if line in got:
+                return got
+            time.sleep(0.02)
+        return got
+
+    def test_1_a_pure_call_to_a_busy_provider_never_holds_the_event_loop(self):
+        import asyncio
+        self.start()
+        loc = lisse.extension.Provider("org.example.loc", namespace="loc")
+
+        @loc.effect(output="Bool", authorization={"action": "r"})
+        def check(ctx):       # canonicalizes a Doc of the busy provider, synchronously
+            return ctx.allows("content.read", ("Doc", "/a"))
+        self.rt.register(loc)
+
+        async def main():
+            return await asyncio.gather(
+                self.timed('do Extension { t <- async.spawn(attempt(async.timeout(slow.wait({seconds: 3}), 0.5))); '
+                           '_ <- async.sleep(0.1); p <- attempt(Extension.map(Extension.pure(0), _ => slow.shout("a"))); '
+                           'c <- loc.check({}); <- Extension.pure([p, c]) }'),
+                self.timed('attempt(async.timeout(async.sleep(10), 0.3))'))
+        (a, ta), (b, tb) = asyncio.run(main())
+        self.assertEqual(b.value["code"], "timeout")
+        self.assertLess(tb, 1.0)                    # an unrelated timer: it fired after 3 s (the loop was held)
+        self.assertEqual((a[0].tag, a[0].value["code"]), ("err", "failed"))
+        self.assertIn("busy", a[0].value["message"])
+        self.assertIs(a[1], False)                  # a canonicalization that can't be done is a refusal
+        self.assertLess(ta, 1.5)
+        v, _ = asyncio.run(self.timed('do Extension { _ <- slow.wait({seconds: 0}); '
+                                      '<- Extension.pure(slow.shout("b")) }'))
+        self.assertEqual(v, "B")                    # free again (and right after an answer): it runs
+        v, _ = asyncio.run(self.timed('do Extension { r <- slow.ticks({seconds: 0}); _ <- r.close(); '
+                                      '<- Extension.pure(slow.shout("c")) }'))
+        self.assertEqual(v, "C")                    # a closed reader's release was awaited: not busy with it
+
+    def test_2_python_serve_survives_an_answer_with_no_json_form(self):
+        import io
+        from lisse.sdk import serve
+        prov = lisse.extension.Provider("org.example.t", namespace="t")
+        prov.effect(output="Any", authorization={"action": "r"})(lambda ctx: {"a", "b"})
+        prov.effects["tags"] = prov.effects.pop("<lambda>")
+        prov.effect(output="Any", authorization={"action": "r"})(lambda ctx: "ok")
+        prov.effects["quick"] = prov.effects.pop("<lambda>")
+        inp = io.BytesIO(b'{"id":1,"method":"invoke","operation":"tags","args":{}}\n'
+                         b'{"id":2,"method":"invoke","operation":"quick","args":{}}\n')
+        out = io.BytesIO()
+        serve(prov, inp, out)
+        import json
+        got = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual([m["id"] for m in got], [1, 2])
+        self.assertEqual(got[0]["error"]["code"], "failed")
+        self.assertEqual(got[1]["result"], "ok")
+
+    def test_3_a_stale_cancel_never_uncancels_the_current_request(self):
+        import io
+        import json
+        import time
+        from lisse.sdk import serve
+        prov = lisse.extension.Provider("org.example.t", namespace="t")
+
+        def wait(ctx):
+            for _ in range(300):
+                if ctx.cancelled:
+                    raise Fault("cancelled", "stopped")
+                time.sleep(0.01)
+            return "not cancelled"
+        prov.effect(output="Any", authorization={"action": "r"})(wait)
+        inp = io.BytesIO(b'{"id":1,"method":"invoke","operation":"wait","args":{}}\n{"cancel":1}\n{"cancel":0}\n')
+        out = io.BytesIO()
+        t = time.monotonic()
+        serve(prov, inp, out)
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "cancelled")
+
+    def test_3_the_host_sends_cancels_in_order(self):
+        import asyncio
+        import time
+        slow = self.start()
+        sent, seen, send = [], [], slow._send
+
+        def slowly(msg, raw=None):           # the first cancel's write is slow: a later one must not overtake it
+            if isinstance(msg, dict) and "cancel" in msg:
+                seen.append(msg["cancel"])
+                if len(seen) == 1:
+                    time.sleep(0.3)
+                sent.append(msg["cancel"])
+            return send(msg, raw)
+        slow._send = slowly
+        v, _ = asyncio.run(self.timed('do Extension { a <- attempt(async.timeout(slow.stubborn({seconds: 0.1}), 0.02)); '
+                                      'b <- attempt(async.timeout(slow.stubborn({seconds: 0.4}), 0.2)); '
+                                      '<- Extension.pure([a, b]) }'))
+        self.assertEqual([x.value["code"] for x in v], ["timeout", "timeout"])
+        end = time.monotonic() + 3
+        while len(sent) < 2 and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(len(sent), 2)              # the second, cancelled while the first was being written
+        self.assertEqual(sent, sorted(sent))        # it was written first
+
+    def test_4_cancels_dont_cost_threads(self):
+        import asyncio
+        import threading
+        import time
+        self.start()
+        peak, stop = [0], []
+
+        def sample():
+            while not stop:
+                peak[0] = max(peak[0], threading.active_count())
+                time.sleep(0.005)
+        threading.Thread(target=sample, daemon=True).start()
+        src = ('letrec go = n => if n == 0 then Extension.pure(0) else do Extension { '
+               '_ <- attempt(async.timeout(slow.wait({seconds: 0.05}), 0.003)); <- go(n - 1) }; go(100)')
+        asyncio.run(self.timed(src))
+        stop.append(1)
+        self.assertLess(peak[0], 15)                # two threads a cancel, the timer living cancel_grace
+
+    def test_4_a_provider_stopped_after_the_grace_is_reaped(self):
+        import asyncio
+        import time
+        stub = self.start("stub", cancel_grace=0.2)
+        asyncio.run(self.timed('attempt(async.timeout(stub.stubborn({seconds: 5}), 0.05))'))
+        end = time.monotonic() + 3
+        while stub._broken is None and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.1)
+        self.assertIsNotNone(stub.proc.returncode)  # killed and waited for: no zombie
+
+    def test_5_a_copy_whose_source_close_fails_still_closes_the_writer(self):
+        import asyncio
+        self.start()
+        src = lisse.extension.Provider("org.example.src", namespace="src")
+
+        class R(lisse.extension.Reader):
+            def __init__(self):
+                self.items = ["x", "y"]
+
+            def read(self):
+                return self.items.pop(0) if self.items else lisse.extension.END
+
+            def close(self):
+                raise Fault("failed", "source close failed")
+        src.effect(output="Any", authorization={"action": "r"})(lambda ctx: R())
+        src.effects["open"] = src.effects.pop("<lambda>")
+        self.rt.register(src)
+        v, _ = asyncio.run(self.timed('do Extension { r <- src.open({}); w <- slow.sink({}); '
+                                      '<- attempt(stream.copy(r, w)) }'))
+        self.assertEqual((v.tag, v.value["message"]), ("err", "source close failed"))
+        self.assertIn("commit ['x', 'y']", self.logged("commit ['x', 'y']"))   # the close was sent (never dropped)
+
+    def test_5_a_synchronous_copy_whose_close_would_wait_aborts_the_writer(self):
+        ev = []
+
+        class W(lisse.extension.Writer):
+            def write(self, x):
+                ev.append(x)
+
+            async def close(self):
+                ev.append("commit")
+
+            def abort(self):
+                ev.append("abort")
+        class R(lisse.extension.Reader):
+            def __init__(self):
+                self.items = [1]
+
+            def read(self):
+                return self.items.pop(0) if self.items else lisse.extension.END
+
+            def close(self):
+                pass
+        prov = lisse.extension.Provider("org.example.a", namespace="a")
+        prov.effect(output="Any", authorization={"action": "w"})(lambda ctx: W())
+        prov.effects["sink"] = prov.effects.pop("<lambda>")
+        prov.effect(output="Any", authorization={"action": "r"})(lambda ctx: R())
+        prov.effects["source"] = prov.effects.pop("<lambda>")
+        self.rt.register(prov)
+        with self.assertRaises(Fault) as cm:
+            self.rt.execute(self.rt.run('do Extension { r <- a.source({}); w <- a.sink({}); <- stream.copy(r, w) }'),
+                            context=self.context())
+        self.assertEqual(cm.exception.code, "unsupported")
+        self.assertEqual(ev, [1, "abort"])          # it reported success, the writer neither committed nor aborted
+
+    def test_5_the_end_of_an_execution_never_holds_the_loop_on_a_slow_release(self):
+        import asyncio
+        import time
+        self.start()
+
+        async def timer():
+            t = time.monotonic()
+            await asyncio.sleep(0.3)
+            return time.monotonic() - t
+
+        async def main():
+            return await asyncio.gather(
+                self.timed('do Extension { w <- slow.slow_sink({}); _ <- w.write("x"); <- Extension.pure(1) }'),
+                timer())
+        (v, _), late = asyncio.run(main())
+        self.assertEqual(v, 1)
+        self.assertLess(late, 1.0)                  # the writer's abort (1.5 s) ran on the event loop's thread
+        self.assertIn("slow abort", self.logged("slow abort"))
 
 
 if __name__ == "__main__":

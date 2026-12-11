@@ -708,14 +708,17 @@ fn guard<T>(what: &str, f: impl FnOnce() -> Result<T, EffectError>) -> Result<T,
     }
 }
 
-/// Abandon a stream end: a writer aborted (never finished), a reader dropped.
+/// Abandon a stream end: a writer aborted (never finished), a reader dropped. Every drop of a stream end goes through
+/// here: a panic in its `abort` or its `Drop` is caught, never the end of the provider (with `panic = "abort"` no
+/// panic can be caught: such a provider isn't covered).
 fn release(s: Live) {
-    if let Live::Writer(w) = s {
-        let _ = guard("abort", || {
-            w.abort();
-            Ok(())
-        });
-    }
+    let _ = guard("release", || {
+        match s {
+            Live::Writer(w) => w.abort(),
+            other => drop(other),
+        }
+        Ok(())
+    });
 }
 
 /// One stream request: Ok(None) for a write/close/abort done, Ok(Some(item or end)) for a read.
@@ -727,12 +730,16 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
         "read" => match streams.get_mut(&sid) {
             Some(Live::Reader(r)) => match guard("read", || Ok(r.next())) {
                 Ok(None) => {
-                    streams.remove(&sid);
+                    if let Some(s) = streams.remove(&sid) {
+                        release(s);
+                    }
                     Ok(Some(None))
                 }
                 Ok(Some(Ok(x))) => Ok(Some(Some(x))),
                 Ok(Some(Err(e))) | Err(e) => {
-                    streams.remove(&sid);
+                    if let Some(s) = streams.remove(&sid) {
+                        release(s);
+                    }
                     Err(e)
                 }
             },
@@ -773,7 +780,11 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
             Some(Live::Failed(e)) => {
                 Err(EffectError::new(&e.code, &format!("not written: an earlier write failed: {}", e.message)))
             }
-            Some(Live::Reader(_)) | None => Ok(None),
+            Some(r @ Live::Reader(_)) => {
+                release(r);
+                Ok(None)
+            }
+            None => Ok(None),
         },
         _ => {
             // abort: abandon without finishing (a reader is just dropped)
@@ -877,7 +888,9 @@ fn read_input(mut input: Box<dyn BufRead + Send>, tx: Sender<Incoming>, cancelle
             if let Some(k) = msg.opt("cancel") {
                 let k = wire_id(k);
                 if k >= 0 {
-                    cancelled.store(k, Ordering::SeqCst);
+                    // the highest id cancelled: a stale cancel (of an earlier request, crossing its answer or sent
+                    // late) never un-cancels the current one
+                    cancelled.fetch_max(k, Ordering::SeqCst);
                 }
                 continue;
             }
@@ -1206,6 +1219,67 @@ mod tests {
         assert_eq!(code(&out[0]), "cancelled");
         assert_eq!(out[0].get("id").unwrap(), &Json::Num(1.0));
         assert_eq!(out[1].get("result").unwrap(), &Json::str("ok"));
+    }
+
+    #[test]
+    fn a_stale_cancel_never_uncancels_the_current_request() {
+        // cancel 1, then a cancel of an earlier request (crossing its answer, or sent late): 1 stays cancelled
+        let input = br#"{"id":1,"method":"invoke","operation":"wait","args":{}}
+{"cancel":1}
+{"cancel":0}
+{"id":2,"method":"invoke","operation":"quick","args":{}}
+"#;
+        let t = std::time::Instant::now();
+        let out = serve_lines(waiting_provider(), input);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the stale cancel undid the cancel");
+        assert_eq!(code(&out[0]), "cancelled");
+        assert_eq!(out[1].get("result").unwrap(), &Json::str("ok"));
+    }
+
+    /// A reader whose drop panics.
+    struct PanicOnDrop(u32);
+    impl Iterator for PanicOnDrop {
+        type Item = Item;
+        fn next(&mut self) -> Option<Item> {
+            if self.0 == 0 {
+                return None;
+            }
+            self.0 -= 1;
+            Some(Item::Value(Json::Num(1.0)))
+        }
+    }
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("boom in a drop")
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_readers_drop_is_not_the_end_of_the_provider() {
+        let mut p = Provider::new("t", "t", "1");
+        p.effect(Effect::new("src", "{}", "Any"), |_, _| Ok(Out::Stream(Box::new(PanicOnDrop(1)))));
+        p.effect(Effect::new("quick", "{}", "Any"), |_, _| Ok(Out::Value(Json::str("ok"))));
+        // read to its end, closed, aborted, and left open when the input ends: each drops the reader
+        let input = br#"{"id":1,"method":"invoke","operation":"src","args":{}}
+{"id":2,"method":"read","stream":1}
+{"id":3,"method":"read","stream":1}
+{"id":4,"method":"invoke","operation":"src","args":{}}
+{"id":5,"method":"close","stream":2}
+{"id":6,"method":"invoke","operation":"src","args":{}}
+{"id":7,"method":"abort","stream":3}
+{"id":8,"method":"invoke","operation":"src","args":{}}
+{"id":9,"method":"invoke","operation":"quick","args":{}}
+"#;
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve_lines(p, input)));
+        std::panic::set_hook(prev);
+        let out = out.expect("a reader's drop panicked out of serve");
+        assert_eq!(out.len(), 9, "{out:?}");
+        assert_eq!(out[2].get("end").unwrap(), &Json::Bool(true));
+        assert_eq!(out[4].get("result").unwrap(), &Json::Null);
+        assert_eq!(out[6].get("result").unwrap(), &Json::Null);
+        assert_eq!(out[8].get("result").unwrap(), &Json::str("ok"));
     }
 
     #[test]

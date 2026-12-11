@@ -235,8 +235,11 @@ class Consumers(Base):
 
     def test_grep_tree(self):
         hits = self.go(f'cu.grep_tree({C("HEAD")}, "needle")')
-        self.assertEqual(sorted(h["ref"].ref.split(":", 1)[1] for h in hits),
+        self.assertEqual(sorted(h["ref"].ref.split(":", 1)[1] for h in hits if not h.get("binary")),
                          ["docs/guide.md", "secret/keys.txt", "src/main.rs"])
+        # binary files (a NUL byte) aren't searched, and are said (consumers.md R7)
+        self.assertEqual(sorted(h["ref"].ref.split(":", 1)[1] for h in hits if h.get("binary")),
+                         ["archives/a.zip", "bin.dat"])
 
     def test_a_stream_closed_early_leaves_no_process(self):
         # the reader's git cat-file is killed and reaped when the reader is closed (not left blocked, then a zombie)

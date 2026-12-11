@@ -6,13 +6,20 @@ tests (`tests/test_consumers.py`, `tests/test_matrix.py`, `tests/mock_provider.p
 
 ## The answer: how much horizontal composability Lisse gives for free
 
-**A lot, for anything that fits the catalogue.** `cu.lis` is 249 lines (152 of code) and names no provider, namespace or
-resource type. Against the six real providers it gives **116 free cells, 0 glue, 0 gaps, 0 failures, 88 n/a** in the
-consumer × type matrix (FINDINGS.md, 12 types × 17 consumers; every content cell is checked against the sample's
-actual content, not just "returned something"). Cross-provider calls (cp git → fs, cp fs → http PUT, diff a zip
-member against an http URL, diff a process's stdout against an env var, grep over a commit's tree, one search over
-every provider) are free too. Three things needed glue, all of the same kind: **a resource that is two things at
-once** (an archive file is a File and a directory of Members; an archive on http is a Url and a directory).
+**A lot, for anything that fits the catalogue, but less than the first headline said.** `cu.lis` names no provider,
+namespace or resource type. The first matrix claimed 116 free cells, 0 glue, 0 gaps. A skeptical review (round 2,
+below) showed that most of its checks couldn't fail: cp never read the destination back, diff only compared a thing
+with itself, ls/tree/find passed on any list, du on anything (it wrapped its walk in `attempt`), rm/stop on `null`.
+Some "free" cells were wrong (du of a URL measured an HTML index page; tree of a process didn't descend; hash
+silently gave adler32 where sha256 was asked).
+
+The rebuilt matrix checks every cell against the fixture's truth (bytes read back, the real children and sizes, the
+thing gone or stopped afterwards, the expected search hit) and gives every non-free cell a reason that is itself
+checked. Against the six real providers: **220 cells (20 consumers x 11 resource types; http's Address is left out:
+not a resource). 76 are n/a. Of the 144 that make sense, 118 work with no glue (114 free, 4 free with a caveat),
+5 are degraded (hash: no sha256 without the provider), 21 are missing in a provider, 0 gaps, 0 failures.** The
+glue is in the cross-provider scenarios (3 of 20): a resource that is two things at once (an archive file is a File
+and a folder of Members; an archive on http is a Url and a folder).
 
 What made it free:
 
@@ -24,7 +31,7 @@ What made it free:
   best a type offers: `cat` falls back from Openable to Readable (env's Var worked before it had Openable); `tail`
   uses `std.stream:Seekable` + `cu.entry:Stat` when both exist and reads only a window at the end (proc's Output,
   fs's File, http's Url via Range), and reads everything otherwise; `hash` uses the provider's digest (`Hashable`)
-  where the bytes are, else computes Adler-32 in Lisse.
+  where the bytes are (and fails rather than give a weaker one: round 2).
 - **Children carry references, not paths.** A Listable entry's `ref` may be any provider's: `walk` (tree, find,
   du, grep_tree, rm -r) crosses providers with no code for it (tested with a mount between two mock providers;
   an Exec lists its Outputs, a Commit its Entries).
@@ -122,10 +129,10 @@ leaves an aborted writer, not an empty file (`test_a_failed_copy_leaves_the_dest
   for grep/find; fs's native grep and find are literal/glob for the same reason).
 - **No bitwise operations: no real hash in Lisse.** SHA-256/CRC need xor, and, rotations; emulating them with
   arithmetic is impractical. `cu.hash` uses the provider's digest (`cu.content:Hashable`, added to the catalogue:
-  fs, http implement it) and falls back to Adler-32 (sums mod 65521: arithmetic only) computed from the stream, at
-  ~55 KB/s. Fine as "glue": the interface is the honest answer (hash where the bytes are). **Open** if a pure
-  checksum matters (a `bytes.digest(b, alg)` native would be one line each side, but materializes; a streaming
-  digest needs host state).
+  fs, http implement it). Without it, `cu.hash` now fails (`no_implementation` naming Hashable) instead of falling
+  back silently to Adler-32 (round 2, R3); Adler-32 (sums mod 65521: arithmetic only) is computed in Lisse only when
+  asked for by name, at ~50 KB/s. 5 matrix cells are `degraded` because of this. **Open**: a streaming
+  `bytes.digest` native (or bitwise operations) would make hashing generic over any Openable; see FINDINGS.md.
 - **The interpreter's per-line cost.** `cu.wc` on 1 MB / 30k lines: 4.8 s; `grep` ~2× faster; `head` of a 1 MB
   single chunk 0.02 s after `fold_lines` was rewritten to cut lazily (it first cut every line of a chunk: 1.8 s).
   proc and http measured the same (~0.1–0.15 ms per line). **Open** (performance, not semantics).
@@ -149,9 +156,8 @@ leaves an aborted writer, not an empty file (`test_a_failed_copy_leaves_the_dest
   + "!")) else none`). It names Member and its id grammar: glue, local and explicit. The same for an archive on
   http: archive's staging (`cp` to `Member @x!`, then any consumer) or `archive.decode_open({data})` from Lisse.
   **Open** (Lisse has no per-reference dispatch; a provider could declare "these refs of type X are also Y").
-- **`kind` conflates "has content" and "has children"** (proc's finding 7): walk descends `kind == "dir"` only, so a
-  Process (children, no content: `other`) gives a flat tree. Descending whatever resolves Listable would make fs's
-  files and sockets errors. **Open (catalogue).**
+- **`kind` conflated "has content" and "has children"** (proc's finding 7). **Fixed in round 2 (R2):** a list entry
+  or stat record may say `container: Bool`.
 - **Conventions a type can't check.** Actions (`*.read`), kinds, sorted children, fault codes (`not_found` vs fs's
   `invalid`, archive A8), Known sizes: interfaces fix shapes (now checked, C3), not meanings. The read-only policy
   fails closed on an unknown action, which is the right default. A request carries the provider's action and
@@ -162,16 +168,140 @@ leaves an aborted writer, not an empty file (`test_a_failed_copy_leaves_the_dest
 ## What was built
 
 - `lib/interfaces.lis` — the catalogue as interface values (Readable, Openable, Writable, Stat, Listable,
-  Removable, Stoppable, Searchable, plus **Hashable**, added here: `digest({algorithm})`, sha256 at least), the
-  conventions (actions, kinds, chunks, faults), `all` for tables.
-- `lib/cu.lis` — `cat head tail wc grep hash adler32 cp stat ls ls_long find tree grep_tree du rm diff search stop
-  caps`, plus `open content fold_lines walk resolve_opt` for writing more.
+  Removable, Stoppable, Searchable, plus **Hashable** and **Creatable**, added here), the conventions (actions,
+  kinds and `container`, chunks, faults), `all` for tables.
+- `lib/cu.lis` — `cat head tail follow wc grep hash adler32 cp cp_r stat ls ls_long find tree grep_tree du rm diff
+  search stop caps`, plus `open content fold_lines walk is_container edits hunks resolve_opt` for writing more.
 - `lsh.py` — registers `target/debug/cu-*` (skips missing/broken, git needs `--arg git=REPO`), loads lib/, policies
   `allow-all`, `read-only`, `ask` (sudo per program, y/n), `ask-each` (y/n per distinct call); `-c`, stdin scripts,
   multi-line input, `let`/`<-` bindings, `:providers :caps :policy :help`, bounded `lisse.show`, Ctrl-C/EOF.
 - `matrix.py` — fixtures (files, tar, zip, git repo, http.server with PUT, processes via proc), every consumer ×
-  every declared type, classification free / glue / n/a / missing / fail / gap with content checks, cross-provider
+  every resource type, each cell checked against the fixture's truth and classified free / free* / glue / degraded /
+  missing / n/a / gap / fail; every non-free cell's reason in `OVERRIDES` with a check that it holds; cross-provider
   scenarios; `--write` puts it in FINDINGS.md between `<!-- matrix:start -->` markers.
-- Tests: `tests/test_consumers.py` (33: each consumer, crossing providers, policies with access logs, lsh end to
-  end, JS parity of cu.lis's pure parts), `tests/test_matrix.py` (6: mock matrix, content checks, writing, the real
+- Tests: `tests/test_consumers.py` (50: each consumer, crossing providers, policies with access logs, round 2's
+  regressions on mocks and on the real binaries, lsh end to end, JS parity of cu.lis's pure parts),
+  `tests/test_matrix.py` (13: mock matrix, the classifier refusing wrong results and stale reasons, writing, the real
   matrix with no fail/gap).
+
+## Review round 2 (a skeptical audit of the matrix, 2026-12-11)
+
+The auditor's evidence: the matrix's checks, probes of each "free" cell, and timings. Each item below has a
+regression test that fails on the code before it (checked: a worktree of 7695970 with the new test files copied in,
+its binaries built there: 29 of the new tests fail or error, the others are behaviour-keeping).
+
+### R1. The matrix overstated. Fixed
+
+What: content was checked for cat/head/tail/wc/grep/hash only; cp returned "an int" (the destination was never read),
+diff compared r with r, stat needed `"kind" in v`, ls/tree/find any list (empty passed), du `"bytes" in v` (always:
+du wrapped its walk in `attempt`), rm/stop `null`, search one hit of the type. `search` was hard-coded n/a where the
+provider had no Searchable on that type, though git's search returns Entries. Address (not a resource) padded the
+denominator with 17 n/a.
+
+Fix (`matrix.py`): every cell runs against a sample with known truth: the bytes of a cp destination read back (from
+disk, from the http server's directory, through env, through `cat`'s stdout), diff against a copy with its first
+line changed (the lines and one hunk checked), stat's kind/size/name, ls/tree/find/du against the fixture's real
+children and sizes, rm and stop checked afterwards (the file gone, `not_found`, the job's status `exited` by TERM,
+the pid gone or a zombie), search by the expected reference. Classes: free, free* (a caveat), glue, degraded,
+missing, n/a, gap, fail. Every non-free cell is in `OVERRIDES` with a reason and a check of it (`lacks(...)`,
+`faulted(code, text)`, "no size", "nothing under it is a file", "adler32 only"); a reason that stops holding, or a
+missing interface without a reason, is `fail`. Non-resources (`NOT_RESOURCES`) are left out. Tests:
+`test_matrix.Classify` (a wrong result, a destination not read back, a thing not gone, a stale or absent reason all
+fail; on the old matrix those cells were free), `RealMatrix.test_the_auditors_cells`.
+
+### R2. "Has children" was a kind. Fixed (catalogue + proc)
+
+Decision: a list entry or stat record may carry `container: Bool`; without it a container is kind "dir"
+(`cu.is_container`). Kind keeps saying what the content is. Walks (tree, find, du, grep_tree, rm -r, cp_r) descend
+containers. Chosen over "descend whatever resolves Listable" because fs's File type is Listable for every file (one
+type, one implementation): resolving says nothing about one reference. `interfaces.lis`'s Listable shape now allows
+`container?` and extra fields.
+
+proc (provider change): a Process's stat and its entries as a child (of a Process, of an Exec) say `container: true`
+(kind stays "other"): `cu.tree(process)` is pstree. The process table's entries say `container: false`: the table
+already lists every process once, and walking it would list each again under its parent (and list every process's
+children: O(P²) reads of /proc). Tests: `test_a_container_that_isnt_a_dir_is_walked` (mock),
+`RealProviders.test_a_process_tree_is_walked`.
+
+### R3. hash silently degraded. Fixed
+
+`cu.hash(r)` asked for sha256 and, without Hashable, returned `{algorithm: "adler32", ...}`; the matrix accepted any
+algorithm. Decision: the consumer **requires** the algorithm asked for. sha256 (or anything but adler32) comes only
+from the provider's Hashable (an unknown algorithm is the provider's `arg` fault); without Hashable, `cu.hash` fails
+`no_implementation` naming `cu.content:Hashable` (re-resolving to raise it: Lisse code can't raise a fault).
+`cu.hash(r, "adler32")` is computed in Lisse, always, also where the provider could hash. The matrix calls those cells
+`degraded` and checks that adler32-on-request gives zlib's value. Tests: `test_hash_never_gives_a_weaker_digest_than_asked`,
+`test_hash_where_the_bytes_are_or_in_lisse`, `test_expected_content_is_checked`.
+
+### R4. du measured the wrong thing. Fixed
+
+`du` walked inside `attempt` and, on any failure (no Listable, refused, not found), measured `r` itself: du of an
+http "folder" URL gave the HTML index page's size, du of a process `{bytes: 0, files: 1, unknown: 1}`. Now du stats
+`r` first (a fault if it can't), walks only a container, and counts containers it couldn't list as `unknown`. A URL
+has no folders: `du × Url` is free* ("the one resource's size; a URL ending in / is a page"). `du × Process/Processes`
+is n/a (no sizes; nothing under them is a file). Test: `test_du_is_honest`.
+
+### R5. No recursive copy. Fixed (catalogue + fs + mock)
+
+Nothing could make a child reference without knowing the destination's id grammar, nor make a folder. Added
+`cu.tree:Creatable` (`interfaces.lis`): `child({of, name}) -> Ref` (the reference a child would have; nothing is
+created) and `mkdir({of, name}) -> Ref`. fs implements it (`child`, `mkdir_in`; a name is one component: no `/`, not
+`.`/`..`; `mkdir_in` is decided twice, `entry.create` on the folder (the request) and on the new folder's own path
+(`ctx.allows`), so a path rule about the new folder still applies). `cu.cp_r(src, into, name?)` copies a file or a
+container tree, across providers, using list entries for children (no stat each), skipping non-files (links,
+processes: listed in `skipped`), and never re-copying a container it made (copying a tree into itself through a
+mount ends). Archive staging doesn't implement Creatable: a staged archive is written whole, it can't take members
+one by one (recorded as `missing`). Tests: `test_cp_r_copies_a_tree_across_providers`, `test_cp_r_into_itself_ends`,
+`test_cp_r_under_read_only_creates_nothing`, `RealProviders.test_fs_creatable_and_cp_r`,
+`test_mkdir_in_asks_about_the_new_folder_itself`; scenarios "cp -r a commit's tree / a tar's folder into an fs folder".
+
+### R6. rm -r of a finished Exec failed. Fixed (proc)
+
+An Exec's children are its Outputs (and its process while running); Output wasn't Removable, so `cu.rm(exec, true)`
+failed on the first child. proc now implements Removable for Output (`out_remove`): only once its job has ended and
+the output is closed; its bytes are freed, and opening, reading, stat-ing it is `not_found` after (a reader already
+open gets `not_found` at its next read, never a short stream that looks complete); an Exec lists only the outputs
+left. Chosen over "rm -r skips what isn't Removable", which would make rm -r report success while things remain.
+Test: `RealProviders.test_rm_r_of_an_ended_job_and_its_outputs`, scenario "rm -r a finished exec".
+
+### R7. grep searched binary bytes. Fixed
+
+`grep_tree` over an fs folder holding archives grepped raw tar bytes. Now a content with a NUL byte is binary (what
+grep calls it): `cu.grep` stops reading at the first chunk with a NUL and gives one entry
+`{n: 0, text: "", binary: true}` instead of its lines; `grep_tree` passes it on with the ref, so a binary file is
+said, not hidden. `fold_lines` gives each line `binary` (a NUL read so far, one native `bytes.find` per chunk). Tests:
+`test_grep_says_binary`, `test_grep_tree_crosses_providers`, `RealProviders.test_grep_tree_says_which_files_are_binary`.
+
+### R8. No tail -f. Fixed
+
+proc's Output implements `std.stream:Retained`; nothing consumed it. `cu.follow(r, {from?: "end" | "start", lines?})`
+reads a following `tail`, cuts lines across items, records `#gap`s (data dropped before it was read) instead of
+skipping them, and ends when the stream ends or after `lines` lines. Tests: `test_follow` (a Retained mock with a gap),
+`RealProviders.test_follow_a_running_program`.
+
+### R9. diff was quadratic. Fixed
+
+`lcs_rows` built the full LCS table: 1000 lines 30 s, 3000 lines 284 s (one change). Replaced by Myers' O(ND)
+algorithm in linear space (the middle snake, recursively; common prefix and suffix cut first), in plain Lisse: each
+round of furthest-reaching paths is a list built by `map`, so no mutable arrays are needed; diagonals are bounded to
+the grid so off-grid paths never fake an overlap. `diff` now also gives `hunks` (unified-diff style, 3 lines of
+context). The edit script is checked minimal against an LCS on 150 random pairs, and valid (both sides rebuilt).
+Measured: see FINDINGS.md "Performance". Test: `test_diff_is_minimal_and_fast`; JS parity covers `edits`/`hunks`.
+
+### R10. A hidden variable reached programs through cu-proc. Fixed (lsh)
+
+`ProcessProvider(argv, env=...)` exists now (fs.md 10). lsh starts cu-proc with only `SAFE_ENV` (PATH, HOME, LANG,
+LANGUAGE, LC_ALL, LC_CTYPE, LC_MESSAGES, TERM, TZ, USER, LOGNAME, SHELL, TMPDIR) of the host's environment, so a
+policy that hides a variable from `env.get` isn't bypassed by `proc.exec printenv`; a program that needs more passes
+it in exec's `env`, where the policy sees it. cu-env still gets the whole environment (it serves it, under the
+policy). `Session(provider_env=...)` overrides per provider. Test: `RealProviders.test_proc_children_get_a_restricted_environment`
+(closes env.md finding 2 for lsh; any other host still has to pass `env`).
+
+### Still open after round 2
+
+- Catalogue cells marked `missing` (21): git and archive are read-only (cp to, rm, cp -r into), http has no DELETE
+  and no Creatable, a commit's message isn't content, fs doesn't implement Retained (follow a growing file), proc
+  doesn't search its jobs. Each is a provider's choice, not a Lisse limit.
+- `cp to × Exec` writes stdin (proc finding 3): free*, the shape fits and the meaning doesn't.
+- cp to / rm on a Var change cu-env's copy only (env finding 1): free*.
+

@@ -486,8 +486,7 @@ class NotAFile(Base):
         self.assertEqual(self.go(f'cu.cat({self.m("t.zip", "stored.txt")})'), "kept as is\n")
 
     def test_a_failed_copy_does_not_replace_a_staged_archive(self):
-        # OPEN (docs/PROTOCOL.md, "Limits"): when stream.copy's source fails, the host closes the writer rather than
-        # aborting it, and close is the commit: the good @s is replaced by the bytes copied before the failure
+        # when stream.copy's source fails, the host aborts the writer (close would commit): the good @s stays
         self.go('cu.cp(ref("Blob", "zip"), ref("Member", "@s!"))')
         self.fault(f'cu.cp({self.m("liar.zip", "liar.bin")}, ref("Member", "@s!"))')
         self.assertIn("docs", [k["name"] for k in self.go('cu.ls(ref("Member", "@s!"))')])

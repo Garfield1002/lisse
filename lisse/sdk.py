@@ -40,6 +40,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 from .values import Fault, Tagged
 from .extension import Provider, Reader, Writer, END, Bytes, ASYNC_EXECUTION
@@ -181,9 +182,11 @@ class ProcessProvider(Provider):
     """A provider running as a process: described by its `describe` answer, its operations forwarded over the
     protocol. Trusted like any installed provider (the administrator chose to run it).
 
-    Under `execute_async`, invocations and stream requests run on a worker thread (the event loop, its timers and
-    other tasks keep going), one at a time and in order; a task cancelled while waiting sends the provider `cancel`.
-    Pure functions and canonicalization stay synchronous (they are meant to be quick)."""
+    Under `execute_async`, invocations, stream requests and the canonicalization of an invocation's targets run on a
+    worker thread (the event loop, its timers and other tasks keep going), one at a time and in order; a task
+    cancelled while waiting sends the provider `cancel`. Pure functions (and a canonicalization asked synchronously,
+    by `EffectContext.allows`) stay synchronous: they run on the event loop's thread if the provider is free, and
+    fail `failed` ("busy") rather than wait for it."""
 
     def __init__(self, argv, stderr=None, env=None, cancel_grace=5.0):
         """argv: the provider's command line (an argument array, never a shell string). stderr: where its stderr
@@ -210,6 +213,14 @@ class ProcessProvider(Provider):
         self._broken = None                 # why the provider was stopped (it ignored a cancel)
         self._jobs = queue.SimpleQueue()
         self._worker = None
+        self._pending = 0                   # jobs submitted to the worker and not finished (under _CV)
+        # cancels: sent in order by one sender thread, overdue answers watched by one watchdog thread (both started
+        # at the first cancel, ended by close)
+        self._wd = threading.Condition()
+        self._cancels = collections.deque()     # (job, rid) to send, in the order they were cancelled
+        self._deadlines = collections.deque()   # (when, job, rid): a cancelled request must be answered by `when`
+        self._watchers = None
+        self._closed = False
         self.next_id = 0
         self.cancellable = False
         try:
@@ -305,6 +316,24 @@ class ProcessProvider(Provider):
                         break
                     _CV.wait()
             mail.run()          # a callback for this thread (whose event loop is waiting here): answer it meanwhile
+
+    def _call_now(self, msg):
+        """A pure function's or a synchronous canonicalization's exchange, on the calling thread. Under execute_async
+        this thread runs an event loop: it never waits for a busy connection (a request of an asynchronous execution
+        running or queued, another thread's): the call fails `failed` at once instead of holding the loop (its
+        timers, its other tasks, the cancel of the request it would wait for) for as long as that request takes."""
+        if not ASYNC_EXECUTION.get():
+            return self._call(msg, None)
+        self._guard()
+        with _CV:
+            if self._holder is not None or self._pending:
+                raise Fault("failed", f"provider {self._name()} is busy with another request (under execute_async "
+                            "a pure function or a synchronous canonicalization never waits for it)")
+            self._holder = threading.get_ident()
+        try:
+            return self._call_locked(msg, lambda m: self._answer(m, None))
+        finally:
+            self._release_conn()
 
     def _try_acquire(self):
         with _CV:
@@ -454,6 +483,7 @@ class ProcessProvider(Provider):
                 self._worker = threading.Thread(target=self._work, name=f"lisse-provider {self._name()}",
                                                 daemon=True)
                 self._worker.start()
+            self._pending += 1
         self._jobs.put(job)
 
     def _work(self):
@@ -464,6 +494,7 @@ class ProcessProvider(Provider):
             with _CV:
                 if job.cancelled:
                     job.state = "done"
+                    self._pending -= 1
                     continue
                 job.state = "running"
             try:
@@ -475,6 +506,7 @@ class ProcessProvider(Provider):
             with _CV:
                 job.state, job.outcome = "done", outcome
                 late = job.cancelled
+                self._pending -= 1          # before the answer is delivered: the task it wakes sees the provider free
             if late:
                 self._discard(job, outcome)
             elif job.fut is not None:
@@ -538,32 +570,69 @@ class ProcessProvider(Provider):
             return                              # not sent: never will be (the worker checks under _CV)
         if job.end is not None:                 # a stream with a cancelled request: abandoned from now on
             job.end.gone = "abandoned: a request on it was cancelled"
-        if self.cancellable:
-            # from another thread: the pipe may be full while the worker writes a large frame
-            threading.Thread(target=self._send_cancel, args=(rid,), daemon=True).start()
-        if self.cancel_grace is not None:
-            t = threading.Timer(self.cancel_grace, self._overdue, (job, rid))
-            t.daemon = True
-            t.start()
-
-    def _send_cancel(self, rid):
-        try:
-            self._send({"cancel": rid})
-        except Fault:
-            pass
-
-    def _overdue(self, job, rid):
-        with _CV:
-            if job.answered or job.rid != rid:
+        if not self.cancellable and self.cancel_grace is None:
+            return
+        with self._wd:
+            if self._closed:
                 return
-        self._stop(f"it didn't answer request {rid} within {self.cancel_grace} s of being cancelled")
+            if self._watchers is None:
+                # one sender (cancels written in the order they were made, never racing each other) and one watchdog
+                # per provider. Two threads: the sender can be stuck behind a full pipe (the worker writing a large
+                # frame to a provider that doesn't read), and the watchdog must still stop that provider.
+                self._watchers = [threading.Thread(target=f, name=f"lisse-provider {self._name()} {what}", daemon=True)
+                                  for f, what in ((self._cancel_sender, "cancels"), (self._watchdog, "watchdog"))]
+                for t in self._watchers:
+                    t.start()
+            if self.cancellable:
+                self._cancels.append((job, rid))
+            if self.cancel_grace is not None:
+                self._deadlines.append((time.monotonic() + self.cancel_grace, job, rid))
+            self._wd.notify_all()
+
+    def _cancel_sender(self):
+        while True:
+            with self._wd:
+                while not self._cancels and not self._closed:
+                    self._wd.wait()
+                if self._closed:
+                    return
+                job, rid = self._cancels.popleft()
+            with _CV:
+                stale = job.answered            # answered meanwhile: nothing to cancel
+            if not stale:
+                try:
+                    self._send({"cancel": rid})
+                except Fault:
+                    pass
+
+    def _watchdog(self):
+        while True:
+            with self._wd:
+                while not self._deadlines and not self._closed:
+                    self._wd.wait()
+                if self._closed:
+                    return
+                when, job, rid = self._deadlines[0]
+                with _CV:
+                    answered = job.answered
+                left = when - time.monotonic()
+                if not answered and left > 0:
+                    self._wd.wait(left)
+                    continue
+                self._deadlines.popleft()
+            if not answered:
+                self._stop(f"it didn't answer request {rid} within {self.cancel_grace} s of being cancelled")
 
     def _stop(self, reason):
-        """Give the connection up: the process is killed, every later request fails."""
+        """Give the connection up: the process is killed (and reaped), every later request fails."""
         self._broken = reason
         try:
             self.proc.kill()
         except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             pass
 
     def _after_cancel(self, job, r):
@@ -597,15 +666,24 @@ class ProcessProvider(Provider):
             pass
 
     def _release(self, msg):
-        """Close a reader or abort a writer (nothing to wait for): now if the connection is free and this isn't an
-        event loop's turn, else queued for the worker (after what is running)."""
-        if not ASYNC_EXECUTION.get() and self._try_acquire():
+        """Close a reader or abort a writer (nothing to wait for): now if the connection is free and this thread runs
+        no event loop, else queued for the worker (after what is running): a provider slow to close never holds an
+        event loop (the end of execute_async releases its streams with ASYNC_EXECUTION unset)."""
+        if not ASYNC_EXECUTION.get() and not _on_loop() and self._try_acquire():
             try:
                 self._release_now(msg)
             finally:
                 self._release_conn()
+        elif ASYNC_EXECUTION.get() and _on_loop():
+            # queued now (it runs whether or not anyone waits), and a future the program awaits: a later pure call
+            # finds the provider free, not busy with the release
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._submit(_Job(msg, loop=loop, fut=fut))
+            return fut
         else:
             self._submit(_Job(msg))
+        return None
 
     # operations ------------------------------------------------------------------------------------------------
     def _effect_handler(self, name):
@@ -625,8 +703,8 @@ class ProcessProvider(Provider):
 
     def _pure_handler(self, name):
         def handler(**args):
-            kind, v = self._call({"method": "invoke", "operation": name, "args": to_wire(args), "principal": None},
-                                 None)
+            kind, v = self._call_now({"method": "invoke", "operation": name, "args": to_wire(args),
+                                      "principal": None})
             return from_wire(v)
         return handler
 
@@ -637,7 +715,7 @@ class ProcessProvider(Provider):
             return r[1]
 
         def canon(ref):
-            return then(self._call({"method": "canonicalize", "type": rtype, "ref": ref}, None))
+            return then(self._call_now({"method": "canonicalize", "type": rtype, "ref": ref}))
 
         async def acanon(ref):
             """canon, off the event loop (the runtime awaits it before deciding a request in execute_async)."""
@@ -647,6 +725,9 @@ class ProcessProvider(Provider):
         return canon
 
     def close(self):
+        with self._wd:
+            self._closed = True
+            self._wd.notify_all()
         try:
             self.proc.stdin.close()
         except OSError:
@@ -691,7 +772,8 @@ class _RemoteReader(_RemoteEnd, Reader):
     def close(self):
         if not self.gone:                       # (releasing a reader can't lose anything: never waited for)
             self.gone = "closed"
-            self.p._release({"method": "close", "stream": self.sid})
+            return self.p._release({"method": "close", "stream": self.sid})
+        return None
 
 
 class _RemoteWriter(_RemoteEnd, Writer):
@@ -713,11 +795,21 @@ class _RemoteWriter(_RemoteEnd, Writer):
         """Abandon the stream: the provider discards what was written (never commits it)."""
         if not self.gone:
             self.gone = "aborted"
-            self.p._release({"method": "abort", "stream": self.sid})
+            return self.p._release({"method": "abort", "stream": self.sid})
+        return None
 
 
 def _none(_):
     return None
+
+
+def _on_loop():
+    """Does this thread run an event loop now?"""
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 ALLOWS_EACH_MAX = 100000   # resources one allows_each callback may ask about (more: refused, all false)
@@ -764,7 +856,7 @@ class _Conn:
     def __init__(self, inp, out):
         self.inp, self.out, self.calls = inp, out, 0
         self.serving = None             # the id of the request being served
-        self.cancelled = None           # the id of the last request the host cancelled
+        self.cancelled = None           # the highest request id the host cancelled
         self.queue = queue.SimpleQueue()
         threading.Thread(target=self._read, name="lisse-serve-reader", daemon=True).start()
 
@@ -786,8 +878,11 @@ class _Conn:
                     self.queue.put(("unreadable", None))     # answered (id null): the host sees it is out of step
                     continue
                 if "cancel" in m and "method" not in m and "reply" not in m:
-                    if type(m["cancel"]) is int:
-                        self.cancelled = m["cancel"]
+                    k = m["cancel"]
+                    if type(k) is int:
+                        # the highest id cancelled: a stale cancel (of an earlier request, crossing its answer or
+                        # sent late) never un-cancels the current one
+                        self.cancelled = k if self.cancelled is None else max(self.cancelled, k)
                     continue
                 frame = None
                 if m.get("method") == "write" and "bytes" in m:
@@ -811,7 +906,10 @@ class _Conn:
         return item
 
     def send(self, msg, raw=None):
-        self.out.write(json.dumps(msg, ensure_ascii=False).encode() + b"\n")
+        self.send_line(_reply_line(msg), raw)
+
+    def send_line(self, line, raw=None):
+        self.out.write(line)
         if raw is not None:
             self.out.write(raw)
         self.out.flush()
@@ -825,6 +923,10 @@ class _Conn:
             return None
         m = item[0]
         return m.get("result") if m.get("reply") == k else None
+
+
+def _reply_line(msg):
+    return json.dumps(msg, ensure_ascii=False).encode() + b"\n"
 
 
 def _read_frame(inp, k):
@@ -891,7 +993,13 @@ def serve(provider, inp=None, out=None):
                     _release_end(streams.pop(sid))
             reply, raw = {"id": rid, "error": {"code": "cancelled", "message": "cancelled by the host"}}, None
         conn.serving = None
-        conn.send(reply, raw)
+        try:
+            line = _reply_line(reply)
+        except (TypeError, ValueError, RecursionError) as ex:
+            # a handler's value with no JSON form (a set, a datetime): that request's error, never the provider's end
+            line, raw = _reply_line({"id": rid, "error": {"code": "failed", "message": "the answer can't be sent: "
+                                     f"{type(ex).__name__}: {ex}"}}), None
+        conn.send_line(line, raw)
 
 
 def _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame):

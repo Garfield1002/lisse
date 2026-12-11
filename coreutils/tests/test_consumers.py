@@ -101,15 +101,20 @@ class Content(Base):
         h = self.run_(f'cu.hash({F("/docs/a.txt")})')
         self.assertEqual(h, {"algorithm": "sha256", "where": "provider",
                              "digest": hashlib.sha256(b"alpha\nbeta\ngamma\n").hexdigest()})
-        h = self.run_('cu.hash(ref("KvKey", "greeting"))')             # no Hashable: Adler-32 in Lisse
+        h = self.run_('cu.hash(ref("KvKey", "greeting"), "adler32")')   # asked for: Adler-32 in Lisse
         self.assertEqual(h, {"algorithm": "adler32", "where": "lisse",
                              "digest": "%08x" % zlib.adler32(b"hello\nworld\n")})
+        h = self.run_(f'cu.hash({F("/docs/a.txt")}, "adler32")')         # even where the provider could hash
+        self.assertEqual(h["digest"], "%08x" % zlib.adler32(b"alpha\nbeta\ngamma\n"))
         self.assertEqual(self.run_('cu.adler32(ref("MockFile", "/bin.dat"))'), "%08x" % zlib.adler32(bytes(range(256))))
 
     def test_diff_across_providers(self):
         self.store["g2"] = b"hello\nthere\nworld\n"
         d = self.run_('cu.diff(ref("KvKey", "greeting"), ref("KvKey", "g2"))')
-        self.assertEqual(d, {"same": False, "lines": ["  hello", "+ there", "  world"]})
+        self.assertEqual(d["same"], False)
+        self.assertEqual(d["lines"], ["  hello", "+ there", "  world"])
+        self.assertEqual(d["hunks"], [{"a": 1, "a_len": 2, "b": 1, "b_len": 3,
+                                       "lines": ["  hello", "+ there", "  world"]}])
         self.store["a"] = b"alpha\nbeta\ngamma\n"
         self.assertTrue(self.run_(f'cu.diff({F("/docs/a.txt")}, ref("KvKey", "a"))')["same"])
 
@@ -151,8 +156,10 @@ class Entries(Base):
 
     def test_grep_tree_crosses_providers(self):
         hits = self.run_(f'cu.grep_tree({F("/")}, "alpha")')
-        self.assertEqual(sorted((h["ref"].type, h["ref"].ref) for h in hits),
-                         [("MockFile", "/docs/a.txt"), ("MockFile", "/docs/deep/c.md"), ("Other", "/sub/y.txt")])
+        self.assertEqual(sorted((h["ref"].type, h["ref"].ref, h.get("binary", False)) for h in hits),
+                         [("MockFile", "/bin.dat", True),                # binary: not searched, and said so
+                          ("MockFile", "/docs/a.txt", False), ("MockFile", "/docs/deep/c.md", False),
+                          ("Other", "/sub/y.txt", False)])
 
     def test_max_depth_and_via_glue(self):
         self.assertEqual(len(self.run_(f'cu.find({F("/")}, "", {{max_depth: 1}})')), 3)
@@ -228,13 +235,289 @@ class Policies(Base):
         self.assertEqual(self.fault(f'cu.rm({F("/docs/a.txt")})').code, "denied")
 
 
+def make_retained(items, start=0):
+    """A provider of one `LogStream` implementing std.stream:Retained over a fixed list of tail items (each
+    {offset, data: Bytes} or #gap({from, to})), so follow can be tested without a process."""
+    p = lisse.Provider("org.lisse.coreutils.logstream", namespace="logstream")
+    p.resource_type("LogStream", canonicalize=lambda i: i)
+    end = max([x["offset"] + len(x["data"].data) for x in items if isinstance(x, dict)] + [start])
+
+    class Items(lisse.Reader):
+        def __init__(self, xs):
+            self.xs = list(xs)
+
+        def read(self):
+            return self.xs.pop(0) if self.xs else lisse.END
+
+    @p.effect(input="{of: Ref<LogStream>}", output="{start: Int, end: Int}",
+              authorization={"action": "content.read", "target": "of"})
+    def bounds(ctx, of):
+        return {"start": start, "end": end}
+
+    @p.effect(input="{of: Ref<LogStream>, offset: Int, follow: Bool}", output="Any",
+              authorization={"action": "content.read", "target": "of"})
+    def tail(ctx, of, offset, follow):
+        p.asked.append((offset, follow))
+        return Items(x for x in items if not isinstance(x, dict) or x["offset"] >= offset)
+
+    p.implements("LogStream", "std.stream:Retained", {"bounds": "bounds", "tail": "tail"})
+    p.asked = []
+    return p
+
+
+class ReviewRound2(Base):
+    """What the second review of the consumers found (findings/consumers.md, "Review round 2"); each fails on the
+    consumers before it."""
+
+    def test_hash_never_gives_a_weaker_digest_than_asked(self):
+        f = self.fault('cu.hash(ref("KvKey", "greeting"))')            # sha256 asked, nothing can compute it
+        self.assertEqual(f.code, "no_implementation")
+        self.assertIn("cu.content:Hashable", f.message)
+        self.assertEqual(self.fault(f'cu.hash({F("/docs/a.txt")}, "crc99")').code, "arg")   # the provider's refusal
+
+    def test_a_container_that_isnt_a_dir_is_walked(self):
+        # a process-like entry: kind "other" (no content), container true (children)
+        self.s.close()
+        mock = lambda: mp.make_mock(log=self.log, mounts={"/docs/proc": ("Other", "/", "other")})
+        self.s = lsh.Session("allow-all", bin_dir=NOBIN, extra=[mock, self.other, self.kv], out=io.StringIO(),
+                             err=io.StringIO())
+        t = self.run_(f'cu.tree({F("/docs")})')
+        self.assertIn("proc/", t)
+        self.assertIn("    y.txt", t)                                  # under proc/sub
+        self.assertEqual([e["name"] for e in self.run_(f'cu.find({F("/docs")}, "y.txt")')], ["y.txt"])
+        self.assertEqual(self.run_('cu.is_container({kind: "other", container: true})'), True)
+        self.assertEqual(self.run_('cu.is_container({kind: "dir", container: false})'), False)
+        self.assertEqual(self.run_('cu.is_container({kind: "dir"})'), True)
+
+    def test_du_is_honest(self):
+        # a file: its own size; a container: its files; a container it can't list: a fault, not a guess
+        self.assertEqual(self.run_(f'cu.du({F("/docs/a.txt")})'), {"bytes": 17, "files": 1, "unknown": 0})
+        self.assertEqual(self.run_(f'cu.du({F("/docs/empty")})'), {"bytes": 0, "files": 0, "unknown": 0})
+        self.assertEqual(self.fault(f'cu.du({F("/nope")})').code, "not_found")
+        deny = 'r => if any(r.resources, x => x.ref == "/docs/deep" && r.action == "tree.read") then auth.deny else auth.allow'
+        self.s.ctx = self.s.rt.create_context("t", deny)
+        self.assertEqual(self.run_(f'cu.du({F("/docs")})'), {"bytes": 17 + 31 + 18 + 13, "files": 4, "unknown": 1})
+
+    def test_grep_says_binary(self):
+        self.assertEqual(self.run_(f'cu.grep({F("/bin.dat")}, "a")'), [{"n": 0, "text": "", "binary": True}])
+        self.tree["late.bin"] = b"text line\n" * 5 + b"\x00 tail\n"     # a NUL after matching lines: still binary
+        self.assertEqual(self.run_(f'cu.grep({F("/late.bin")}, "line")'), [{"n": 0, "text": "", "binary": True}])
+        self.assertEqual(len(self.run_(f'cu.grep({F("/docs/a.txt")}, "a")')), 3)
+
+    def test_cp_r_copies_a_tree_across_providers(self):
+        other = self.s.rt.providers["org.lisse.coreutils.other"].tree
+        r = self.run_(f'cu.cp_r(ref("Other", "/"), {F("/docs/empty")}, "from-other")')     # Other -> MockFile
+        self.assertEqual(r, {"files": 2, "dirs": 2, "skipped": []})
+        self.assertEqual(self.tree["docs"]["empty"]["from-other"], other)
+        r = self.run_(f'cu.cp_r({F("/docs/deep")}, ref("Other", "/sub"))')                  # MockFile -> Other
+        self.assertEqual(r, {"files": 1, "dirs": 1, "skipped": []})
+        self.assertEqual(other["sub"]["deep"]["c.md"], self.tree["docs"]["deep"]["c.md"])
+        self.assertEqual(self.fault(f'cu.cp_r({F("/docs/deep")}, ref("Other", "/sub"))').code, "exists")
+        self.assertEqual(self.fault(f'cu.cp_r({F("/docs")}, ref("KvKey", "x"))').code, "no_implementation")
+        self.assertEqual(self.run_(f'cu.cp_r({F("/docs/a.txt")}, ref("Other", "/"))')["files"], 1)
+        self.assertEqual(other["a.txt"], b"alpha\nbeta\ngamma\n")
+
+    def test_cp_r_into_itself_ends(self):
+        # /docs/mnt is the other provider's root: copying /docs into it would copy the copy, forever
+        r = self.run_(f'cu.cp_r({F("/docs")}, ref("Other", "/"), "copy")')
+        self.assertEqual([x.ref for x in r["skipped"]], ["/copy"])
+        other = self.s.rt.providers["org.lisse.coreutils.other"].tree
+        self.assertEqual(other["copy"]["a.txt"], b"alpha\nbeta\ngamma\n")
+        self.assertEqual(sorted(other["copy"]["mnt"]), ["sub", "x.txt"])
+
+    def test_cp_r_under_read_only_creates_nothing(self):
+        self.s.set_policy("read-only")
+        self.assertEqual(self.fault(f'cu.cp_r({F("/docs")}, ref("Other", "/"), "copy")').code, "denied")
+        self.assertNotIn("copy", self.s.rt.providers["org.lisse.coreutils.other"].tree)
+
+    def test_rm_r_descends_containers(self):
+        self.run_(f'cu.rm({F("/docs/deep")}, true)')
+        self.assertNotIn("deep", self.tree["docs"])
+
+    def test_follow(self):
+        B = lisse.Bytes
+        items = [{"offset": 0, "data": B(b"old\n")}, {"offset": 4, "data": B(b"one\ntw")},
+                 {"offset": 10, "data": B(b"o\nthr")}, lisse.values.Tagged("gap", {"from": 14, "to": 20}),
+                 {"offset": 20, "data": B(b"four\nfive")}]
+        self.s.close()
+        self.s = lsh.Session("allow-all", bin_dir=NOBIN, extra=[lambda: make_retained(items, 0)], out=io.StringIO(),
+                             err=io.StringIO())
+        L = 'ref("LogStream", "x")'
+        r = self.run_(f'cu.follow({L}, {{from: "start"}})')
+        self.assertEqual(r["lines"], ["old", "one", "two", "thr", "four", "five"])   # "thr" was cut by the gap
+        self.assertEqual(r["gaps"], [{"from": 14, "to": 20}])
+        self.assertEqual(r["offset"], 29)
+        self.assertEqual(self.run_(f'cu.follow({L}, {{from: "start", lines: 2}})')["lines"], ["old", "one"])
+        self.run_(f'cu.follow({L})')
+        p = self.s.rt.providers["org.lisse.coreutils.logstream"]
+        self.assertEqual(p.asked[-1], (29, True))                       # from the end, following
+
+    def test_diff_is_minimal_and_fast(self):
+        import random
+        rnd = random.Random(7)
+
+        def lcs(a, b):
+            prev = [0] * (len(b) + 1)
+            for x in a:
+                cur = [0]
+                for j, y in enumerate(b):
+                    cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[-1]))
+                prev = cur
+            return prev[-1]
+        edits = self.s.rt.run("cu.edits")
+        for _ in range(150):
+            a = [rnd.choice("abc") for _ in range(rnd.randint(0, 10))]
+            b = [rnd.choice("abc") for _ in range(rnd.randint(0, 10))]
+            es = self.s.rt.call(edits, a, b)
+            self.assertEqual([a[e["a"]] for e in es if e["op"] != "+"], a)
+            self.assertEqual([b[e["b"]] for e in es if e["op"] != "-"], b)
+            self.assertTrue(all(a[e["a"]] == b[e["b"]] for e in es if e["op"] == " "))
+            self.assertEqual(sum(e["op"] == " " for e in es), lcs(a, b), (a, b))
+        import time
+        self.tree["big1"] = b"".join(b"line %d\n" % i for i in range(3000))
+        self.tree["big2"] = self.tree["big1"].replace(b"line 1500\n", b"changed\n")
+        t = time.time()
+        d = self.run_(f'cu.diff({F("/big1")}, {F("/big2")})')
+        self.assertLess(time.time() - t, 20)                         # quadratic: ~280 s
+        self.assertEqual(d["hunks"], [{"a": 1498, "a_len": 7, "b": 1498, "b_len": 7, "lines": [
+            "  line 1497", "  line 1498", "  line 1499", "- line 1500", "+ changed", "  line 1501", "  line 1502",
+            "  line 1503"]}])
+
+
+BIN = os.path.join(CU, "target", "debug")
+
+
+@unittest.skipUnless(all(os.access(os.path.join(BIN, "cu-" + n), os.X_OK) for n in ("fs", "proc", "env")),
+                     "needs the fs, proc and env binaries (cargo build --manifest-path coreutils/Cargo.toml)")
+class RealProviders(unittest.TestCase):
+    """The provider changes of review round 2 (findings/consumers.md), through lsh and the real binaries."""
+
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp(prefix="cu-real-")
+        os.makedirs(os.path.join(self.d, "src", "sub"))
+        for rel, data in (("src/a.txt", b"alpha\n"), ("src/sub/b.bin", bytes(range(256)))):
+            with open(os.path.join(self.d, rel), "wb") as f:
+                f.write(data)
+        self.s = None
+
+    def session(self, policy="allow-all", **kw):
+        self.s = lsh.Session(policy, bin_dir=BIN, provider_args={"fs": [self.d]}, out=io.StringIO(),
+                             err=io.StringIO(), provider_stderr=subprocess.DEVNULL, **kw)
+        return self.s
+
+    def tearDown(self):
+        if self.s:
+            self.s.close()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_fs_creatable_and_cp_r(self):
+        s = self.session()
+        D = f'ref("File", "{self.d}")'
+        self.assertEqual(s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy")'),
+                         {"files": 2, "dirs": 2, "skipped": []})
+        with open(os.path.join(self.d, "copy", "sub", "b.bin"), "rb") as f:
+            self.assertEqual(f.read(), bytes(range(256)))
+        for bad in ("", ".", "..", "a/b"):
+            with self.assertRaises(lisse.Fault) as c:
+                s.run(f'interfaces.resolve(iface.Creatable, {D}) |> Extension.flat_map(_, d => d.child({{name: {bad!r}}}))'
+                      .replace("'", '"'))
+            self.assertEqual(c.exception.code, "arg")
+        with self.assertRaises(lisse.Fault) as c:
+            s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy")')
+        self.assertEqual(c.exception.code, "exists")
+
+    def test_mkdir_in_asks_about_the_new_folder_itself(self):
+        s = self.session()
+        s.ctx = s.rt.create_context("t", f'r => if r.action == "entry.create" && any(r.resources, x => '
+                                         f'ends_with(x.ref, "/secret")) then auth.deny else auth.allow')
+        with self.assertRaises(lisse.Fault) as c:
+            s.run(f'cu.cp_r(ref("File", "{self.d}/src"), ref("File", "{self.d}"), "secret")')
+        self.assertEqual(c.exception.code, "denied")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "secret")))
+
+    def test_a_process_tree_is_walked(self):
+        s = self.session()
+        e = s.run('proc.exec({argv: ["sh", "-c", "sh -c \'sleep 30 & wait\' & wait"]})')
+        try:
+            p = lisse.show(e["process"].value)
+            import time
+            for _ in range(60):
+                t = s.run(f"cu.tree({p})")
+                if len(t) == 2:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(t), 2)
+            self.assertTrue(t[0].endswith("/") and t[1].startswith("  "))
+            self.assertEqual(s.run(f"cu.stat({p})")["container"], True)
+            flat = s.run('cu.tree(ref("Processes", "all"))')                 # the table stays flat
+            self.assertFalse([x for x in flat if x.startswith(" ")])
+        finally:
+            s.run(f"cu.stop({lisse.show(e['exec'])})")
+
+    def test_rm_r_of_an_ended_job_and_its_outputs(self):
+        s = self.session()
+        e = s.run('proc.exec({argv: ["echo", "x"]})')
+        s.run(f"proc.wait({{of: {lisse.show(e['exec'])}, seconds: 5}})")
+        with self.assertRaises(lisse.Fault):                                # running: refused
+            r = s.run('proc.exec({argv: ["sleep", "5"]})')
+            try:
+                s.run(f"cu.rm({lisse.show(r['stdout'])})")
+            finally:
+                s.run(f"cu.stop({lisse.show(r['exec'])})")
+        s.run(f"cu.rm({lisse.show(e['stdout'])})")
+        self.assertEqual([x["name"] for x in s.run(f"cu.ls({lisse.show(e['exec'])})")], ["stderr"])
+        with self.assertRaises(lisse.Fault) as c:
+            s.run(f"cu.cat({lisse.show(e['stdout'])})")
+        self.assertEqual(c.exception.code, "not_found")
+        s.run(f"cu.rm({lisse.show(e['exec'])}, true)")
+        with self.assertRaises(lisse.Fault) as c:
+            s.run(f"proc.status({{of: {lisse.show(e['exec'])}}})")
+        self.assertEqual(c.exception.code, "not_found")
+
+    def test_follow_a_running_program(self):
+        s = self.session()
+        r = s.run('do Extension { e <- proc.exec({argv: ["sh", "-c", "echo 1; sleep 0.2; echo 2; sleep 0.2; '
+                  'printf 3"]}); <- cu.follow(e.stdout, {from: "start"}) }')
+        self.assertEqual(r["lines"], ["1", "2", "3"])
+        r = s.run('do Extension { e <- proc.exec({argv: ["sh", "-c", "sleep 0.3; seq 1 5; sleep 30"]}); '
+                  'x <- cu.follow(e.stdout, {lines: 3}); _ <- cu.stop(e.exec); <- Extension.pure(x) }')
+        self.assertEqual(r["lines"], ["1", "2", "3"])
+
+    def test_proc_children_get_a_restricted_environment(self):
+        old = os.environ.get("CU_TEST_SECRET")
+        os.environ["CU_TEST_SECRET"] = "hunter2"
+        try:
+            s = self.session()
+            prog = ('do Extension {{ e <- proc.exec({{argv: ["printenv", "{}"]}}); st <- proc.wait({{of: e.exec, '
+                    'seconds: 5}}); out <- cu.cat(e.stdout); <- Extension.pure([st.code, out]) }}')
+            code, out = s.run(prog.format("CU_TEST_SECRET"))
+            self.assertEqual((code.value, out), (1, ""))                    # not inherited
+            self.assertEqual(s.run('cu.cat(ref("Var", "CU_TEST_SECRET"))'), "hunter2")   # env still serves it
+            code, out = s.run(prog.format("HOME"))
+            self.assertEqual(out, os.environ["HOME"] + "\n")                # the safe defaults are
+            self.assertEqual(sorted(lsh.safe_env({"PATH": "/bin", "X": "y", "LANG": "C"})), ["LANG", "PATH"])
+        finally:
+            if old is None:
+                os.environ.pop("CU_TEST_SECRET", None)
+            else:
+                os.environ["CU_TEST_SECRET"] = old
+
+    def test_grep_tree_says_which_files_are_binary(self):
+        s = self.session()
+        hits = s.run(f'cu.grep_tree(ref("File", "{self.d}/src"), "alpha")')
+        self.assertEqual([(h["ref"].ref.rsplit("/", 1)[-1], h.get("binary", False), h["text"]) for h in hits],
+                         [("a.txt", False, "alpha"), ("b.bin", True, "")])
+
+
 @unittest.skipUnless(shutil.which("node"), "no node")
 class JavaScript(unittest.TestCase):
     """cu.lis is plain Lisse: the JavaScript implementation loads it and its pure parts agree with Python's. (Running
     the consumers there needs in-process JavaScript providers: JS has no ProcessProvider.)"""
 
     def test_same_pure_results(self):
-        src = ('[cu.lines_of("a\\nb\\n"), cu.words("a  b\\tc"), cu.hex(255, 4), cu.lcs_rows(["a", "b"], ["b"]), '
+        src = ('[cu.lines_of("a\\nb\\n"), cu.words("a  b\\tc"), cu.hex(255, 4), cu.edits(["a", "b", "c", "a", "b", "b", "a"], '
+               '["c", "b", "a", "b", "a", "c"]), cu.hunks(cu.edits(["a", "b"], ["b"]), ["a", "b"], ["b"]), '
                'cu.cut_lines(bytes.from_text("x\\nyz\\nw"), 0, []).lines |> map(bytes.text)]')
         js = ("const L = require(process.argv[1]); const fs = require('fs');"
               "const lib = n => fs.readFileSync(process.argv[2] + '/' + n, 'utf8');"

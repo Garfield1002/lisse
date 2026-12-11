@@ -182,6 +182,14 @@ fn file_arg(args: &Json, key: &str) -> Result<String, EffectError> {
     canon(r.ref_id()?).ok_or_else(|| err("arg", "not a canonical path"))
 }
 
+/// The path of `name` in folder `dir`: name is one component (not empty, no "/", not "." or "..", no NUL).
+fn child_path(dir: &str, name: &str) -> Result<String, EffectError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') || name.len() > 255 {
+        return Err(err("arg", &format!("{name:?}: not a name (one component)")));
+    }
+    canon(&format!("{dir}/{name}")).ok_or_else(|| err("arg", "not a canonical path"))
+}
+
 fn log(what: &str, path: &str) {
     eprintln!("{what} {path}");
 }
@@ -702,6 +710,35 @@ fn main() {
         },
     );
 
+    // cu.tree:Creatable: a child's reference from a folder and a name, so a generic consumer (cu.cp_r) makes children
+    // without knowing that a File id is a path
+    p.effect(
+        Effect::new("child", "{of: Ref<File>, name: Str}", "Ref<File>").action("tree.read").target("of")
+            .doc("The File named `name` in this folder (nothing is created or checked; one component: no /, not . \
+                  or ..)."),
+        |_, a| {
+            let path = file_arg(a, "of")?;
+            Ok(Out::Value(Json::reference("File", &child_path(&path, a.get("name")?.as_str()?)?)))
+        },
+    );
+    p.effect(
+        Effect::new("mkdir_in", "{of: Ref<File>, name: Str}", "Ref<File>").action("entry.create").target("of")
+            .doc("Make the folder `name` in this folder (cu.tree:Creatable). Decided twice: entry.create on this \
+                  folder (the request), then on the new folder's own path (ctx.allows), as mkdir would be."),
+        |ctx, a| {
+            let path = child_path(&file_arg(a, "of")?, a.get("name")?.as_str()?)?;
+            if !ctx.allows("entry.create", "File", &path) {
+                return Err(err("denied", &format!("{path}: entry.create is not allowed")));
+            }
+            let (d, name) = parent(&path)?;
+            fs::create_dir(d.at(&name)).map_err(|e| match e.raw_os_error() {
+                Some(17) => err("exists", &format!("{path}: already exists")),
+                _ => os_err(&path, &e),
+            })?;
+            Ok(Out::Value(Json::reference("File", &path)))
+        },
+    );
+
     p.effect(
         Effect::new("chmod", "{of: Ref<File>, mode: Int}", "Null").action("entry.write").target("of")
             .doc("Set a file's or folder's permission bits (0 to 0o1777: never setuid/setgid; a link: refused)."),
@@ -1015,6 +1052,7 @@ fn main() {
     p.implements("File", "std.stream:Seekable", &[("open_at", "open_at")]);
     p.implements("File", "std.search:Searchable", &[("search", "search")]);
     p.implements("File", "cu.content:Hashable", &[("digest", "hash")]);
+    p.implements("File", "cu.tree:Creatable", &[("child", "child"), ("mkdir", "mkdir_in")]);
     p.serve();
 }
 

@@ -5,6 +5,7 @@
 // Loaded by hosts as the module `cu`; it reads the catalogue as the module `iface`.
 
 let I = iface;
+let find_in = find;                                   // the list function (cu.find below is the consumer)
 
 // ------------------------------------------------------------------------------------------------ resolution
 
@@ -50,21 +51,25 @@ letrec cut_lines = (b, start, out) => match bytes.find(b, NL, start) {
   none => {lines: out, rest: bytes.slice(b, start, bytes.len(b))}
 };
 
-// fold r's lines: f(acc, {n, text, bytes, eol}) is #more(acc) or #stop(acc). n counts from 1; bytes is the line's
-// length with its "\n"; eol is false only for a last line without one. Reads only as far as needed.
+let NUL = bytes.from_list([0]);
+let has_nul = b => match bytes.find(b, NUL, 0) { some(_) => true, none => false };
+
+// fold r's lines: f(acc, {n, text, bytes, eol, binary}) is #more(acc) or #stop(acc). n counts from 1; bytes is the
+// line's length with its "\n"; eol is false only for a last line without one; binary: a NUL byte has been read so
+// far (in this line's chunk or before: what grep calls a binary file). Reads only as far as needed.
 let fold_lines = (r, init, f) => (
   letrec feed = (s, b, pos) => if s.stopped then s else match bytes.find(b, NL, pos) {
       some(i) => feed(line(s, bytes.slice(b, pos, i), true), b, i + 1),
       none => merge(s, {buf: bytes.slice(b, pos, bytes.len(b))})
     }
   and line = (s, l, eol) => match f(s.acc, {n: s.n + 1, text: bytes.text_lossy(l),
-                                             bytes: bytes.len(l) + (if eol then 1 else 0), eol: eol}) {
+                                             bytes: bytes.len(l) + (if eol then 1 else 0), eol: eol, binary: s.binary}) {
       #more(a) => merge(s, {acc: a, n: s.n + 1}),
       #stop(a) => merge(s, {acc: a, n: s.n + 1, stopped: true})
     };
   Extension.flat_map(open(r), rd => Extension.map(
-    fold(rd, {buf: EMPTY, n: 0, acc: init, stopped: false}, (st, chunk) => (
-      let s = feed(st, bytes.concat([st.buf, chunk]), 0);
+    fold(rd, {buf: EMPTY, n: 0, acc: init, stopped: false, binary: false}, (st, chunk) => (
+      let s = feed(merge(st, {binary: st.binary || has_nul(chunk)}), bytes.concat([st.buf, chunk]), 0);
       if s.stopped then #stop(s) else #more(s))),
     st => if st.stopped || bytes.len(st.buf) == 0 then st.acc else line(st, st.buf, false).acc)));
 
@@ -103,6 +108,29 @@ let tail = (r, n = 10) => if n <= 0 then Extension.pure([]) else do Extension {
   }
 };
 
+// tail -f: the lines appended to r, from now on (opts.from "end", the default) or from the start of what is kept
+// ("start"), until the stream ends (a program closes its output) or opts.lines lines have come. Needs
+// std.stream:Retained. Gives {lines: [Str], gaps: [{from, to}] (data dropped before it was read: never skipped
+// silently; a line cut by a gap is cut there), offset: where the next byte will be}. Waits while nothing comes: bound
+// it with async.timeout, or opts.lines.
+let follow = (r, opts = {}) => do Extension {
+  t <- interfaces.resolve(stream.Retained, r);
+  b <- t.bounds();
+  let max = opts?.lines ?? -1;
+  rd <- t.tail({offset: if (opts?.from ?? "end") == "start" then b.start else b.end, follow: true});
+  st <- fold(rd, {buf: EMPTY, lines: [], gaps: [], offset: b.end}, (s, item) => match item {
+    #gap(g) => #more(merge(s, {buf: EMPTY, gaps: concat([s.gaps, [g]]), offset: g.to,
+                               lines: if bytes.len(s.buf) > 0 then concat([s.lines, [bytes.text_lossy(s.buf)]]) else s.lines})),
+    x => (let c = cut_lines(bytes.concat([s.buf, x.data]), 0, []);
+          let ls = concat([s.lines, map(c.lines, bytes.text_lossy)]);
+          let n = merge(s, {buf: c.rest, lines: ls, offset: x.offset + bytes.len(x.data)});
+          if max >= 0 && len(ls) >= max then #stop(merge(n, {lines: take(ls, max)})) else #more(n))
+  });
+  <- Extension.pure({lines: if bytes.len(st.buf) > 0 && (max < 0 || len(st.lines) < max)
+                            then concat([st.lines, [bytes.text_lossy(st.buf)]]) else st.lines,
+                     gaps: st.gaps, offset: st.offset})
+};
+
 // whitespace-separated words in a line (Lisse has no regex: tabs and other blanks become spaces first)
 let words = s => count(split(replace(replace(replace(s, "\t", " "), "\r", " "), "\f", " "), " "), w => w != "");
 
@@ -111,9 +139,14 @@ let wc = r => fold_lines(r, {lines: 0, words: 0, chars: 0, bytes: 0}, (a, l) => 
   lines: a.lines + (if l.eol then 1 else 0), words: a.words + words(l.text),
   chars: a.chars + len(l.text) + (if l.eol then 1 else 0), bytes: a.bytes + l.bytes}));
 
-// lines containing pattern (a substring: Lisse has no regex), as {n, text}; invert: those that don't
-let grep = (r, pattern, invert = false) => fold_lines(r, [], (acc, l) =>
-  #more(if contains(l.text, pattern) != invert then concat([acc, [{n: l.n, text: l.text}]]) else acc));
+// lines containing pattern (a substring: Lisse has no regex), as {n, text}; invert: those that don't. A content
+// with a NUL byte is binary (as for grep -I): it isn't searched, and the result says so with one entry
+// {n: 0, text: "", binary: true} (reading stops at the first chunk with a NUL).
+let grep = (r, pattern, invert = false) => Extension.map(fold_lines(r, {hits: [], binary: false}, (acc, l) =>
+  if l.binary then #stop({hits: [], binary: true})
+  else #more(if contains(l.text, pattern) != invert then {hits: concat([acc.hits, [{n: l.n, text: l.text}]]),
+                                                         binary: false} else acc)),
+  a => if a.binary then [{n: 0, text: "", binary: true}] else a.hits);
 
 // ------------------------------------------------------------------------------------------------ hashing
 
@@ -127,12 +160,14 @@ let adler32 = r => Extension.flat_map(open(r), rd => Extension.map(
     let a = (t.a + x) % 65521; {a: a, b: (t.b + a) % 65521})))),
   s => hex(s.b * 65536 + s.a, 8)));
 
-// {algorithm, digest, where}: the provider's digest (Hashable) when it has one, computed where the bytes are;
-// otherwise Adler-32 computed here from the stream (where: "lisse"). Not a cryptographic hash.
-let hash = (r, algorithm = "sha256") => Extension.flat_map(resolve_opt(I.Hashable, r), o => match o {
-  some(d) => Extension.map(d.digest({algorithm: algorithm}), h => {algorithm: algorithm, digest: h, where: "provider"}),
-  none => Extension.map(adler32(r), h => {algorithm: "adler32", digest: h, where: "lisse"})
-});
+// {algorithm, digest, where}: the digest in the algorithm asked for, never another. "adler32" is computed here from
+// the stream (where: "lisse"; a checksum, not a cryptographic hash); any other algorithm only by the provider
+// (Hashable: where the bytes are, where: "provider"), and a type without Hashable is a no_implementation fault
+// naming cu.content:Hashable: a weaker digest is never given in place of the one asked for.
+let hash = (r, algorithm = "sha256") => if algorithm == "adler32"
+  then Extension.map(adler32(r), h => {algorithm: "adler32", digest: h, where: "lisse"})
+  else Extension.flat_map(interfaces.resolve(I.Hashable, r), d =>
+    Extension.map(d.digest({algorithm: algorithm}), h => {algorithm: algorithm, digest: h, where: "provider"}));
 
 // ------------------------------------------------------------------------------------------------ copying
 
@@ -151,6 +186,11 @@ let cp = (src, dst) => do Extension {
 
 let stat = r => Extension.flat_map(interfaces.resolve(I.Stat, r), d => d.stat());
 
+// whether an entry (a list entry or a stat record) has children to list: its `container` field when the provider
+// gives one, else kind "dir" (lib/interfaces.lis: kind says what the content is, container whether it has children:
+// a process has children and no content)
+let is_container = e => e?.container ?? (e.kind == "dir");
+
 // the children: [{ref, name, kind}]
 let ls = r => Extension.flat_map(interfaces.resolve(I.Listable, r), d => d.list());
 
@@ -159,12 +199,12 @@ let ls_long = r => Extension.flat_map(ls(r), kids => traverse(kids, k => Extensi
   match s { ok(x) => merge(k, {size: x.size, modified: x.modified}), err(e) => merge(k, {error: e.code}) }),
   Extension));
 
-// every entry under r, depth first, as {ref, name, kind, depth} (r itself not included; r that can't be listed is a
-// fault). A child of kind "dir" is listed in turn, whatever provider its reference belongs to; one that can't be
-// listed (refused, no Listable) adds an entry {kind: "error", error: code} after it. opts: {max_depth?: Int, via?: entry => Option<Ref>} (via: glue that turns an entry into
+// every entry under r, depth first, as {ref, name, kind, depth, ...} (r itself not included; r that can't be listed
+// is a fault). A child that is a container (is_container) is listed in turn, whatever provider its reference belongs
+// to; one that can't be listed (refused, no Listable) adds an entry {kind: "error", error: code} after it. opts: {max_depth?: Int, via?: entry => Option<Ref>} (via: glue that turns an entry into
 // something else to descend into, such as a file that is an archive: see findings/consumers.md).
 letrec walk = (r, depth, opts) => Extension.flat_map(ls(r), kids => Extension.map(traverse(kids, k => (
-    let into = match (opts?.via ?? (_ => none))(k) { some(x) => some(x), none => if k.kind == "dir" then some(k.ref) else none };
+    let into = match (opts?.via ?? (_ => none))(k) { some(x) => some(x), none => if is_container(k) then some(k.ref) else none };
     match into {
       some(x) => if depth + 1 < (opts?.max_depth ?? 64) then Extension.map(attempt(walk(x, depth + 1, opts)), w =>
           match w { ok(es) => es, err(e) => [{ref: x, name: k.name, kind: "error", depth: depth + 1, error: e.code}] })
@@ -180,7 +220,7 @@ let find = (r, name = "", opts = {}) => Extension.map(walk(r, 0, opts), es =>
 // the tree under r as text lines (like `tree`)
 let tree = (r, opts = {}) => Extension.map(walk(r, 0, opts), es => map(es, e =>
   join(map(range(0, e.depth), _ => "  "), "") + (if e.kind == "error" then "[" + e.error + "]"
-  else e.name + (if e.kind == "dir" then "/" else ""))));
+  else e.name + (if is_container(e) then "/" else ""))));
 
 // lines containing pattern in every file under r: [{ref, n, text}]
 let grep_tree = (r, pattern, opts = {}) => Extension.flat_map(walk(r, 0, opts), es =>
@@ -188,26 +228,61 @@ let grep_tree = (r, pattern, opts = {}) => Extension.flat_map(walk(r, 0, opts), 
     match g { ok(ms) => map(ms, m => merge(m, {ref: e.ref})), err(x) => [{ref: e.ref, n: 0, text: "", error: x.code}] }),
     Extension), flat_map(_, x => x)));
 
-// disk usage: {bytes, files, unknown} over every file under r (or r itself when it isn't listable); unknown counts
-// files whose size the provider can't tell or the context may not stat
-let du = r => Extension.flat_map(attempt(walk(r, 0, {})), w => (
-  let files = match w { ok(es) => filter(es, e => e.kind == "file"), err(_) => [] };
-  let targets = if len(files) == 0 then [r] else map(files, e => e.ref);
-  Extension.map(traverse(targets, t => attempt(stat(t)), Extension), ss => reduce(ss, {bytes: 0, files: 0, unknown: 0},
-    (a, s) => match s {
-      ok(x) => match x.size { known(n) => merge(a, {bytes: a.bytes + n, files: a.files + 1}),
+// disk usage: {bytes, files, unknown} over every file (kind "file") under r, or of r itself when it isn't a
+// container; unknown counts files whose size the provider can't tell or the context may not stat, and containers
+// under r that couldn't be listed. A fault when r itself can't be stat'ed or listed (never a guess).
+let du = r => do Extension {
+  s <- stat(r);
+  es <- if is_container(s) then walk(r, 0, {}) else Extension.pure([{ref: r, kind: s.kind}]);
+  ss <- traverse(filter(es, e => e.kind == "file"), e => attempt(stat(e.ref)), Extension);
+  <- Extension.pure(reduce(ss, {bytes: 0, files: 0, unknown: count(es, e => e.kind == "error")}, (a, x) => match x {
+      ok(y) => match y.size { known(n) => merge(a, {bytes: a.bytes + n, files: a.files + 1}),
                               unknown(_) => merge(a, {files: a.files + 1, unknown: a.unknown + 1}) },
-      err(_) => merge(a, {unknown: a.unknown + 1})
-    }))));
+      err(_) => merge(a, {files: a.files + 1, unknown: a.unknown + 1})
+    }))
+};
 
 // remove r (Removable); recursive: its children first (listing it), whatever provider they belong to
 letrec rm = (r, recursive = false) => do Extension {
   kids <- if recursive then Extension.map(attempt(ls(r)), x => match x { ok(ks) => ks, err(_) => [] })
           else Extension.pure([]);
-  _ <- traverse(kids, k => rm(k.ref, k.kind == "dir"), Extension);
+  _ <- traverse(kids, k => rm(k.ref, is_container(k)), Extension);
   d <- interfaces.resolve(I.Removable, r);
   <- d.remove()
 };
+
+// copy src into the container `into` as `name` (default: src's stat name), recursively: a container is made there
+// with cu.tree:Creatable's mkdir and its children copied into it, a file (kind "file") is copied (cp) to the
+// reference Creatable's child gives; anything else (a link, a process) is skipped and listed. A container this copy
+// made is never copied again (copying a tree into itself, possibly through another provider's mount, ends: it is
+// listed in skipped). Gives {files, dirs, skipped: [Ref]}. Each side may be any provider's: only `into`'s provider
+// names the new children.
+let cp_r = (src, into, name = "") => (
+  let add = (a, x) => {files: a.files + x.files, dirs: a.dirs + x.dirs, skipped: concat([a.skipped, x.skipped]),
+                        made: x.made};
+  // what src is: its list entry when its parent listed it (no stat per child), else its stat
+  letrec one = (src, entry, into, name, made) => if contains(made, src)
+    then Extension.pure({files: 0, dirs: 0, skipped: [src], made: made})
+    else do Extension {
+      s <- match entry { some(e) => Extension.pure(e), none => stat(src) };
+      c <- interfaces.resolve(I.Creatable, into);
+      let n = if name == "" then s.name else name;
+      <- if is_container(s) then do Extension {
+          d <- c.mkdir({name: n});
+          kids <- ls(src);
+          <- each(kids, 0, d, {files: 0, dirs: 1, skipped: [], made: concat([made, [d]])})
+        }
+        else if s.kind == "file" then do Extension {
+          dst <- c.child({name: n});
+          _ <- cp(src, dst);
+          <- Extension.pure({files: 1, dirs: 0, skipped: [], made: made})
+        }
+        else Extension.pure({files: 0, dirs: 0, skipped: [src], made: made})
+    }
+  and each = (kids, i, d, acc) => if i >= len(kids) then Extension.pure(acc)
+    else Extension.flat_map(one(kids[i].ref, some(kids[i]), d, kids[i].name, acc.made),
+                            x => each(kids, i + 1, d, add(acc, x)));
+  Extension.map(one(src, none, into, name, []), x => omit(x, ["made"])));
 
 // ------------------------------------------------------------------------------------------------ diff
 
@@ -215,27 +290,100 @@ letrec rm = (r, recursive = false) => do Extension {
 let lines_of = s => (let ls = split(s, "\n"); if len(ls) > 0 && ls[len(ls) - 1] == "" then take(ls, len(ls) - 1) else ls);
 
 let mx = (a, b) => if a > b then a else b;
+let mn = (a, b) => if a < b then a else b;
 
-// LCS lengths of xs[i:] and ys[j:], as rows i = 0..len(xs) (pure; O(len(xs) * len(ys)): small files)
-let lcs_rows = (xs, ys) => reduce(reverse(range(0, len(xs))), [map(range(0, len(ys) + 1), _ => 0)], (rows, i) => (
-  let below = rows[0];
-  let row = reverse(reduce(reverse(range(0, len(ys))), [0], (acc, j) =>
-    concat([acc, [if xs[i] == ys[j] then below[j + 1] + 1 else mx(below[j], acc[len(acc) - 1])]])));
-  concat([[row], rows])));
+// Myers' O(ND) difference algorithm in linear space (E. W. Myers, "An O(ND) Difference Algorithm and Its
+// Variations", 1986, section 4b): find the middle snake of a shortest edit script, split there, recurse on both
+// halves; common prefixes and suffixes are cut first. Time O((N + M) D), space O(N + M) (D: lines changed).
 
-// the lines of a and b compared: {same: Bool, lines: ["  kept", "- removed", "+ added"]}
+// one round of furthest-reaching paths: {lo, hi, xs}, xs[(k - lo) / 2] the furthest x on diagonal k (k = x - y) for
+// k = lo, lo + 2, .. hi; -1 where no d-path stays inside the n x m grid. eq(x, y): line x equals line y.
+let fr_at = (v, k) => if k < v.lo || k > v.hi then -1 else v.xs[floor((k - v.lo) / 2)];
+let FR_NONE = {lo: 0, hi: -1, xs: []};
+letrec slide = (eq, n, m, x, y) => if x < n && y < m && eq(x, y) then slide(eq, n, m, x + 1, y + 1) else x;
+let fr_round = (eq, n, m, prev, d) => (
+  let lo0 = mx(-d, -m);
+  let lo = if (lo0 + d) % 2 == 0 then lo0 else lo0 + 1;
+  let hi0 = mn(d, n);
+  let hi = if (d - hi0) % 2 == 0 then hi0 else hi0 - 1;
+  {lo: lo, hi: hi, xs: if lo > hi then [] else map(range(0, floor((hi - lo) / 2) + 1), i => (
+    let k = lo + 2 * i;
+    let fd = fr_at(prev, k + 1);
+    let fr = fr_at(prev, k - 1);
+    let x = if d == 0 then 0 else mx(if fd >= 0 && fd - (k + 1) < m then fd else -1, if fr >= 0 && fr < n then fr + 1 else -1);
+    if x < 0 then -1 else slide(eq, n, m, x, x - k)))});
+
+// where a shortest edit script of xs[a0:a1] -> ys[b0:b1] can be cut in two: {x, y}, relative to a0 and b0. Forward
+// paths from the start and backward paths from the end grow a round at a time until they overlap on a diagonal.
+let middle = (xs, a0, a1, ys, b0, b1) => (
+  let n = a1 - a0;
+  let m = b1 - b0;
+  let delta = n - m;
+  let odd = delta % 2 != 0;
+  let fw = (x, y) => xs[a0 + x] == ys[b0 + y];
+  let bw = (x, y) => xs[a1 - 1 - x] == ys[b1 - 1 - y];
+  letrec go = (d, vf, vb) => (
+    let f = fr_round(fw, n, m, vf, d);
+    let hit = if !odd then none else find_in(range(0, len(f.xs)), i => (
+      let r = fr_at(vb, delta - (f.lo + 2 * i)); f.xs[i] >= 0 && r >= 0 && f.xs[i] + r >= n));
+    match hit {
+      some(i) => {x: f.xs[i], y: f.xs[i] - (f.lo + 2 * i)},
+      none => (
+        let b = fr_round(bw, n, m, vb, d);
+        let hit2 = if odd then none else find_in(range(0, len(b.xs)), i => (
+          let x = fr_at(f, delta - (b.lo + 2 * i)); b.xs[i] >= 0 && x >= 0 && x + b.xs[i] >= n));
+        match hit2 {
+          some(i) => (let k = delta - (b.lo + 2 * i); {x: fr_at(f, k), y: fr_at(f, k) - k}),
+          none => go(d + 1, f, b)
+        })
+    });
+  go(0, FR_NONE, FR_NONE));
+
+// the edit script of xs[a0:a1] -> ys[b0:b1]: [{op, a, b}], op " " (kept: xs[a] == ys[b]), "-" (xs[a] removed; b:
+// where it was in ys) or "+" (ys[b] added; a: where it goes in xs)
+letrec diff_range = (xs, a0, a1, ys, b0, b1) => (
+  letrec pre = p => if a0 + p < a1 && b0 + p < b1 && xs[a0 + p] == ys[b0 + p] then pre(p + 1) else p;
+  let p = pre(0);
+  letrec suf = s => if a1 - s > a0 + p && b1 - s > b0 + p && xs[a1 - 1 - s] == ys[b1 - 1 - s] then suf(s + 1) else s;
+  let s = suf(0);
+  let c0 = a0 + p;
+  let c1 = a1 - s;
+  let e0 = b0 + p;
+  let e1 = b1 - s;
+  let keep = (i, j, c) => map(range(0, c), t => {op: " ", a: i + t, b: j + t});
+  let mid = if c0 == c1 then map(range(e0, e1), j => {op: "+", a: c0, b: j})
+    else if e0 == e1 then map(range(c0, c1), i => {op: "-", a: i, b: e0})
+    else (let sp = middle(xs, c0, c1, ys, e0, e1);
+          concat([diff_range(xs, c0, c0 + sp.x, ys, e0, e0 + sp.y), diff_range(xs, c0 + sp.x, c1, ys, e0 + sp.y, e1)]));
+  concat([keep(a0, b0, p), mid, keep(c1, e1, s)]));
+
+// the shortest edit script turning the list xs into ys (see diff_range)
+let edits = (xs, ys) => diff_range(xs, 0, len(xs), ys, 0, len(ys));
+
+// an edit as a line: "  kept", "- removed", "+ added"
+let edit_line = (xs, ys, e) => e.op + " " + (if e.op == "+" then ys[e.b] else xs[e.a]);
+
+// the changes with `context` kept lines around them, like a unified diff: [{a, a_len, b, b_len, lines}] (a, b: the
+// first line's number in each, from 1)
+let hunks = (es, xs, ys, context = 3) => (
+  let changed = filter(range(0, len(es)), i => es[i].op != " ");
+  let starts = filter(range(0, len(changed)), j => j == 0 || changed[j] - changed[j - 1] > 2 * context);
+  map(range(0, len(starts)), g => (
+    let first = changed[starts[g]];
+    let last = changed[if g + 1 < len(starts) then starts[g + 1] - 1 else len(changed) - 1];
+    let part = take(drop(es, mx(0, first - context)), mn(len(es), last + context + 1) - mx(0, first - context));
+    {a: part[0].a + 1, a_len: count(part, e => e.op != "+"), b: part[0].b + 1, b_len: count(part, e => e.op != "-"),
+     lines: map(part, e => edit_line(xs, ys, e))})));
+
+// the lines of a and b compared: {same: Bool, lines: ["  kept", "- removed", "+ added"] (all of them), hunks (the
+// changes in context: see hunks)}
 let diff = (a, b) => do Extension {
   x <- cat(a);
   y <- cat(b);
   let xs = lines_of(x);
   let ys = lines_of(y);
-  let t = lcs_rows(xs, ys);
-  let out = (letrec go = (i, j, acc) =>
-    if i < len(xs) && j < len(ys) && xs[i] == ys[j] then go(i + 1, j + 1, concat([acc, ["  " + xs[i]]]))
-    else if i < len(xs) && (j == len(ys) || t[i + 1][j] >= t[i][j + 1]) then go(i + 1, j, concat([acc, ["- " + xs[i]]]))
-    else if j < len(ys) then go(i, j + 1, concat([acc, ["+ " + ys[j]]]))
-    else acc; go(0, 0, []));
-  <- Extension.pure({same: x == y, lines: out})
+  let es = edits(xs, ys);
+  <- Extension.pure({same: x == y, lines: map(es, e => edit_line(xs, ys, e)), hunks: hunks(es, xs, ys)})
 };
 
 // ------------------------------------------------------------------------------------------------ search

@@ -419,7 +419,8 @@ class EffectContext:
         """Would the current context allow `action` on resource `ref` (a RefValue or (type, id))? A reference to a
         resource type of another provider is canonicalized first (anything that can't be validated is refused); a
         provider's own references are taken as it gives them (it is trusted, and it is the one that canonicalizes
-        them)."""
+        them). Under execute_async, a reference a busy provider process would canonicalize is refused (it never
+        waits: docs/PROTOCOL.md)."""
         from .host import RefValue
         if not isinstance(ref, RefValue):
             ref = RefValue(*ref)

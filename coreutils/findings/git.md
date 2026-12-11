@@ -1,6 +1,6 @@
 # git: findings
 
-Workstream: `providers/git` (binary `cu-git REPO`), tests `tests/test_git.py` (19 tests). Std only; git is always
+Workstream: `providers/git` (binary `cu-git REPO`), tests `tests/test_git.py` (21 tests). Std only; git is always
 an argument array with `--literal-pathspecs`, `--no-pager`, `-c core.fsmonitor=false` and `--end-of-options`.
 
 ## What was built
@@ -54,7 +54,7 @@ characters read literally, and Unicode names.
 | G10 | stat | `modified` is `unknown("git records no time for a file, only for commits")` for entries, `known(committer time)` for a Commit; Known<T> says exactly that and `ls_long`/`du` cope | helped |
 | G11 | streams | A blob stream owns a `git cat-file` process. Closing the reader early (`head`) dropped the `Child` without killing or reaping it: the process stayed blocked on its pipe, then a zombie until the provider exited. Fixed with a kill-and-wait on drop; regression test `test_a_stream_closed_early_leaves_no_process` (fails on the old code: verified) | fixed |
 | G12 | sdk/rust | Handlers are `'static` closures: the repository is shared through `Rc<Git>` captured by each; canonicalizers are closures too, so one can run git. Fine. A canonicalizer can only answer `None` (no reason): refusals are all alike, as the spec wants | helped |
-| G13 | protocol | One request at a time per provider, no cancel: a search over a big repository blocks every other git call (and canonicalization of every Commit/Entry reference, so policies' requests wait too) | open (protocol) |
+| G13 | protocol | One request at a time per provider: a search over a big repository blocks every other git call (and canonicalization of every Commit/Entry reference, so policies' requests wait too). The protocol has `cancel` now (docs/PROTOCOL.md, "Asynchronous executions and cancellation": `async.timeout` under `execute_async` cancels the request), but cu-git doesn't watch `ctx.cancelled()`: a cancelled search runs to its end, and past the host's `cancel_grace` (5 s) the host stops cu-git and every later git call fails | open (provider: watch the cancel; multiplexing: protocol) |
 
 ## Review round (adversarial review, 2026-12-11)
 

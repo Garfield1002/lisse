@@ -171,9 +171,9 @@ not this provider). `ps` with ~1500 per-process `allows` callbacks under a Lisse
   (15 lines).
 - `$record` escaping of a record argument with `$` keys (exec's `env` map) is unescaped by hand: the Rust SDK hands
   raw wire JSON, so every handler must know the protocol's conventions (`$ref`, `$tag`, `$bytes`, `$record`).
-- `wait({seconds})` blocks the provider up to 300 s (finding 1).
-- `ProcessProvider.close()` closes stdin and waits, but leaves the provider's stdout pipe open (ResourceWarning in
-  every test): tests close `p.proc.stdout` themselves.
+- `wait({seconds})` blocks the provider up to 300 s unless the host cancels it (finding 1: it watches the token).
+- `ProcessProvider.close()` closed stdin and waited, but left the provider's stdout pipe open (ResourceWarning in
+  every test): tests closed `p.proc.stdout` themselves. Fixed in lisse/sdk.py (fs.md 11).
 - Handlers are `FnMut + 'static`, not `Send`: shared state is `Rc<RefCell<_>>`, output pipes are drained by threads
   into `Arc<Mutex<_>>` buffers; that combination was easy.
 

@@ -797,5 +797,77 @@ class OwnAddresses(HttpCase):
             self.assertEqual(self.go(f'cu.cat(ref("Url", {lisse_str(f"http://{a}:{port}/")}))'), "hi")
 
 
+class Cancel(HttpCase):
+    """A cancelled request (async.timeout) ends in the provider at once, whatever it waits for (the head, the body,
+    a chunk, curl): the host never has to stop it after cancel_grace, and the next call is served. (It used to ignore
+    the cancel: a server slower than cancel_grace got cu-http stopped, and every later http call failed.)"""
+    serve, raw_url = Hostile.serve, Hostile.raw_url
+    extra_args = []
+    tls = None
+
+    def setUp(self):
+        super().setUp()
+        self.http.close()
+        self.http.proc.stdout.close()
+        # a short grace: the old provider, waiting 4 s on the server, is stopped past it
+        self.http = ProcessProvider([BIN, "--timeout", "10"] + self.extra_args, stderr=self.errlog, cancel_grace=1.0)
+        self.rt = lisse.Runtime(modules=lisse.DictLoader({"iface": lib("interfaces.lis"), "cu": lib("cu.lis")}))
+        self.rt.register(self.http)
+
+    def cancelled_then_served(self, call, base=None):
+        import asyncio
+        m = self.rt.run(f"attempt(async.timeout({call}, 0.3))")
+        t = time.monotonic()
+        v = asyncio.run(self.rt.execute_async(m, context=self.ctx("auth.allow_all")))
+        self.assertEqual((v.tag, v.value["code"]), ("err", "timeout"))
+        self.assertLess(time.monotonic() - t, 1.5)
+        t = time.monotonic()
+        u = f'ref("Url", {lisse_str((base or self.base) + "/hello.txt")})'
+        self.assertEqual(self.go(f"cu.cat({u})").encode(), HELLO)    # (behind the cancelled request, if still busy)
+        self.assertLess(time.monotonic() - t, 0.9, "the cancelled request held the provider")
+        self.assertIsNone(self.http.proc.poll(), "the provider was stopped")
+
+    def stalled(self, head):
+        """A raw server that sends `head` (and maybe some body), then nothing for 4 s."""
+        def h(c):
+            c.sendall(head)
+            time.sleep(4)
+        port, _ = self.serve(h, **({"tls": self.tls} if self.tls else {}))
+        return port
+
+    def test_a_cancelled_wait_for_the_head(self):
+        port = self.stalled(b"")
+        self.cancelled_then_served(f"http.get({{of: {self.raw_url(port)}}})")
+
+    def test_a_cancelled_wait_for_the_body(self):
+        port = self.stalled(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nonly a few")
+        self.cancelled_then_served(f"cu.cat({self.raw_url(port)})")
+
+    def test_a_cancelled_wait_for_a_chunk(self):
+        port = self.stalled(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+        self.cancelled_then_served(f'http.digest({{of: {self.raw_url(port)}, algorithm: "sha256"}})')
+
+
+class CancelHttps(Cancel):
+    """The same through curl: its output is read in slices, and curl is stopped on a cancel."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="cu-https-")
+        self.addCleanup(shutil.rmtree, d)
+        self.tls = make_cert(d)
+        if self.tls is None or shutil.which("curl") is None:
+            self.skipTest("openssl or curl not available")
+        self.extra_args = ["--cacert", self.tls[0]]
+        super().setUp()
+
+    def cancelled_then_served(self, call, base=None):
+        srv = Server(tls=self.tls)
+        self.addCleanup(srv.close)
+        super().cancelled_then_served(call.replace('"http://', '"https://'), base=f"https://127.0.0.1:{srv.port}")
+        left = subprocess.run(["ps", "--ppid", str(self.http.proc.pid), "-o", "pid="],
+                              capture_output=True, text=True).stdout.split()
+        self.assertEqual(left, [], "curl was left behind")
+
+
 if __name__ == "__main__":
     unittest.main()

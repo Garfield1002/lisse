@@ -41,13 +41,15 @@ provider's scratch copy"; its doc says so.
 
 ### 2. Two providers, one secret: a hidden variable reaches a child process. Open (host)
 
-Every provider process inherits the host's whole environment: `ProcessProvider(argv, stderr)` has no `env` (or
-`cwd`) parameter, so the host can't give a provider less. A policy that hides `TOKEN` from `env.get` doesn't stop
+Every provider process inherits the host's whole environment by default: `ProcessProvider(argv, stderr)` had no
+`env` parameter, so the host couldn't give a provider less (`env=` exists now, fs.md 10; the default is still
+everything, and there is no `cwd`). A policy that hides `TOKEN` from `env.get` doesn't stop
 `proc.exec({argv: ["printenv", "TOKEN"]})`: cu-proc passes its own environment to its children, and the program reads
 the child's output (test_a_hidden_variable_reaches_a_child_unless_the_policy_requires_clear_env). Authority over one
 secret lives in two providers, and the policy can only close the gap by looking at exec's *arguments*
 (`r.args?.clear_env ?? false`), not in terms of the variable. Proposed fixes: `ProcessProvider(argv, env=...)` so the
-administrator decides what each provider inherits (lisse/sdk.py: one parameter passed to Popen); and cu-proc could
+administrator decides what each provider inherits (lisse/sdk.py: one parameter passed to Popen; done, fs.md 10, but
+only for a host that asks); and cu-proc could
 start children with an empty environment unless given one (a provider choice; I left the Unix default so `exec`
 behaves like a shell would, and recorded it). The test also shows the workaround: the strict policy plus `export`.
 

@@ -1,7 +1,7 @@
 # Findings: the `fs` provider (cu-fs) and the provider SDK/protocol
 
 Workstream: `coreutils/providers/fs` (binary `cu-fs`), `sdk/rust/**`, `lisse/sdk.py`, `docs/PROTOCOL.md`.
-Tests: `coreutils/tests/test_fs.py` (22 tests: the real binary, driven from Lisse under real policies),
+Tests: `coreutils/tests/test_fs.py` (26 tests: the real binary, driven from Lisse under real policies),
 `tests/test_providers.py` (+9 tests for the SDK/protocol), `cargo test` in `sdk/rust` (8, run by the suite) and in
 `cu-fs` (4: canonical paths, globs, SHA-256 vectors).
 
@@ -88,8 +88,7 @@ folders are never opened or listed, by targeted ops, walks and the domain search
     `stream.copy` whose source failed, ended with the host *closing* the writer, which a provider can't tell from a
     deliberate close: half a file replaced the old one (reproduced on cu-fs). `test_an_abandoned_writer_is_never_committed`
     (was an expectedFailure, now passes; the temporary file is removed too). Note: archive's
-    `test_a_failed_copy_does_not_replace_a_staged_archive` is now an *unexpected success* for the same reason — the
-    archive workstream should flip it.
+    `test_a_failed_copy_does_not_replace_a_staged_archive` passes for the same reason (its marker since removed).
 
 All verified to fail on the old code (a `git worktree` of HEAD with the new tests copied in).
 
@@ -151,9 +150,12 @@ batch), see open item O4.
 - **O4. No batching for generic consumers.** A generic walk makes one decided invocation per entry (`stat` of 10,000
   files = 10,000 policy decisions and 10,000 round trips). A `traverse` that a host could execute as one batched
   invocation per provider (or interface ops over lists of refs) would close most of the 5–20× gap.
-- **O5. No cancel.** `fs.grep /` runs to completion; the host can't interrupt a provider mid-invoke. Side effect of
-  `allows_each`: once the host's `poll` cancels, every later callback is answered false, so walks that ask stop
-  reading at the next folder — cancellation-by-policy, at folder granularity, only for ops that ask.
+- **O5. The cancel isn't watched.** The protocol has `cancel` now (docs/PROTOCOL.md, "Asynchronous executions and
+  cancellation": `async.timeout` under `execute_async` sends it), but cu-fs never looks at `ctx.cancelled()`:
+  `fs.grep /` runs to completion, and past the host's `cancel_grace` (5 s) the host stops cu-fs and every later fs
+  call fails. What stops a walk early today: callbacks of a cancelled request are answered false (as they are once
+  the host's `poll` cancels), so walks that ask stop reading at the next folder — at folder granularity, only for
+  ops that ask. Open (provider: check the token in the walks).
 - **O6. Action vocabulary is a convention.** The request carries `action`, not the interface. A generic read-only
   policy works only because the consumer workstream fixed a suffix convention (`*.read`, `search`); cu-fs adopted
   it (`content.read`, `entry.read`, `tree.read`, `content.write`, `entry.remove`, `entry.create`, `entry.write`,

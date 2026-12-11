@@ -31,8 +31,9 @@ Workstream: `coreutils/providers/http` (binary `cu-http`), tests `coreutils/test
   5) are followed only when the policy allows the URL they lead to.
 * Counts: 30 Python tests (26 pass, 4 `expectedFailure` documenting open Lisse gaps, F1/F3; they turn into
   "unexpected success" when fixed), 5 Rust unit tests (canonical forms, joins, address classes, sha256, dates).
-  Review round: +11 Python tests (41), +2 Rust unit tests (7).
-  About 1450 lines of Rust (url 340, net 160, fetch 470, main 330, util 150).
+  Review round: +11 Python tests (41), +2 Rust unit tests (7). Cancel (F3): +6 (47). No `expectedFailure` is left
+  (F1 and F3 are fixed).
+  About 1770 lines of Rust (url 340, net 170, fetch 740, main 370, util 150).
 
 ## The question: generic consumers on a URL
 
@@ -69,7 +70,8 @@ Line-wise consumers pay the interpreter per line (~0.1 ms); anything that stays 
 
 ### F1. A failed execution commits its open writers (half a download becomes the file; half a PUT is sent as whole)
 
-**Status: open (Lisse host). Three tests document it** (`expectedFailure`: `Faults.test_a_failed_copy_commits_nothing`,
+**Status: fixed in the Lisse host (consumers.md C4: a writer still open at the execution's end is aborted, never
+closed). Three tests document it** (were `expectedFailure`, now pass: `Faults.test_a_failed_copy_commits_nothing`,
 `Faults.test_abandoned_writer_is_never_a_complete_put`, `ToFiles.test_a_cut_download_leaves_no_file`).
 
 `cu.cp(ref("Url", ".../cut"), ref("File", "/tmp/x/cut.txt"))` where the server promises 1000 bytes and sends 10:
@@ -141,13 +143,15 @@ What it cost / what Lisse lacks:
    the host words target refusals uniformly (§5), a provider's own `denied` passes through with whatever message it
    wrote; nothing tells provider authors to scrub it.
 6. DNS lookups (`ToSocketAddrs`) have no timeout in std; a hung resolver hangs the operation and, with F3, the whole
-   provider. Open (grovy runs lookups on bounded threads; doable here, not done).
+   provider. Partly fixed: the lookup runs on a thread of its own and the operation stops waiting for it when the
+   host cancels the request (F3); without a cancel (a synchronous `execute`) it still waits as long as the resolver
+   does, and a cancelled lookup's thread lingers until the resolver answers.
 
 ### F3. A process provider's call blocked the event loop: `async.timeout` couldn't bound a slow server
 
-**Status: fixed in the Lisse host and protocol (2026-12-11); cu-http doesn't watch the cancel yet (below). Test:
+**Status: fixed in the Lisse host and protocol (2026-12-11), and cu-http watches the cancel (below). Test:
 `Async.test_timeout_bounds_a_slow_server` (was expectedFailure, now passes); lisse `tests/test_providers.py`
-`Async` (a Python fixture provider, fails on the old code).**
+`Async` (a Python fixture provider, fails on the old code); `Cancel`, `CancelHttps` (below).**
 
 `async.timeout(http.get({of: slow}), 0.5)` under `execute_async`, with a server that answers after 3 s: returned the
 value after 3 s; no `timeout`. And `async.spawn(http.get(slow))` followed by `async.sleep(0.1)` took 3 s: the
@@ -160,12 +164,18 @@ event loop's thread. A task cancelled while it waits (a timeout, a race) sends t
 `{"cancel": n}`; the answer is discarded, a stream it made released, a stream it read abandoned (PROTOCOL.md
 "Asynchronous executions and cancellation"). The timeout now returns at 0.5 s.
 
-What remains: cu-http's handlers don't look at `ctx.cancelled()` / `ctx.cancel_token()` (socket reads block up to
-`--timeout`), so after a timeout the provider still finishes the request (its answer thrown away) and later http
-requests wait behind it; past the host's `cancel_grace` (5 s by default) the host stops the process and every later
-http request fails (`failed`, "was stopped"). To do: check the token between reads (a short socket read timeout in a
-loop) and in curl's wait. And requests are still not multiplexed: two downloads in `async.all` are serialized, a slow
-body read holds every other http operation (bound it with `async.timeout`).
+cu-http then ignored the cancel: after a timeout it still finished the request (its answer thrown away), later
+http requests waited behind it, and past the host's `cancel_grace` (5 s by default) the host stopped the process:
+every later http request failed (`failed`, "was stopped"). Fixed (`fetch.rs`): every wait looks at the token
+(`ctx.cancel_token()`, which a body stream keeps, so a later read's cancel is seen) every 20 ms. Socket reads and
+writes wait in 20 ms slices (`Timed`, `send_all`; --timeout and --max-time bound them as before); curl's output is
+read through a channel fed by a thread (`Pumped`), and curl is killed on a cancel; the name lookup and the
+connection run on a thread the request stops waiting for. A cancelled request answers within ~20 ms. Tests:
+`Cancel` / `CancelHttps` (a server silent for 4 s, while waiting for the head, a Content-Length body, a chunk;
+`cancel_grace=1`; the next call is served at once, no curl left): fail on the old code (the provider stopped, the
+next call refused). Left: a write to curl's stdin (a PUT over https) is a blocking pipe write, not watched (curl's
+--speed-time bounds it to --timeout). And requests are still not multiplexed: two downloads in `async.all` are
+serialized, a slow body read holds every other http operation (bound it with `async.timeout`).
 
 ### F4. Streams couldn't fail: a cut body read as a complete one
 
@@ -176,7 +186,7 @@ The Rust SDK's `Out::Stream(Iterator<Item = Item>)` had no way to fail: a body t
 or last chunk could only end early, which every consumer takes as a complete file (`cu.cp` would have written a
 truncated file with no fault at all). My first version emitted a last non-Bytes item so byte consumers would fault on
 it (wrong code, confusing message). The host side already turned a read's `error` reply into a fault; only the SDK
-lacked it. Remaining: F1 (the fault comes, but the half copy is still committed).
+lacked it. (F1, the half copy being committed after the fault, is fixed too.)
 
 ### F5. Redirects are new resources the policy never saw
 
@@ -292,9 +302,8 @@ argument" refusal; their behaviour (and the uncapped tests') was checked with th
   * `digest` stops at `--digest-max` (1 GiB, `too_large`); `open_at` refuses to read and drop more than
     `--skip-max` (16 MiB) when the server ignores Range (was: any offset, skipped in one blocking call).
   What remains: a synchronous operation (get, digest, stat, open_at's skip) still holds every other client for up
-  to `--max-time`; F3's fix lets the program bound it (a timeout cancels the request), but cu-http doesn't watch the
-  cancel yet, so the provider stays held until the request ends. DNS lookups are still
-  unbounded (F2.6).
+  to `--max-time` unless the program bounds it: under `execute_async` a timeout cancels the request and cu-http
+  stops at once (F3). DNS lookups are unbounded unless cancelled (F2.6).
 * **R3. https hang on a refused head (HIGH).** When `read_head` refused curl's output (over 200 headers, then a big
   body), `finish` waited for curl while curl waited on a full stdout pipe nobody read: forever. Fixed: the reader is
   dropped and curl killed before the wait, unless curl itself ended its output (then its exit and message are the

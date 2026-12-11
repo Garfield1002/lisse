@@ -126,6 +126,13 @@ fn stat_record(kind: &str, size: Json, modified: Json, name: &str) -> Json {
 fn entry(rtype: &str, id: &str, name: &str, kind: &str) -> Json {
     Json::obj(&[("ref", Json::reference(rtype, id)), ("name", Json::str(name)), ("kind", Json::str(kind))])
 }
+/// A process as a list entry: kind other (no content of its own); container (the catalogue's field, so a walk
+/// descends into its children) when listed as a child, so a tree of a process is a process tree; not in the flat
+/// table, where every process is already listed once (a walk of the table would list each again under its parent).
+fn process_entry(id: &str, name: &str, container: bool) -> Json {
+    Json::obj(&[("ref", Json::reference("Process", id)), ("name", Json::str(name)), ("kind", Json::str("other")),
+                ("container", Json::Bool(container))])
+}
 fn signame(n: i32) -> String {
     match n {
         1 => "HUP", 2 => "INT", 3 => "QUIT", 4 => "ILL", 6 => "ABRT", 7 => "BUS", 8 => "FPE", 9 => "KILL",
@@ -355,6 +362,7 @@ fn reaper(leaders: Arc<Mutex<std::collections::BTreeSet<u32>>>) {
 struct Buf {
     data: Vec<u8>,
     eof: bool,
+    removed: bool, // cu.entry:Removable: its bytes are forgotten; every use is not_found
     dropped: u64,
     modified: f64,
 }
@@ -364,7 +372,7 @@ struct Pipe {
 }
 impl Pipe {
     fn new(t: f64) -> Arc<Pipe> {
-        Arc::new(Pipe { buf: Mutex::new(Buf { data: vec![], eof: false, dropped: 0, modified: t }), cv: Condvar::new() })
+        Arc::new(Pipe { buf: Mutex::new(Buf { data: vec![], eof: false, removed: false, dropped: 0, modified: t }), cv: Condvar::new() })
     }
 }
 
@@ -396,6 +404,10 @@ fn drain<R: Read + Send + 'static>(mut r: R, pipe: Arc<Pipe>) {
 /// How often a waiting read looks at the host's cancel.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
+fn removed_err() -> EffectError {
+    err("not_found", "this output was removed")
+}
+
 fn cancelled() -> EffectError {
     err("cancelled", "the host cancelled the read")
 }
@@ -413,6 +425,9 @@ impl Iterator for PipeReader {
     fn next(&mut self) -> Option<Self::Item> {
         let mut b = self.pipe.buf.lock().unwrap();
         loop {
+            if b.removed {
+                return Some(Err(removed_err()));
+            }
             if self.off < b.data.len() {
                 let end = (self.off + CHUNK).min(b.data.len());
                 let v = b.data[self.off..end].to_vec();
@@ -447,6 +462,9 @@ impl Iterator for TailReader {
     fn next(&mut self) -> Option<Self::Item> {
         let mut b = self.pipe.buf.lock().unwrap();
         loop {
+            if b.removed {
+                return Some(Err(removed_err()));
+            }
             if self.off < b.data.len() {
                 let end = (self.off + CHUNK).min(b.data.len());
                 let item = Json::obj(&[("offset", num(self.off as f64)),
@@ -632,8 +650,8 @@ fn signal_group(job: &Job, sig: i32) -> bool {
     }
     false
 }
-const ENTRIES: &str = "List<{ref: Any, name: Str, kind: Str}>";
-const STAT: &str = "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}";
+const ENTRIES: &str = "List<{ref: Any, name: Str, kind: Str, container?: Bool}>";
+const STAT: &str = "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str, container?: Bool}";
 
 fn valid_owner(o: &str) -> bool {
     !o.is_empty() && o.len() <= 64 && o != "." && o != ".."
@@ -674,13 +692,20 @@ fn with_job<T>(jobs: &Jobs, id: &str, f: impl FnOnce(&mut Job) -> Result<T, Effe
 
 fn output_pipe(jobs: &Jobs, id: &str) -> Result<(Arc<Pipe>, String), EffectError> {
     let (job, which) = id.rsplit_once('/').ok_or_else(|| err("not_found", "not an output"))?;
-    with_job(jobs, job, |j| Ok((if which == "stderr" { j.err.clone() } else { j.out.clone() }, which.to_string())))
+    let pipe = with_job(jobs, job, |j| Ok(if which == "stderr" { j.err.clone() } else { j.out.clone() }))?;
+    if pipe.buf.lock().unwrap().removed {
+        return Err(err("not_found", &format!("no output {id} (removed)")));
+    }
+    Ok((pipe, which.to_string()))
 }
 
 fn read_all(pipe: &Arc<Pipe>) -> Result<String, EffectError> {
     let mut b = pipe.buf.lock().unwrap();
-    while !b.eof {
+    while !b.eof && !b.removed {
         b = pipe.cv.wait(b).unwrap();
+    }
+    if b.removed {
+        return Err(removed_err());
     }
     if b.dropped > 0 {
         return Err(err("failed", &format!("the output is longer than the {OUTPUT_MAX} bytes kept")));
@@ -831,7 +856,7 @@ fn visible(ctx: &mut Ctx, only_children_of: Option<u32>) -> Result<Vec<Json>, Ef
         if !ctx.allows("proc.entry.read", "Process", &id) {
             continue; // never revealed: not named, not counted
         }
-        out.push((pid.to_string(), entry("Process", &id, &pid.to_string(), "other")));
+        out.push((pid.to_string(), process_entry(&id, &pid.to_string(), only_children_of.is_some())));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out.into_iter().map(|(_, e)| e).collect())
@@ -891,11 +916,15 @@ fn main() {
     let hh = h.clone();
     p.effect(
         Effect::new("stat", "{of: Ref<Process>}", STAT).action("proc.entry.read").target("of")
-            .doc("kind other, size unknown, modified: when it started, name: its program's name."),
+            .doc("kind other, container (its children), size unknown, modified: when it started, name: its \
+                  program's name."),
         move |_, args| {
             let (_, st) = current(args.get("of")?.ref_id()?)?;
-            Ok(Out::Value(stat_record("other", unknown("a process has no content of its own"), hh.started(&st),
-                                      &st.name)))
+            let mut r = stat_record("other", unknown("a process has no content of its own"), hh.started(&st), &st.name);
+            if let Json::Obj(m) = &mut r {
+                m.insert("container".into(), Json::Bool(true));
+            }
+            Ok(Out::Value(r))
         },
     );
     let hh = h.clone();
@@ -1037,11 +1066,16 @@ fn main() {
             let mut out = vec![];
             if let (true, Some(pid)) = (running, proc_id) {
                 if ctx.allows("proc.entry.read", "Process", &pid) {
-                    out.push(entry("Process", &pid, "process", "other"));
+                    out.push(process_entry(&pid, "process", true));
                 }
             }
-            out.push(entry("Output", &format!("{id}/stderr"), "stderr", "file"));
-            out.push(entry("Output", &format!("{id}/stdout"), "stdout", "file"));
+            let (o, e) = with_job(&j, &id, |job| Ok((job.out.clone(), job.err.clone())))?;
+            if !e.buf.lock().unwrap().removed {
+                out.push(entry("Output", &format!("{id}/stderr"), "stderr", "file"));
+            }
+            if !o.buf.lock().unwrap().removed {
+                out.push(entry("Output", &format!("{id}/stdout"), "stdout", "file"));
+            }
             Ok(Out::Value(Json::Arr(out)))
         },
     );
@@ -1155,6 +1189,28 @@ fn main() {
     );
     let j = jobs.clone();
     p.effect(
+        Effect::new("out_remove", "{of: Ref<Output>}", "Null").action("proc.entry.remove").target("of")
+            .doc("Forget an output of a job that has ended (cu.entry:Removable: its bytes are freed; reading it is \
+                  not_found after). So `rm -r` of an ended job removes its outputs, then the job."),
+        move |_, args| {
+            let id = args.get("of")?.ref_id()?.to_string();
+            let (pipe, _) = output_pipe(&j, &id)?;
+            let job = id.rsplit_once('/').map(|x| x.0).unwrap_or("");
+            if !with_job(&j, job, |jb| Ok(jb.exit().done))? {
+                return Err(err("failed", &format!("job {job} is still running: stop it first")));
+            }
+            let mut b = pipe.buf.lock().unwrap();
+            if !b.eof {
+                return Err(err("failed", &format!("{id} is still open (a process the job left holds it)")));
+            }
+            b.removed = true;
+            b.data = vec![];
+            pipe.cv.notify_all();
+            Ok(Out::Value(Json::Null))
+        },
+    );
+    let j = jobs.clone();
+    p.effect(
         Effect::new("out_bounds", "{of: Ref<Output>}", "{start: Int, end: Int}").action("proc.content.read")
             .target("of").doc("Retained: start 0 (nothing before is dropped), end: the bytes output so far."),
         move |_, args| {
@@ -1195,6 +1251,7 @@ fn main() {
         ("Exec", "cu.content:Writable", ("create", "exec_create")),
         ("Output", "std.content:Readable", ("get", "out_get")),
         ("Output", "cu.entry:Stat", ("stat", "out_stat")),
+        ("Output", "cu.entry:Removable", ("remove", "out_remove")),
     ] {
         p.implements(t, i, &[ops]);
     }

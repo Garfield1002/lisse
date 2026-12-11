@@ -313,20 +313,27 @@ def _op_pipe(rt, ex, st, a):
         _reauthorize(rt, dst, "copy", st)
 
     def close_both():
-        """Close both ends, each whatever the other does; the first failure is raised after both are closed."""
+        """Close both ends, each whatever the other does: (the ends' close results, possibly awaitables to be awaited
+        whatever happened to the other end, the first synchronous failure or None)."""
         src.closed = dst.closed = True
         out, err = [], None
         for end in (src.end, dst.end):
             try:
-                out.append(_provider_call("close", end.close))
+                out.append((end, _provider_call("close", end.close)))
             except Fault as f:
                 err = err or f
-        if err is not None:
-            for r in out:
-                if inspect.isawaitable(r) and hasattr(r, "close"):
-                    r.close()
-            raise err
-        return out
+        return out, err
+
+    def abort_unclosed():
+        """The writer's close never ran (it would wait, or was cancelled before it started): abort it, without
+        waiting (never left open and looking committed)."""
+        abort = getattr(dst.end, "abort", None)
+        try:
+            r = abort() if abort is not None else None
+            if inspect.isawaitable(r) and hasattr(r, "close"):
+                r.close()
+        except Exception:
+            pass
 
     def step_sync():
         n = 0
@@ -348,9 +355,18 @@ def _op_pipe(rt, ex, st, a):
                     w.close()
                 raise Fault("unsupported", "copy would wait: it needs an asynchronous execution (execute_async)")
             n += 1
-        for r in close_both():
-            if inspect.isawaitable(r) and hasattr(r, "close"):
-                r.close()
+        out, err = close_both()
+        for end, r in out:
+            if inspect.isawaitable(r):
+                # a close that would wait didn't happen: a writer is aborted (never left looking committed)
+                if hasattr(r, "close"):
+                    r.close()
+                if end is dst.end:
+                    abort_unclosed()
+                err = err or Fault("unsupported", "copy would wait: it needs an asynchronous execution "
+                                   "(execute_async)")
+        if err is not None:
+            raise err
         return n
 
     async def step_async():
@@ -370,13 +386,21 @@ def _op_pipe(rt, ex, st, a):
                 await _provider_await("copy", w)
             n += 1
             await asyncio.sleep(0)               # let other tasks run between items
-        err = None
-        for r in close_both():                  # await every close, whatever the others do
+        out, err = close_both()
+        for i, (_, r) in enumerate(out):        # await every close, whatever the others do
             if inspect.isawaitable(r):
                 try:
                     await _provider_await("close", r)
                 except Fault as f:
                     err = err or f
+                except BaseException:
+                    # cancelled: a close not started yet never runs, so its writer is aborted (never left open)
+                    for end, later in out[i + 1:]:
+                        if inspect.isawaitable(later) and hasattr(later, "close"):
+                            later.close()
+                            if end is dst.end:
+                                abort_unclosed()
+                    raise
         if err is not None:
             raise err
         return n
