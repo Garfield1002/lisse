@@ -475,28 +475,57 @@ def _cpr_from(cx):
         r = cx.run(f'cu.cp_r({cx.smp["c"]}, ref("MockFile", "/cpr"), {q(cx.type)})')
         got = _mock_tree(mock["cpr"][cx.type])
     bad = cx.check(cx.smp["ctree"], got)
-    return bad or (None if not r["skipped"] else f"skipped {lisse.show(r['skipped'], limit=80)}")
+    return bad or (f"errors {lisse.show(r['errors'], limit=80)}" if r["errors"] else
+                   f"skipped {lisse.show(r['skipped'], limit=80)}" if r["skipped"] else None)
 
 
 def _cpr_to(cx):
     src = cx.fx.path("tree/sub") if cx.type != "MockFile" else None
     srcref = ref("File", src) if src else ref("MockFile", "/docs/deep")
     want = tree_of(src) if src else {"c.md": b"# title\nbody with alpha\n"}
-    cx.run(f'cu.cp_r({srcref}, {cx.smp["into"]}, "cpr-in")')
-    return _eq(cx.smp["into_back"](cx), want)
+    r = cx.run(f'cu.cp_r({srcref}, {cx.smp["into"]}, "cpr-in")')
+    return f"errors {lisse.show(r['errors'], limit=80)}" if r["errors"] else _eq(cx.smp["into_back"](cx), want)
+
+
+NO_EOL = "\\ No newline at end of file"
+
+
+def expected_diff(a, b):
+    """What cu.diff must give for a and b = changed(a) (only the first line differs), in order, worked out here
+    without cu.lis: {lines, hunks} as diff -u has them (NO_EOL after a last line without "\\n")."""
+    def split(t):
+        t = t.decode("utf-8", "replace")
+        ls = t.split("\n")
+        return (ls[:-1] if ls[-1] == "" else ls), (t == "" or t.endswith("\n"))
+    al, a_eol = split(a)
+    bl, b_eol = split(b)
+    assert al[1:] == bl[1:] and (len(al) == 1 or a_eol == b_eol)
+    out = ["- " + al[0]] + ([] if len(al) > 1 or a_eol else [NO_EOL])
+    out += ["+ " + bl[0]] + ([] if len(bl) > 1 or b_eol else [NO_EOL])
+    rest = []
+    for i, x in enumerate(al[1:], 1):
+        rest += ["  " + x] + ([NO_EOL] if i == len(al) - 1 and not a_eol else [])
+    ctx, part = 0, []                   # the hunk: the change and 3 lines of context after it
+    for x in rest:
+        if x == NO_EOL or ctx < 3:
+            part.append(x)
+            ctx += x != NO_EOL
+        else:
+            break
+    return {"lines": out + rest, "hunks": [{"a": 1, "a_len": 1 + ctx, "b": 1, "b_len": 1 + ctx, "lines": out + part}]}
 
 
 def _diff(cx):
     e = cx.smp["e"]
     cx.kv["matrix-other"] = changed(e)
     v = cx.run(f'cu.diff({cx.smp["r"]}, ref("KvKey", "matrix-other"))')
-    first, rest = (e.split(b"\n", 1) + [b""])[:2]
-    want = sorted(["- " + first.decode("utf-8", "replace"), "+ changed"] +
-                  ["  " + x for x in rest.decode("utf-8", "replace").split("\n") if x != ""])
-    if v["same"] or sorted(v["lines"]) != want:
-        return f"lines {lisse.show(v['lines'], limit=100)}"
-    if len(v["hunks"]) != 1 or v["hunks"][0]["a"] != 1:
-        return f"hunks {lisse.show(v['hunks'], limit=100)}"
+    want = expected_diff(e, changed(e))
+    if v["same"] is not False or v["minimal"] is not True:
+        return f"same {v['same']}, minimal {v['minimal']}"
+    if v["lines"] != want["lines"]:
+        return f"lines {lisse.show(v['lines'], limit=100)}, not {lisse.show(want['lines'], limit=100)}"
+    if v["hunks"] != want["hunks"]:
+        return f"hunks {lisse.show(v['hunks'], limit=100)}, not {lisse.show(want['hunks'], limit=100)}"
     return None
 
 
@@ -681,8 +710,9 @@ OVERRIDES = {
                                   "nothing (the flat table)", nothing_under_is_a_file) for t in ("Process", "Processes")},
     ("cp -r into", "Member"): ("missing", "a staged archive could take new members; the provider can't add any",
                                lacks("Creatable")),
-    ("cp -r into", "Url"): ("missing", "http could name children by joining URLs (then PUT them); plain HTTP has no "
-                                       "mkdir (WebDAV's MKCOL)", lacks("Creatable")),
+    ("cp -r into", "Url"): ("missing", "files only: http could name children by joining URLs and PUT files (it is "
+                                       "Writable), but folders need WebDAV (MKCOL): plain HTTP has no mkdir",
+                            both(lacks("Creatable"), lambda cx: None if "Writable" in cx.caps else "it isn't Writable")),
     **{("cp -r into", t): ("missing", "the git provider is read-only (it would be a commit)", lacks("Creatable"))
        for t in ("Commit", "Entry")},
     ("cp -r into", "Env"): ("n/a", "the environment is flat: variables, no folders", lacks("Creatable")),
@@ -828,19 +858,21 @@ SCENARIOS = [
      "free", ""),
     ("diff exec stdout vs env var", ("Exec", "Var"),
      'do Extension {{ e <- proc.exec({{argv: ["printenv", "HOME"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
-     '<- cu.diff(e.stdout, ref("Var", "HOME")) }}', lambda v: v["lines"] == ["  " + os.environ["HOME"]],
-     "free", "printenv's trailing newline vs the bare value: the same line"),
+     '<- cu.diff(e.stdout, ref("Var", "HOME")) }}',
+     lambda v: v["same"] is False and v["lines"] == ["- " + os.environ["HOME"], "+ " + os.environ["HOME"], NO_EOL],
+     "free", "printenv's trailing newline vs the bare value: told apart, as diff -u does (No newline at end of file)"),
     ("cp env var -> git entry (git is read-only: refused cleanly)", ("Var", "Entry"),
      'attempt(cu.cp(ref("Var", "HOME"), ref("Entry", "{head}:README")))',
      lambda v: v.tag == "err" and v.value["code"] == "no_implementation", "free", "a clean no_implementation"),
     ("cp -r a commit's tree into an fs folder", ("Commit", "File"),
      'do Extension {{ n <- cu.cp_r(ref("Commit", "{head}"), ref("File", "{d}"), "checkout"); '
      '<- Extension.map(cu.cat(ref("File", "{d}/checkout/src/main.c")), t => [n, t]) }}',
-     lambda v: v[0] == {"files": 2, "dirs": 2, "skipped": []} and v[1] == "int main() { return 0; }\n", "free",
+     lambda v: v[0] == {"files": 2, "dirs": 2, "skipped": [], "errors": []} and v[1] == "int main() { return 0; }\n",
+     "free",
      "Creatable on the destination: no id grammar in the consumer"),
     ("cp -r a tar's folder into an fs folder", ("Member", "File"),
      'cu.cp_r(ref("Member", "{d}/t.tar!tree/sub"), ref("File", "{d}"), "untarred")',
-     lambda v: v == {"files": 2, "dirs": 2, "skipped": []}, "free", ""),
+     lambda v: v == {"files": 2, "dirs": 2, "skipped": [], "errors": []}, "free", ""),
     ("tree of a fs dir, into its archives", ("File", "Member"),
      'cu.tree(ref("File", "{d}"), {{max_depth: 4, via: e => if ends_with(e.name, ".tar") || ends_with(e.name, ".zip") '
      'then some(ref("Member", e.ref.ref + "!")) else none}})', _tree_into_archives, "glue",

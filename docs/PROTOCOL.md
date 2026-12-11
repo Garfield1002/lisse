@@ -56,16 +56,21 @@ every writer still open when its input ends. The Python host aborts the writers 
 that failed between two writes, a `stream.copy` whose source failed), so they are never committed. A `stream.copy`
 that read its source to the end closes both ends whatever either close does (a source whose close fails still has
 its writer closed, the close sent and awaited); a writer whose close couldn't run (it would wait, under the
-synchronous `execute`; the copy was cancelled before it) is aborted, never left looking closed.
+synchronous `execute`; the copy was cancelled before it) is aborted, never left looking closed. An in-process writer
+whose `abort` is itself asynchronous is aborted under `execute_async` as a task of its own, awaited by the end of
+the execution; under the synchronous `execute` such an abort can't run (no event loop), so that writer is left
+neither committed nor aborted: an in-process provider with asynchronous writers needs `execute_async`.
 
 While the host answers any provider's callback, requests to every process provider from that thread are refused
-(fault `failed`): a policy can't call a provider mid-callback, which would deadlock (the protocol is not reentrant,
+(fault `failed`; for a pure function the fatal `internal`, as for a busy provider (below), so the refusal is never a
+value a policy branches on: it stops the execution): a policy can't call a provider mid-callback, which would deadlock (the protocol is not reentrant,
 and two providers waiting on each other would never finish). A callback is always answered, even when answering
 fails (a cancelled policy: the answer is false, later callbacks of the request are refused, and the failure is
 raised when the request ends), so the provider never takes the next request for its reply. A connection that
 breaks off mid-exchange is out of step: every later request to it fails. A provider's code that crashes (a Rust
 panic, a Python exception, a Python answer with no JSON form such as a set) fails that request (`failed`; a stream
-involved is dropped, a writer aborted), never the provider: it serves every context. The Rust SDK catches a panic
+involved is dropped, a writer aborted: a reader whose read failed, or whose item has no JSON form, is closed and
+later requests on it fail `closed`), never the provider: it serves every context. The Rust SDK catches a panic
 in a handler, a canonicalizer, a stream's read/write/finish/abort and a stream's `Drop`; a provider built with
 `panic = "abort"` can't catch any, and isn't covered (a panic ends it, and the connection with it). The host reads a byte frame in pieces as it arrives and refuses one announced
 longer than 1 GiB (`failed`, out of step).
@@ -82,12 +87,22 @@ The synchronous `execute` is unchanged.
 
 **A pure function never waits.** It runs during evaluation, which can't be suspended, so it stays synchronous, on the
 event loop's thread. Under `execute_async` it runs only if its provider is free: while the provider has a request
-running or queued (this execution's, another one's, another thread's), the call fails at once with `failed`
-("busy") instead of holding the event loop, its timers and the cancel of the very request it would wait for. The
-same holds for a canonicalization asked synchronously (`EffectContext.allows` about another provider's resource
-type, from an in-process provider's handler): it can't be done, so the answer is false (fail closed). A pure function
-of a free provider still runs on the event loop: keep it quick. (The busy state is checked before the answer reaches
-the waiting task: right after a call to a provider returns, its pure functions run.)
+running or queued (this execution's, another one's, another thread's), the call is refused at once instead of
+holding the event loop, its timers and the cancel of the very request it would wait for. The refusal is the
+**fatal** `internal` ("busy"): `attempt` doesn't catch it, and in a policy it stops the execution (a fatal fault in a
+policy is never a decision), so it can only end the execution, never be a value a program or a policy branches on.
+Whether it happens depends on other executions, so as a value it would let one client steer another's program, or
+bypass a policy written to fail open (`attempt(() => p.listed(x)) == ok(true)` reading a refusal as "not listed").
+The same holds for a canonicalization asked synchronously (`EffectContext.allows` about another provider's resource
+type, from an in-process provider's handler): it can't be done, so the answer is false (fail closed). (An
+invocation's targets and `interfaces.discover`'s are canonicalized asynchronously: they wait their turn.) A pure
+function of a free provider still runs on the event loop: keep it quick. (The busy state is checked before the
+answer reaches the waiting task: right after a call to a provider returns, its pure functions run.)
+
+**A policy should not call a process provider's pure function.** Under `execute_async`, any other execution (another
+client's) keeping that provider busy makes the call refused, and so stops the execution the policy decides for: a
+cross-client availability limit (fail closed: never an allow). A policy's facts belong in the policy, or in an
+in-process provider's pure function.
 
 The end of an execution releases its streams (a reader closed, a writer left open aborted) without waiting: from a
 thread running an event loop, a release is always queued for the provider's worker, never run on the loop's thread
@@ -155,8 +170,8 @@ description is identical).
 ## Limits of version 0
 
 * One request at a time per provider (no multiplexing, see above). A synchronous `execute` can't cancel anything; a
-  provider's pure functions are synchronous even under `execute_async`, and fail `failed` ("busy") rather than wait
-  for a busy provider.
+  provider's pure functions are synchronous even under `execute_async`, and are refused (the fatal `internal`,
+  "busy") rather than wait for a busy provider: a policy calling one can be stopped by another client's work.
 * No version negotiation: the manifest's `version` is the provider's, recorded, not checked.
 * A provider's callbacks about its own resource types are taken as canonical (it canonicalizes them itself).
 * Remote providers on other machines: the protocol is transport-agnostic (lines and frames), but only pipes to a

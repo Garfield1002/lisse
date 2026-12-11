@@ -80,6 +80,12 @@ deny (fail closed; fatal faults like `cancelled` still stop the execution). `all
 operation without targets the message says elevation is needed, for one with targets it says "denied by the policy,
 or needs approved elevation", the same as for an invalid reference: §5).
 
+A policy may call pure functions, but **should not call a process provider's** (docs/PROTOCOL.md): under
+`execute_async`, while another execution (another client's) keeps that provider busy, or while a provider's
+callback is being answered, the call is refused with the fatal `internal`, which stops the execution the policy
+decides for. This is a cross-client availability limit, fail closed: the refusal is never a value a policy can
+catch with `attempt` and read as an allow.
+
 * `extension.restrict(policy, m)`: m with policy added to the intersection; it ends with m. Restriction can only
   remove authority; it survives encoding.
 * `extension.sudo(m)`: when execution reaches it, the context's `approve` hook is asked once (**E5**), with

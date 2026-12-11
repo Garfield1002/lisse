@@ -228,4 +228,6 @@ old code (checked in a worktree of the previous commit).
 * Also seen while reviewing, left open: env finding 2 (a variable hidden from `env.get` reaches a child through
   cu-proc's inherited environment) still holds; R5 doesn't change it. Closing it needs the host to give each provider
   its environment (`ProcessProvider(env=...)`, lisse/sdk.py, not this workstream's) or cu-proc to start children
-  with an environment the administrator lists.
+  with an environment the administrator lists. (Later: lsh does give cu-proc only `SAFE_ENV`, and cu-proc, like every
+  provider, makes itself not dumpable at start so a program can't read its `/proc/PID/environ`; the programs it
+  runs are dumpable again. env.md "Final review".)

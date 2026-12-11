@@ -104,6 +104,20 @@ _CV = threading.Condition()
 _MAIL = {}                  # thread ident -> deque of _Mail to be answered on that thread
 
 
+def _refusal(fatal, message):
+    """A call to a provider refused because of when it was made (the provider busy with another request, a callback
+    being answered), not because of what it asked. For a pure function it is the fatal `internal`, which neither
+    `attempt` nor a policy can catch (a policy's fatal fault stops the execution): whether it happens depends on
+    other executions (another client keeping the provider busy), so as a catchable value it would let one client
+    steer another's program or policy (`attempt(() => p.check(x))` failing open). It is marked as Lisse's own, so
+    no host-fault rewriting makes it catchable again."""
+    if not fatal:
+        return Fault("failed", message)
+    f = Fault("internal", message)
+    f.lisse_own = True
+    return f
+
+
 class _Mail:
     def __init__(self, fn):
         self.fn, self.done, self.taken = fn, threading.Event(), False
@@ -186,7 +200,7 @@ class ProcessProvider(Provider):
     worker thread (the event loop, its timers and other tasks keep going), one at a time and in order; a task
     cancelled while waiting sends the provider `cancel`. Pure functions (and a canonicalization asked synchronously,
     by `EffectContext.allows`) stay synchronous: they run on the event loop's thread if the provider is free, and
-    fail `failed` ("busy") rather than wait for it."""
+    are refused rather than wait for it (a pure function: the fatal `internal`; a canonicalization: refused)."""
 
     def __init__(self, argv, stderr=None, env=None, cancel_grace=5.0):
         """argv: the provider's command line (an argument array, never a shell string). stderr: where its stderr
@@ -294,14 +308,14 @@ class ProcessProvider(Provider):
             raise Fault("failed", "a provider message is a JSON object")
         return msg
 
-    def _guard(self):
+    def _guard(self, fatal=False):
         """A request made while answering a provider's callback (a policy calling a provider's pure function, say)
-        is refused (fault failed), never left to deadlock."""
+        is refused (fault failed; fatal for a pure function: _refusal), never left to deadlock."""
         with _CV:
             mine = self._holder == threading.get_ident()
         if mine or getattr(_CALLBACK, "depth", 0):
-            raise Fault("failed", f"provider {self._name()} can't be called while a provider's callback "
-                        "is being answered (one request at a time; no waits across providers)")
+            raise _refusal(fatal, f"provider {self._name()} can't be called while a provider's callback "
+                           "is being answered (one request at a time; no waits across providers)")
 
     def _acquire(self):
         me = threading.get_ident()
@@ -317,18 +331,20 @@ class ProcessProvider(Provider):
                     _CV.wait()
             mail.run()          # a callback for this thread (whose event loop is waiting here): answer it meanwhile
 
-    def _call_now(self, msg):
+    def _call_now(self, msg, fatal=False):
         """A pure function's or a synchronous canonicalization's exchange, on the calling thread. Under execute_async
         this thread runs an event loop: it never waits for a busy connection (a request of an asynchronous execution
-        running or queued, another thread's): the call fails `failed` at once instead of holding the loop (its
-        timers, its other tasks, the cancel of the request it would wait for) for as long as that request takes."""
+        running or queued, another thread's): the call is refused at once instead of holding the loop (its timers,
+        its other tasks, the cancel of the request it would wait for) for as long as that request takes. fatal (a
+        pure function): the refusal is the fatal `internal`, never a value (_refusal); else `failed` (a
+        canonicalization, whose every failure is a refusal anyway)."""
+        self._guard(fatal)
         if not ASYNC_EXECUTION.get():
             return self._call(msg, None)
-        self._guard()
         with _CV:
             if self._holder is not None or self._pending:
-                raise Fault("failed", f"provider {self._name()} is busy with another request (under execute_async "
-                            "a pure function or a synchronous canonicalization never waits for it)")
+                raise _refusal(fatal, f"provider {self._name()} is busy with another request (under execute_async "
+                               "a pure function or a synchronous canonicalization never waits for it)")
             self._holder = threading.get_ident()
         try:
             return self._call_locked(msg, lambda m: self._answer(m, None))
@@ -704,7 +720,7 @@ class ProcessProvider(Provider):
     def _pure_handler(self, name):
         def handler(**args):
             kind, v = self._call_now({"method": "invoke", "operation": name, "args": to_wire(args),
-                                      "principal": None})
+                                      "principal": None}, fatal=True)
             return from_wire(v)
         return handler
 
@@ -980,6 +996,10 @@ def serve(provider, inp=None, out=None):
         rid, method = m.get("id"), m.get("method")
         conn.serving = rid if type(rid) is int else None
         made = None
+        sid = m.get("stream")
+        # a failed read (the reader's read raised, or its item has no JSON form) drops the reader: closed, later
+        # requests on it fail `closed` (as in the Rust SDK); a read may have consumed an item, so it can't be trusted
+        reading = method == "read" and type(sid) is int and isinstance(streams.get(sid), Reader)
         try:
             reply, raw, made = _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame)
         except Fault as f:
@@ -999,6 +1019,9 @@ def serve(provider, inp=None, out=None):
             # a handler's value with no JSON form (a set, a datetime): that request's error, never the provider's end
             line, raw = _reply_line({"id": rid, "error": {"code": "failed", "message": "the answer can't be sent: "
                                      f"{type(ex).__name__}: {ex}"}}), None
+            reply = {"error": True}
+        if reading and "error" in reply and sid in streams:
+            _release_end(streams.pop(sid))
         conn.send_line(line, raw)
 
 

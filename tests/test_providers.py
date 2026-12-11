@@ -185,6 +185,14 @@ class Interop(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
 
 
+def _outcome(f):
+    """f()'s value, or the Fault it raised."""
+    try:
+        return f()
+    except Fault as e:
+        return e
+
+
 def _describe(pp):
     kind, man = pp._call({"method": "describe"}, None)
     return man["operations"]
@@ -202,11 +210,15 @@ class Reentrancy(unittest.TestCase):
             m = rt.run('extension.restrict(r => if len(r.resources) == 0 then auth.allow else '
                        '(if vault.shout("a") == "A" then auth.allow else auth.deny), vault.search({query: "q"}))')
             out = []
-            t = threading.Thread(target=lambda: out.append(rt.execute(m, context=ctx)), daemon=True)
+            t = threading.Thread(target=lambda: out.append(_outcome(lambda: rt.execute(m, context=ctx))),
+                                 daemon=True)
             t.start()
             t.join(10)
             self.assertFalse(t.is_alive(), "deadlocked")
-            self.assertEqual(out, [[]])          # the reentrant call failed: the policy denied, fail closed
+            # the reentrant call is refused with the fatal `internal`: the execution stops (fail closed), and the
+            # refusal is never a value a policy could branch on
+            self.assertEqual(out[0].code, "internal")
+            self.assertIn("callback", out[0].message)
             self.assertEqual(rt.execute(rt.run('vault.search({query: "q"})'), context=ctx), ["a", "b"])
         finally:
             vault.close()
@@ -260,14 +272,15 @@ class Review2(unittest.TestCase):
             ms = [rt.run(f'extension.restrict({pol("vb")}, va.search({{query: "q"}}))'),
                   rt.run(f'extension.restrict({pol("va")}, vb.search({{query: "q"}}))')]
             out = []
-            ts = [threading.Thread(target=lambda m=m: out.append(rt.execute(m, context=ctx)), daemon=True)
+            ts = [threading.Thread(target=lambda m=m: out.append(_outcome(lambda: rt.execute(m, context=ctx))),
+                                   daemon=True)
                   for m in ms]
             for t in ts:
                 t.start()
             for t in ts:
                 t.join(10)
             self.assertEqual([t.is_alive() for t in ts], [False, False])
-            self.assertEqual(out, [[], []])                  # the cross-provider call is refused: deny
+            self.assertEqual([f.code for f in out], ["internal", "internal"])   # refused, fatal: fail closed
         finally:
             a.close()
             b.close()
@@ -488,18 +501,18 @@ class Async(unittest.TestCase):
     def test_callbacks_are_answered_by_the_policy(self):
         # allows/allows_each of an exchange run on the worker thread are answered by the context's policy on the
         # event loop's thread, while a pure function of the same provider is called meanwhile (no deadlock: the
-        # provider is busy, so the pure call fails at once rather than wait)
+        # provider is busy, so the pure call is refused at once rather than wait: the fatal `internal`, which the
+        # attempt can't catch: the execution stops)
         import threading
         out = []
-        t = threading.Thread(target=lambda: out.append(self.go(
-            'async.all([slow.search({query: "q"}), attempt(Extension.map(async.sleep(0.05), _ => slow.shout("a")))])')[0]),
+        t = threading.Thread(target=lambda: out.append(_outcome(lambda: self.go(
+            'async.all([slow.search({query: "q"}), attempt(Extension.map(async.sleep(0.05), _ => slow.shout("a")))])'))),
             daemon=True)
         t.start()
         t.join(10)
         self.assertFalse(t.is_alive(), "deadlocked")
-        self.assertEqual(out[0][0], ["a", "b"])
-        self.assertEqual((out[0][1].tag, out[0][1].value["code"]), ("err", "failed"))
-        self.assertIn("busy", out[0][1].value["message"])
+        self.assertEqual(out[0].code, "internal")
+        self.assertIn("busy", out[0].message)
         self.assertEqual(self.go('Extension.pure(slow.shout("b"))')[0], "B")     # free again: it runs
         self.assertEqual(self.rt.execute(self.rt.run('slow.search({query: "q"})'), context=self.ctx), ["a", "b"])
 
@@ -508,11 +521,11 @@ class Async(unittest.TestCase):
         out = []
         src = ('extension.restrict(r => if len(r.resources) == 0 then auth.allow else '
                '(if slow.shout("a") == "A" then auth.allow else auth.deny), slow.search({query: "q"}))')
-        t = threading.Thread(target=lambda: out.append(self.go(src)[0]), daemon=True)
+        t = threading.Thread(target=lambda: out.append(_outcome(lambda: self.go(src))), daemon=True)
         t.start()
         t.join(10)
         self.assertFalse(t.is_alive(), "deadlocked")
-        self.assertEqual(out, [[]])                             # refused: the policy denied, fail closed
+        self.assertEqual(out[0].code, "internal")               # refused, fatal: the execution stops (fail closed)
 
     def test_a_provider_ignoring_a_cancel_is_stopped_after_the_grace(self):
         import time
@@ -710,16 +723,20 @@ class AsyncReview(unittest.TestCase):
         async def main():
             return await asyncio.gather(
                 self.timed('do Extension { t <- async.spawn(attempt(async.timeout(slow.wait({seconds: 3}), 0.5))); '
-                           '_ <- async.sleep(0.1); p <- attempt(Extension.map(Extension.pure(0), _ => slow.shout("a"))); '
-                           'c <- loc.check({}); <- Extension.pure([p, c]) }'),
+                           '_ <- async.sleep(0.1); c <- loc.check({}); '
+                           'p <- attempt(Extension.map(Extension.pure(0), _ => slow.shout("a"))); '
+                           '<- Extension.pure([p, c]) }'),
                 self.timed('attempt(async.timeout(async.sleep(10), 0.3))'))
         (a, ta), (b, tb) = asyncio.run(main())
         self.assertEqual(b.value["code"], "timeout")
         self.assertLess(tb, 1.0)                    # an unrelated timer: it fired after 3 s (the loop was held)
-        self.assertEqual((a[0].tag, a[0].value["code"]), ("err", "failed"))
-        self.assertIn("busy", a[0].value["message"])
-        self.assertIs(a[1], False)                  # a canonicalization that can't be done is a refusal
+        # the pure call is refused at once, and fatally (the attempt doesn't catch it: never a value to branch on)
+        self.assertEqual(a.code, "internal")
+        self.assertIn("busy", a.message)
         self.assertLess(ta, 1.5)
+        v, _ = asyncio.run(self.timed('do Extension { t <- async.spawn(attempt(async.timeout(slow.wait({seconds: 3}), '
+                                      '0.5))); _ <- async.sleep(0.1); <- loc.check({}) }'))
+        self.assertIs(v, False)                     # a canonicalization that can't be done is a refusal
         v, _ = asyncio.run(self.timed('do Extension { _ <- slow.wait({seconds: 0}); '
                                       '<- Extension.pure(slow.shout("b")) }'))
         self.assertEqual(v, "B")                    # free again (and right after an answer): it runs
@@ -892,6 +909,164 @@ class AsyncReview(unittest.TestCase):
         self.assertEqual(v, 1)
         self.assertLess(late, 1.0)                  # the writer's abort (1.5 s) ran on the event loop's thread
         self.assertIn("slow abort", self.logged("slow abort"))
+
+    # final review ---------------------------------------------------------------------------------------------
+
+    def _secret_provider(self):
+        loc = lisse.extension.Provider("org.example.loc", namespace="loc")
+
+        @loc.effect(output="Str", authorization={"action": "secret"})
+        def secret(ctx):
+            return "SECRET"
+        self.rt.register(loc)
+
+    def test_6_another_client_keeping_a_provider_busy_never_decides_a_policy(self):
+        # B's policy consults the provider's pure function; A keeps the provider busy. The refusal must not become
+        # B's denial (a value B's program branches on): it is fatal, B's execution stops
+        import asyncio
+        self.start()
+        self._secret_provider()
+        a = self.rt.create_context("a", "auth.allow_all")
+        b = self.rt.create_context("b", 'r => if slow.shout("ok") == "OK" then auth.allow else auth.deny')
+
+        async def run(src, ctx):
+            try:
+                return await self.rt.execute_async(self.rt.run(src), context=ctx)
+            except Fault as f:
+                return f
+
+        async def main():
+            t = asyncio.create_task(run('slow.wait({seconds: 1})', a))
+            await asyncio.sleep(0.2)
+            v = await run('attempt(loc.secret({}))', b)
+            return v, await t
+        v, w = asyncio.run(main())
+        self.assertEqual(w, "waited")
+        self.assertIsInstance(v, Fault)             # it was #err(denied): A decided B's authorization
+        self.assertEqual(v.code, "internal")
+        self.assertIn("busy", v.message)
+        self.assertEqual(asyncio.run(run('attempt(loc.secret({}))', b)).value, "SECRET")    # free: it runs
+
+    def test_7_a_fail_open_policy_isnt_bypassed_by_keeping_its_provider_busy(self):
+        # a deny-list written with attempt: a failed check reads as "not listed". The client keeps the provider busy
+        # with its own task at the moment of the decision: the check must not fail as a value (it allowed)
+        import asyncio
+        self.start()
+        self._secret_provider()
+        ctx = self.rt.create_context("c", 'r => if r.action == "secret" && '
+                                          'attempt(() => slow.shout("blocked")) == ok("BLOCKED") '
+                                          'then auth.deny else auth.allow')
+        go = lambda src: asyncio.run(self.rt.execute_async(self.rt.run(src), context=ctx))
+        self.assertEqual(go('attempt(loc.secret({}))').value["code"], "denied")
+        with self.assertRaises(Fault) as cm:
+            go('do Extension { t <- async.spawn(slow.wait({seconds: 1})); _ <- async.sleep(0.1); '
+               'r <- attempt(loc.secret({})); <- Extension.pure(r) }')
+        self.assertEqual(cm.exception.code, "internal")     # it was #ok("SECRET")
+
+    def test_8_discover_awaits_a_busy_providers_canonicalization(self):
+        # under execute_async, an implementation whose target a busy provider process canonicalizes was dropped
+        # (the synchronous canonicalization was refused): it must be awaited, as an invocation's is
+        import asyncio
+        self.start()
+        a = self.rt.create_context("a", "auth.allow_all")
+        b = self.rt.create_context("b", 'r => if r.resources == [ref("Doc", "a")] then auth.allow else auth.deny')
+        q = self.rt.run('Extension.map(interfaces.discover("x:Readable", {of: ref("Doc", "/a/")}), ds => len(ds))')
+
+        async def main():
+            t = asyncio.create_task(self.rt.execute_async(self.rt.run('slow.wait({seconds: 0.6})'), context=a))
+            await asyncio.sleep(0.2)
+            v = await self.rt.execute_async(q, context=b)
+            return v, await t
+        self.assertEqual(asyncio.run(main()), (1, "waited"))     # it was 0: dropped while A kept the provider busy
+        self.assertEqual(asyncio.run(self.rt.execute_async(q, context=b)), 1)
+        self.assertEqual(self.rt.execute(q, context=b), 1)
+
+    def test_9_a_cancelled_copy_runs_an_asynchronous_writers_abort(self):
+        # cancelled while the source's close is awaited: the writer's close never runs, so it is aborted. An abort
+        # that is itself asynchronous was closed unrun (the writer neither committed nor aborted)
+        import asyncio
+        ev = []
+
+        class W(lisse.extension.Writer):
+            def write(self, x):
+                ev.append(x)
+
+            async def close(self):
+                ev.append("commit")
+
+            async def abort(self):
+                await asyncio.sleep(0.05)
+                ev.append("abort")
+
+        class R(lisse.extension.Reader):
+            def __init__(self):
+                self.items = [1]
+
+            def read(self):
+                return self.items.pop(0) if self.items else lisse.extension.END
+
+            async def close(self):
+                await asyncio.sleep(1)
+        prov = lisse.extension.Provider("org.example.a", namespace="a")
+        prov.effect(output="Any", authorization={"action": "w"})(lambda ctx: W())
+        prov.effects["sink"] = prov.effects.pop("<lambda>")
+        prov.effect(output="Any", authorization={"action": "r"})(lambda ctx: R())
+        prov.effects["source"] = prov.effects.pop("<lambda>")
+        self.rt.register(prov)
+        v, _ = asyncio.run(self.timed('do Extension { r <- a.source({}); w <- a.sink({}); '
+                                      '<- attempt(async.timeout(stream.copy(r, w), 0.2)) }'))
+        self.assertEqual(v.value["code"], "timeout")
+        self.assertEqual(ev, [1, "abort"])          # awaited by the end of the execution, never left unrun
+
+
+class ServeStreams(unittest.TestCase):
+    """A provider's failed read drops its reader (closed; later requests fail `closed`), in both SDKs: the same
+    sequence as the Rust SDK's a_failed_read_drops_the_reader (sdk/rust/src/lib.rs)."""
+
+    def serve(self, reader):
+        import io
+        import json
+        from lisse.sdk import serve
+        p = lisse.extension.Provider("org.example.t", namespace="t")
+        p.effect(output="Any", authorization={"action": "r"})(lambda ctx: reader)
+        p.effects["src"] = p.effects.pop("<lambda>")
+        lines = [{"id": 1, "method": "invoke", "operation": "src", "args": {}}] + \
+            [{"id": i, "method": "read", "stream": 1} for i in range(2, 5)]
+        out = io.BytesIO()
+        serve(p, io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in lines)), out)
+        return [json.loads(x) for x in out.getvalue().splitlines()]
+
+    def test_a_failed_read_drops_the_reader(self):
+        closed = []
+
+        class R(lisse.extension.Reader):
+            def __init__(self):
+                self.items = ["first", "boom", "third"]
+
+            def read(self):
+                x = self.items.pop(0)
+                if x == "boom":
+                    raise RuntimeError("crash in read")
+                return x
+
+            def close(self):
+                closed.append(1)
+        out = self.serve(R())
+        self.assertEqual(out[1]["item"], "first")
+        self.assertEqual(out[2]["error"]["code"], "failed")
+        self.assertEqual(out[3]["error"]["code"], "closed")     # it was "third": the stream was kept
+        self.assertEqual(closed, [1])                           # released
+
+    def test_an_item_with_no_json_form_drops_the_reader(self):
+        class R(lisse.extension.Reader):
+            def __init__(self):
+                self.items = [{"a"}, "second", "third"]
+
+            def read(self):
+                return self.items.pop(0)
+        out = self.serve(R())
+        self.assertEqual(out[1]["error"]["code"], "failed")
+        self.assertEqual([m["error"]["code"] for m in out[2:]], ["closed", "closed"])
 
 
 if __name__ == "__main__":

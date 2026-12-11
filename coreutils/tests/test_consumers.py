@@ -307,12 +307,13 @@ class ReviewRound2(Base):
     def test_cp_r_copies_a_tree_across_providers(self):
         other = self.s.rt.providers["org.lisse.coreutils.other"].tree
         r = self.run_(f'cu.cp_r(ref("Other", "/"), {F("/docs/empty")}, "from-other")')     # Other -> MockFile
-        self.assertEqual(r, {"files": 2, "dirs": 2, "skipped": []})
+        self.assertEqual(r, {"files": 2, "dirs": 2, "skipped": [], "errors": []})
         self.assertEqual(self.tree["docs"]["empty"]["from-other"], other)
         r = self.run_(f'cu.cp_r({F("/docs/deep")}, ref("Other", "/sub"))')                  # MockFile -> Other
-        self.assertEqual(r, {"files": 1, "dirs": 1, "skipped": []})
+        self.assertEqual(r, {"files": 1, "dirs": 1, "skipped": [], "errors": []})
         self.assertEqual(other["sub"]["deep"]["c.md"], self.tree["docs"]["deep"]["c.md"])
-        self.assertEqual(self.fault(f'cu.cp_r({F("/docs/deep")}, ref("Other", "/sub"))').code, "exists")
+        r = self.run_(f'cu.cp_r({F("/docs/deep")}, ref("Other", "/sub"))')                  # there: reported
+        self.assertEqual([(e["ref"].ref, e["code"]) for e in r["errors"]], [("/docs/deep", "exists")])
         self.assertEqual(self.fault(f'cu.cp_r({F("/docs")}, ref("KvKey", "x"))').code, "no_implementation")
         self.assertEqual(self.run_(f'cu.cp_r({F("/docs/a.txt")}, ref("Other", "/"))')["files"], 1)
         self.assertEqual(other["a.txt"], b"alpha\nbeta\ngamma\n")
@@ -384,6 +385,102 @@ class ReviewRound2(Base):
             "  line 1503"]}])
 
 
+class FinalReview(Base):
+    """What the final review of the consumers found (findings/consumers.md, "Final review"); each fails on the
+    consumers before it."""
+
+    def test_diff_of_inputs_sharing_few_lines_is_fast(self):
+        # finding 4: Myers' search ran D rounds when nothing could be kept: all-different 1000 vs 1000 took 179 s
+        import random
+        import time
+        rnd = random.Random(3)
+        line = lambda: "".join(rnd.choice("abcdefgh ") for _ in range(30))
+        self.tree["x1"] = "".join(line() + "\n" for _ in range(500)).encode()
+        self.tree["x2"] = "".join(line() + "\n" for _ in range(500)).encode()
+        t = time.time()
+        d = self.run_(f'cu.diff({F("/x1")}, {F("/x2")})')
+        self.assertLess(time.time() - t, 5)                          # before: ~45 s
+        self.assertEqual((d["minimal"], len(d["lines"]), d["lines"][0][0], d["lines"][-1][0]), (True, 1000, "-", "+"))
+
+    def test_diff_past_its_cost_is_valid_and_says_so(self):
+        import random
+        rnd = random.Random(5)
+        a = [str(rnd.randrange(8)) for _ in range(300)]
+        b = list(a)
+        for _ in range(40):
+            b.insert(rnd.randrange(len(b) + 1), b.pop(rnd.randrange(len(b))))
+        x, y = "\n".join(a) + "\n", "\n".join(b) + "\n"
+        cheap = self.s.rt.run("cu.diff_text(x, y, {cost: 2})", values={"x": x, "y": y})
+        exact = self.s.rt.run("cu.diff_text(x, y, {minimal: true})", values={"x": x, "y": y})
+        self.assertEqual((cheap["minimal"], exact["minimal"]), (False, True))
+        for d in (cheap, exact):                                     # both rebuild both sides
+            self.assertEqual([l[2:] for l in d["lines"] if l[0] != "+"], a)
+            self.assertEqual([l[2:] for l in d["lines"] if l[0] != "-"], b)
+        changes = lambda d: sum(l[0] != " " for l in d["lines"])
+        self.assertGreaterEqual(changes(cheap), changes(exact))
+
+    def test_diff_tells_a_missing_final_newline(self):
+        # finding 5: "a\nb\n" vs "a\nb" was same: false with no hunk and no changed line
+        self.store["n1"], self.store["n2"] = b"a\nb\n", b"a\nb"
+        d = self.run_('cu.diff(ref("KvKey", "n1"), ref("KvKey", "n2"))')
+        want = ["  a", "- b", "+ b", "\\ No newline at end of file"]
+        self.assertEqual((d["same"], d["lines"]), (False, want))
+        self.assertEqual(d["hunks"], [{"a": 1, "a_len": 2, "b": 1, "b_len": 2, "lines": want}])
+        d = self.run_('cu.diff(ref("KvKey", "n2"), ref("KvKey", "n2"))')     # both without: said once, not a change
+        self.assertEqual((d["same"], d["lines"], d["hunks"]), (True, ["  a", "  b", "\\ No newline at end of file"], []))
+
+
+    def test_walk_says_where_max_depth_cut_it(self):
+        # final review, finding 2: past max_depth a container was dropped silently: tree/find under-reported and du
+        # said unknown 0
+        t = self.run_(f'cu.tree({F("/")}, {{max_depth: 1}})')
+        self.assertIn("  [max_depth]", t)                         # under docs/, which wasn't listed
+        es = self.run_(f'cu.walk({F("/docs")}, 0, {{max_depth: 1}})')
+        cut = [(e["ref"].ref, e["depth"]) for e in es if e.get("error") == "max_depth"]
+        # deep/, empty/ (not listed: its emptiness is unknown) and mnt/ (the other provider's root)
+        self.assertEqual(cut, [("/docs/deep", 1), ("/docs/empty", 1), ("/", 1)])
+        self.tree["docs"]["deep"]["d2"] = {"d3": {"x": b"x"}}
+        deep = self.run_(f'cu.walk({F("/")}, 0, {{max_depth: 3}})')
+        self.assertEqual([(e["ref"].ref, e["error"]) for e in deep if e["kind"] == "error"],
+                         [("/docs/deep/d2", "max_depth"), ("/sub", "max_depth")])
+
+    def test_du_counts_what_max_depth_cut_as_unknown(self):
+        node = self.tree
+        for i in range(70):                                       # deeper than walk's default bound (64)
+            node["d"] = {}
+            node = node["d"]
+        node["f"] = b"12345"
+        r = self.run_(f'cu.du({F("/d")})')
+        self.assertEqual((r["bytes"], r["unknown"]), (0, 1))     # the file is past the bound: unknown, not 0
+
+    def test_cp_r_never_replaces_and_reports_what_it_couldnt_copy(self):
+        # final review, finding 3: an existing file was overwritten silently while an existing folder faulted, and a
+        # fault half-way left a partial tree with no report
+        other = self.s.rt.providers["org.lisse.coreutils.other"].tree
+        other["docs"] = {"a.txt": b"keep me\n"}
+        r = self.run_(f'cu.cp_r({F("/docs")}, ref("Other", "/"))')
+        self.assertEqual([(e["ref"].ref, e["code"]) for e in r["errors"]], [("/docs", "exists")])
+        self.assertEqual(other["docs"], {"a.txt": b"keep me\n"})                # untouched
+        del other["docs"]
+        other["docs"] = {}
+        r = self.run_(f'cu.cp_r({F("/docs/a.txt")}, ref("Other", "/docs"))')
+        self.assertEqual((r["files"], r["errors"]), (1, []))
+        other["docs"]["a.txt"] = b"keep me\n"
+        r = self.run_(f'cu.cp_r({F("/docs/a.txt")}, ref("Other", "/docs"))')     # a file there: not replaced
+        self.assertEqual(([e["code"] for e in r["errors"]], r["files"]), (["exists"], 0))
+        self.assertEqual(other["docs"]["a.txt"], b"keep me\n")
+        r = self.run_(f'cu.cp_r({F("/docs")}, ref("Other", "/"), "", {{overwrite: true}})')  # merge, replace
+        self.assertEqual(other["docs"]["a.txt"], b"alpha\nbeta\ngamma\n")
+        self.assertEqual(r["errors"], [])
+        # a child the context may not read: the rest is copied, the failure reported (cp -r carries on)
+        deny = 'r => if any(r.resources, x => x.ref == "/docs/b.txt") && r.action != "tree.read" then auth.deny else auth.allow'
+        self.s.ctx = self.s.rt.create_context("t", deny)
+        del other["docs"]
+        r = self.run_(f'cu.cp_r({F("/docs")}, ref("Other", "/"))')
+        self.assertEqual([(e["ref"].ref, e["code"]) for e in r["errors"]], [("/docs/b.txt", "denied")])
+        self.assertIn("deep", other["docs"])                                     # copied after the failure
+        self.assertNotIn("b.txt", other["docs"])
+
 BIN = os.path.join(CU, "target", "debug")
 
 
@@ -415,7 +512,7 @@ class RealProviders(unittest.TestCase):
         s = self.session()
         D = f'ref("File", "{self.d}")'
         self.assertEqual(s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy")'),
-                         {"files": 2, "dirs": 2, "skipped": []})
+                         {"files": 2, "dirs": 2, "skipped": [], "errors": []})
         with open(os.path.join(self.d, "copy", "sub", "b.bin"), "rb") as f:
             self.assertEqual(f.read(), bytes(range(256)))
         for bad in ("", ".", "..", "a/b"):
@@ -423,9 +520,14 @@ class RealProviders(unittest.TestCase):
                 s.run(f'interfaces.resolve(iface.Creatable, {D}) |> Extension.flat_map(_, d => d.child({{name: {bad!r}}}))'
                       .replace("'", '"'))
             self.assertEqual(c.exception.code, "arg")
-        with self.assertRaises(lisse.Fault) as c:
-            s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy")')
-        self.assertEqual(c.exception.code, "exists")
+        r = s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy")')     # there already: an error, not a fault
+        self.assertEqual(([e["code"] for e in r["errors"]], r["files"], r["dirs"]), (["exists"], 0, 0))
+        with open(os.path.join(self.d, "src", "a.txt"), "wb") as f:
+            f.write(b"new\n")
+        r = s.run(f'cu.cp_r(ref("File", "{self.d}/src"), {D}, "copy", {{overwrite: true}})')
+        self.assertEqual(r, {"files": 2, "dirs": 0, "skipped": [], "errors": []})      # merged, files replaced
+        with open(os.path.join(self.d, "copy", "a.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"new\n")
 
     def test_mkdir_in_asks_about_the_new_folder_itself(self):
         s = self.session()
@@ -502,6 +604,28 @@ class RealProviders(unittest.TestCase):
                 os.environ.pop("CU_TEST_SECRET", None)
             else:
                 os.environ["CU_TEST_SECRET"] = old
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc and PR_SET_DUMPABLE are Linux's")
+    def test_no_environment_is_readable_through_proc(self):
+        # final review, finding 1: SAFE_ENV for cu-proc didn't stop a program reading its grandparent's (the host's)
+        # /proc/PID/environ, nor cu-fs reading the host's or cu-env's. The host and every provider are not dumpable
+        # now (root-only /proc/PID/environ), and only cu-env gets the whole environment.
+        self.s = lsh.Session("allow-all", bin_dir=BIN, provider_args={"fs": ["/proc"]}, out=io.StringIO(),
+                             err=io.StringIO(), provider_stderr=subprocess.DEVNULL)
+        pids = {p.namespace: p.proc.pid for p in self.s.procs}
+        self.assertIn("env", pids)
+        for name, pid in [("host", os.getpid())] + sorted(pids.items()):
+            with self.subTest(name):
+                with self.assertRaises(lisse.Fault) as c:
+                    self.s.run(f'cu.cat(ref("File", "/proc/{pid}/environ"))')
+                self.assertEqual(c.exception.code, "failed")                   # EACCES
+        out = self.s.run('do Extension { e <- proc.exec({argv: ["sh", "-c", "cat /proc/$PPID/environ; '
+                         'cat /proc/$(awk \'/PPid/{print $2}\' /proc/$PPID/status)/environ"]}); '
+                         '_ <- proc.wait({of: e.exec, seconds: 5}); <- cu.cat(e.stdout) }')
+        self.assertEqual(out, "")                    # neither cu-proc's nor the host's
+        out = self.s.run('do Extension { e <- proc.exec({argv: ["sh", "-c", "cat /proc/self/environ"]}); '
+                         '_ <- proc.wait({of: e.exec, seconds: 5}); <- cu.cat(e.stdout) }')
+        self.assertIn("PATH=", out)                  # a program exec'd by cu-proc is dumpable again (its own env)
 
     def test_grep_tree_says_which_files_are_binary(self):
         s = self.session()

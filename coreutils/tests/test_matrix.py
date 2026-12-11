@@ -102,6 +102,21 @@ class Classify(unittest.TestCase):
             matrix.OVERRIDES.clear()
             matrix.OVERRIDES.update(old)
 
+    def test_diff_is_checked_in_order_and_whole(self):
+        # final review, finding 6: the diff check compared sorted lines and only the hunk's start: a diff with its
+        # lines shuffled, or a hunk with wrong lines, passed
+        self.assertEqual(self.cell("diff", "MockFile")[0], "free")
+        for name, spoil in (("shuffled", lambda v: dict(v, lines=list(reversed(v["lines"])))),
+                            ("hunk lines", lambda v: dict(v, hunks=[dict(v["hunks"][0], lines=v["hunks"][0]["lines"][:1])])),
+                            ("hunk lengths", lambda v: dict(v, hunks=[dict(v["hunks"][0], b_len=99)]))):
+            class Spoilt(matrix.Cx):
+                def run(self, src, spoil=spoil):
+                    v = super().run(src)
+                    return spoil(v) if src.startswith("cu.diff(") else v
+            smp = self.smp["MockFile"]
+            cx = Spoilt(self.s, self.fx, "MockFile", smp, matrix.caps_of(self.s, smp["r"]), ["MockFile", "KvKey"])
+            self.assertEqual(matrix.classify(cx, "diff")[0], "fail", name)
+
     def test_degraded_hash_is_checked(self):
         self.assertEqual(self.cell("hash", "KvKey")[0], "degraded")
         self.assertEqual(self.cell("hash", "MockFile")[0], "free")

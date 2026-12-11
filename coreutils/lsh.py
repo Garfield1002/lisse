@@ -6,8 +6,10 @@
     python3 coreutils/lsh.py --policy read-only -c '...' -c '...'
     echo 'cu.ls(ref("File", "/tmp"))' | python3 coreutils/lsh.py
 
-cu-proc is started with only a few safe variables of the host's environment (SAFE_ENV: PATH, HOME, LANG...), so
-what a policy hides from env.get can't reach a program through proc.exec; the other providers get it whole.
+Every provider but cu-env is started with only a few safe variables of the host's environment (SAFE_ENV: PATH, HOME,
+LANG...), so what a policy hides from env.get can't reach a program through proc.exec, nor be read by cu-fs from its
+own /proc/self/environ; cu-env gets it whole (it serves it, under the policy). lsh makes itself not dumpable (Linux,
+best effort; the providers do the same), so its /proc/PID/environ is root-only: see harden_process().
 
 It registers every provider binary built under coreutils/target/debug/cu-* (skipping missing or broken ones), loads
 lib/ (the module `cu` and the catalogue as `iface`), and evaluates each input as a Lisse program. A result that is an
@@ -52,12 +54,29 @@ ASK = 'r => if r.action == "search" || ends_with(r.action, ".read") then auth.al
 NEEDS_ARGS = {"git": "needs a repository: --arg git=REPO"}
 POLICIES = ("allow-all", "read-only", "ask", "ask-each")
 
-# The environment cu-proc is started with (and so what the programs it runs inherit): only these variables of the
-# host's, so a variable a policy hides from env.get can't reach a program through proc.exec (findings/env.md 2). A
-# program that needs more passes it in exec's `env`, where the policy sees it. Session(provider_env=...) overrides.
+# The environment every provider but cu-env is started with (and so what the programs cu-proc runs inherit): only
+# these variables of the host's, so a variable a policy hides from env.get can't reach a program through proc.exec,
+# nor cu-fs's own /proc/self/environ (findings/env.md 2). A program that needs more passes it in exec's `env`, where
+# the policy sees it. Session(provider_env=...) overrides per provider.
 SAFE_ENV = ("PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ", "USER", "LOGNAME",
             "SHELL", "TMPDIR")
-RESTRICTED_ENV = {"proc"}
+FULL_ENV = {"env"}                  # the providers given the host's whole environment
+
+
+def harden_process():
+    """Make this process not dumpable (Linux: prctl(PR_SET_DUMPABLE, 0)), so its /proc/PID/environ (and mem, maps,
+    fd...) are readable by root only: a program cu-proc runs, or a file cu-fs reads, can't read the host's environment
+    there (findings/env.md 2). Best effort: returns whether it was done. Side effects: no core dump of this process,
+    and no ptrace attach (gdb -p, py-spy, strace -p) without CAP_SYS_PTRACE. A process exec'd afterwards is dumpable
+    again (execve resets it)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(4, ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)) == 0
+    except Exception:                                        # no libc, no prctl: stay as is
+        return False
 
 
 def safe_env(environ=None):
@@ -87,7 +106,7 @@ class Session:
 
     def __init__(self, policy="allow-all", bin_dir=None, provider_args=None, extra=(), prefer=(),
                  ask=None, out=None, err=None, show_limit=4000, quiet=False, provider_stderr=None,
-                 provider_env=None):
+                 provider_env=None, harden=True):
         self.bin_dir = bin_dir or os.path.join(HERE, "target", "debug")
         self.provider_args = provider_args or {}
         self.extra = list(extra)                 # in-process providers (factories), e.g. the mocks
@@ -97,6 +116,7 @@ class Session:
         self.show_limit, self.quiet = show_limit, quiet
         self.provider_stderr = provider_stderr       # where the providers' stderr goes (None: this process's)
         self.provider_env = dict(provider_env or {})   # provider name -> its environment (None: the host's, whole)
+        self.hardened = harden_process() if harden else False   # process-wide, and never undone
         self.values = {}
         self._answers = {}
         self.policy_name = policy
@@ -118,7 +138,7 @@ class Session:
             argv = [path] + list(self.provider_args.get(name, []))
             try:
                 env = self.provider_env[name] if name in self.provider_env else (
-                    safe_env() if name in RESTRICTED_ENV else None)
+                    None if name in FULL_ENV else safe_env())
                 p = ProcessProvider(argv, stderr=self.provider_stderr, env=env)
             except Exception as ex:                 # a placeholder that crashes, a binary from another platform
                 self.skipped.append((name, f"{type(ex).__name__}: {ex}"))

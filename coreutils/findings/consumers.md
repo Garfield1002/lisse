@@ -171,7 +171,7 @@ leaves an aborted writer, not an empty file (`test_a_failed_copy_leaves_the_dest
   Removable, Stoppable, Searchable, plus **Hashable** and **Creatable**, added here), the conventions (actions,
   kinds and `container`, chunks, faults), `all` for tables.
 - `lib/cu.lis` — `cat head tail follow wc grep hash adler32 cp cp_r stat ls ls_long find tree grep_tree du rm diff
-  search stop caps`, plus `open content fold_lines walk is_container edits hunks resolve_opt` for writing more.
+  search stop caps`, plus `open content fold_lines walk is_container edits edits_of hunks diff_text resolve_opt` for writing more.
 - `lsh.py` — registers `target/debug/cu-*` (skips missing/broken, git needs `--arg git=REPO`), loads lib/, policies
   `allow-all`, `read-only`, `ask` (sudo per program, y/n), `ask-each` (y/n per distinct call); `-c`, stdin scripts,
   multi-line input, `let`/`<-` bindings, `:providers :caps :policy :help`, bounded `lisse.show`, Ctrl-C/EOF.
@@ -179,9 +179,9 @@ leaves an aborted writer, not an empty file (`test_a_failed_copy_leaves_the_dest
   every resource type, each cell checked against the fixture's truth and classified free / free* / glue / degraded /
   missing / n/a / gap / fail; every non-free cell's reason in `OVERRIDES` with a check that it holds; cross-provider
   scenarios; `--write` puts it in FINDINGS.md between `<!-- matrix:start -->` markers.
-- Tests: `tests/test_consumers.py` (50: each consumer, crossing providers, policies with access logs, round 2's
+- Tests: `tests/test_consumers.py` (57: each consumer, crossing providers, policies with access logs, the reviews'
   regressions on mocks and on the real binaries, lsh end to end, JS parity of cu.lis's pure parts),
-  `tests/test_matrix.py` (13: mock matrix, the classifier refusing wrong results and stale reasons, writing, the real
+  `tests/test_matrix.py` (14: mock matrix, the classifier refusing wrong results and stale reasons, writing, the real
   matrix with no fail/gap).
 
 ## Review round 2 (a skeptical audit of the matrix, 2026-12-11)
@@ -288,14 +288,15 @@ the grid so off-grid paths never fake an overlap. `diff` now also gives `hunks` 
 context). The edit script is checked minimal against an LCS on 150 random pairs, and valid (both sides rebuilt).
 Measured: see FINDINGS.md "Performance". Test: `test_diff_is_minimal_and_fast`; JS parity covers `edits`/`hunks`.
 
-### R10. A hidden variable reached programs through cu-proc. Fixed (lsh)
+### R10. A hidden variable reached programs through cu-proc. Partly fixed (lsh); see F1 below
 
 `ProcessProvider(argv, env=...)` exists now (fs.md 10). lsh starts cu-proc with only `SAFE_ENV` (PATH, HOME, LANG,
 LANGUAGE, LC_ALL, LC_CTYPE, LC_MESSAGES, TERM, TZ, USER, LOGNAME, SHELL, TMPDIR) of the host's environment, so a
 policy that hides a variable from `env.get` isn't bypassed by `proc.exec printenv`; a program that needs more passes
 it in exec's `env`, where the policy sees it. cu-env still gets the whole environment (it serves it, under the
 policy). `Session(provider_env=...)` overrides per provider. Test: `RealProviders.test_proc_children_get_a_restricted_environment`
-(closes env.md finding 2 for lsh; any other host still has to pass `env`).
+(this only closed `printenv`: a program could still read the host's `/proc/PID/environ`, and cu-fs the host's or
+cu-env's. The final review's F1 closes those as far as a host can; env.md "Final review" says what remains).
 
 ### Still open after round 2
 
@@ -305,3 +306,71 @@ policy). `Session(provider_env=...)` overrides per provider. Test: `RealProvider
 - `cp to × Exec` writes stdin (proc finding 3): free*, the shape fits and the meaning doesn't.
 - cp to / rm on a Var change cu-env's copy only (env finding 1): free*.
 
+## Final review (adversarial, of the consumers and the matrix, 2026-12-11)
+
+Each has a regression test that fails on the code before it (checked: a worktree of 232d4db with the new test files
+copied in and its own binaries built: all 8 new tests fail there, as do the changed cp_r assertions).
+
+### F1. (HIGH) The environment was still readable through /proc. Fixed as far as a host can
+
+R10 gave cu-proc a restricted environment, but a program could read its grandparent's (the lsh host's)
+`/proc/PID/environ`, and cu-fs the host's or cu-env's. Now lsh (`harden_process()`) and every provider
+(`not_dumpable()`) call `prctl(PR_SET_DUMPABLE, 0)` at start, making their `/proc/PID/` files root-only, and only
+cu-env is given the whole environment (`FULL_ENV`; the others get `SAFE_ENV`). Still open: programs cu-proc runs are
+dumpable again (execve resets it) and can read each other's environment; a policy hiding variables must also deny fs
+reads under `/proc`. Details, costs (no core dumps, no ptrace attach) and why lsh doesn't scrub its own `os.environ`:
+env.md "Final review". Test: `RealProviders.test_no_environment_is_readable_through_proc`.
+
+### F2. (MED) walk's max_depth cut silently. Fixed
+
+A container at `max_depth` (default 64) was dropped with nothing said: tree/find/grep_tree under-reported and du
+counted it `unknown: 0`. It now adds the same entry as a container that can't be listed, `{kind: "error", error:
+"max_depth", ref, depth}`: tree shows `[max_depth]`, du counts it in `unknown`, find and grep_tree skip it as they skip
+any error entry. Tests: `FinalReview.test_walk_says_where_max_depth_cut_it`, `test_du_counts_what_max_depth_cut_as_unknown`.
+
+### F3. (MED) cp_r replaced files silently, faulted on folders, and left partial trees unreported. Fixed
+
+Decision: `cu.cp_r(src, into, name?, opts?)` never replaces what exists unless `opts.overwrite`: an existing file or
+folder (seen through the destination's Stat; no Stat, or a stat failing other than `not_found`, is "can't tell" and is
+refused too) is an error entry, and the copy goes on; with `overwrite: true` a file is replaced and a folder is copied
+into (merged), never a file by a folder or the reverse. Like `cp -r`, it carries on past what fails under src (a
+child it can't read, a write refused) and reports each in `errors: [{ref (the source not copied, or not wholly),
+code, message}]` next to `files`, `dirs`, `skipped`: a partial tree is always said. A fault remains only when the copy
+can't start (src can't be stat'ed, `into` has no Creatable, the first write is refused: `test_cp_r_under_read_only`
+still creates nothing). Limit: the existence check and the write aren't atomic (fs's `create` replaces). The matrix's
+cp -r cells and scenarios now require `errors: []`. Tests: `FinalReview.test_cp_r_never_replaces_and_reports_what_it_couldnt_copy`,
+`RealProviders.test_fs_creatable_and_cp_r` (exists, then overwrite merges).
+
+### F4. (MED-LOW) Myers diff was far slower than the old LCS when the inputs share few lines. Fixed
+
+All-different 1000 vs 1000 lines took 179 s (Myers runs D = 2000 rounds when nothing can be kept; the old LCS table
+~30 s). Two shortcuts, as GNU diff has. (1) `edits_of` sets aside the lines with no equal on the other side (they can
+only be removed or added; keys by `str` through the native `group_by`, after cutting the common prefix and suffix) and
+diffs only the rest; the result stays minimal. All-different 1000: 0.3 s; changes that bring new lines (10% of 3000
+lines): 0.8 s, from 36 s. (2) A cost cap: past `cost` rounds (default 64) of one middle-snake search, the range is cut
+at the furthest point either direction reached, and the result says `minimal: false`; `{minimal: true}` has no
+bound, `{cost: N}` sets it. That bounds the case shortcut 1 can't help: every line shared, but moved or drawn from
+few distinct lines (10% of 3000 lines moved: 12 s capped, 32 s exact; the script found had the same length here).
+`cu.edits` stays exact. Tests: `FinalReview.test_diff_of_inputs_sharing_few_lines_is_fast`,
+`test_diff_past_its_cost_is_valid_and_says_so`; `test_diff_is_minimal_and_fast` still checks minimality on 150
+random pairs.
+
+### F5. (LOW) A missing final newline was a difference with no hunk. Fixed
+
+`diff("a\nb\n", "a\nb")` said `same: false` and showed no changed line. Now, as diff -u: a last line without "\n"
+differs from the same line with one (`- b`, `+ b`), and `\ No newline at end of file` follows any line that ends a
+text without "\n", in `lines` and in the hunk (not counted in `a_len`/`b_len`); both without: one marker, no change.
+The pure part is `cu.diff_text(x, y, opts?)`. The scenario "diff exec stdout vs env var" (printenv's newline vs the
+bare value) now expects exactly that. Test: `FinalReview.test_diff_tells_a_missing_final_newline`.
+
+### F6. (LOW) The matrix's diff check compared sorted lines and only the hunk's start. Fixed
+
+`matrix.expected_diff` works the expected lines and the whole hunk (start, lengths, lines, markers) out in Python,
+without cu.lis, and the cell compares them in order, plus `same: false` and `minimal: true`. Test:
+`Classify.test_diff_is_checked_in_order_and_whole` (shuffled lines, a cut hunk, wrong lengths: each `fail`).
+
+### F7. (LOW) "cp -r into × Url" claimed something it didn't check. Fixed
+
+Still `missing`, reworded "files only: http could name children by joining URLs and PUT files (it is Writable), but
+folders need WebDAV (MKCOL): plain HTTP has no mkdir", and the check now holds both halves: no Creatable, and
+Writable.

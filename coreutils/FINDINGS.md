@@ -2,9 +2,10 @@
 
 The question (PLAN.md): remake grovy's shell utilities as Rust providers, write the utilities once in Lisse against
 interfaces, and see how much horizontal composability comes for free. Six providers (fs, proc, env, http, archive,
-git; ~7,100 lines of Rust, std only), 20 generic consumers in `lib/cu.lis` (400 lines, 256 of code, naming no
+git; ~7,200 lines of Rust, std only), 20 generic consumers in `lib/cu.lis` (510 lines, 335 of code, naming no
 provider), a host and REPL (`lsh.py`), and a matrix that runs every consumer on every resource type (`matrix.py`).
-This file merges `findings/*.md`; each has the details, the tests and the history (two adversarial review rounds).
+This file merges `findings/*.md`; each has the details, the tests and the history (two adversarial review rounds
+and a final review).
 
 ## Headline
 
@@ -62,9 +63,9 @@ Why each cell that isn't free is what it is (each reason is checked when the mat
 | degraded | hash × Member, hash × Var, hash × Entry, hash × Exec, hash × Output | no Hashable where the bytes are, and Lisse can't compute sha256 (no bitwise operations): only adler32, asked for by name (cu.hash(r, "adler32")) |
 | missing | cat × Commit, head × Commit, tail × Commit, wc × Commit, grep × Commit, hash × Commit, cp from × Commit, diff × Commit | a commit's message is content git could serve (git show -s); the provider doesn't |
 | missing | cp -r into × Member | a staged archive could take new members; the provider can't add any |
+| missing | cp -r into × Url | files only: http could name children by joining URLs and PUT files (it is Writable), but folders need WebDAV (MKCOL): plain HTTP has no mkdir |
 | missing | follow × File | fs could follow a growing file (poll its size, read what was appended); it implements Seekable, not Retained |
 | missing | rm × Url | http could DELETE; the provider doesn't |
-| missing | cp -r into × Url | http could name children by joining URLs (then PUT them); plain HTTP has no mkdir (WebDAV's MKCOL) |
 | missing | follow × Exec | its stdout Output is Retained (follow that); the Exec doesn't forward it |
 | missing | cp to × Member | only a staged archive's root (@NAME!) is writable; replacing a member (rewriting the archive) isn't implemented |
 | missing | search × Exec, search × Output | proc could search its jobs' command lines and output; it searches processes |
@@ -105,7 +106,7 @@ Across providers (one call, resources of several providers):
 | cp fs file -> http (PUT) | free |  |
 | diff tar member vs fs file | free |  |
 | diff zip member (deflate) vs an http download | free |  |
-| diff exec stdout vs env var | free | printenv's trailing newline vs the bare value: the same line |
+| diff exec stdout vs env var | free | printenv's trailing newline vs the bare value: told apart, as diff -u does (No newline at end of file) |
 | cp env var -> git entry (git is read-only: refused cleanly) | free | a clean no_implementation |
 | cp -r a commit's tree into an fs folder | free | Creatable on the destination: no id grammar in the consumer |
 | cp -r a tar's folder into an fs folder | free |  |
@@ -143,9 +144,9 @@ Across providers (one call, resources of several providers):
   counts those instead of inventing zeros.
 
 The cross-provider scenarios that are free: cp git → fs then diff, cp http → fs, cp fs → http (PUT), diff a zip
-member against an http download, diff a program's stdout against an env var, cp -r a commit's tree or a tar's
-folder into an fs folder, grep_tree over an fs folder with archives (binaries said, not searched), pstree, rm -r of
-a finished job, tail -f of a running program, one search over every provider.
+member against an http download, diff a program's stdout against an env var (the final newline told apart), cp -r a
+commit's tree or a tar's folder into an fs folder, grep_tree over an fs folder with archives (binaries said, not
+searched), pstree, rm -r of a finished job, tail -f of a running program, one search over every provider.
 
 ## What needed glue, and why
 
@@ -234,7 +235,16 @@ By how much they limit composition or safety. "Fixed" items have a regression te
   argument broke a provider for every context; `ProcessProvider(env=...)` (fs.md 1–12).
 - Round 2 (consumers.md R1–R10): "has children" separated from kind (`container`), hash never degrades silently,
   `cu.tree:Creatable` and `cp_r`, Removable outputs (rm -r of a finished job), binary detection in grep, `follow`,
-  Myers diff, du honest, lsh gives cu-proc a restricted environment, and the matrix itself checks truth.
+  Myers diff, du honest, lsh gives cu-proc a restricted environment (which closed `printenv` only: see below), and
+  the matrix itself checks truth.
+- Final review (consumers.md F1–F7): the host's and the providers' environments are no longer readable through
+  `/proc/PID/environ` (lsh and every provider are not dumpable, `prctl(PR_SET_DUMPABLE, 0)`, and only cu-env gets the
+  whole environment). That is as far as a host can go: programs cu-proc runs are dumpable again and can read each
+  other's environment, and a policy hiding variables must also deny fs reads under `/proc` (env.md "Final review").
+  Also: walk's `max_depth` is reported, never a silent cut (du counts it unknown); `cp_r` never replaces what exists
+  unless `{overwrite: true}`, carries on past failures and lists them in `errors`; diff sets aside lines with no
+  equal and caps its search (`minimal: false` past it), and tells a missing final newline as diff -u does; the
+  matrix checks a diff in order and whole.
 
 ## Decisions for you
 
@@ -265,7 +275,8 @@ Recommendations only; nothing here is implemented.
 ## Performance
 
 Re-measured after round 2 (debug Rust builds, CPython, one machine; random 60-byte lines; the fixture of
-`matrix.py`). "Before" is the auditor's measurement or the workstream's, where there is one.
+`matrix.py`); the diff rows after the final review (consumers.md F4). "Before" is the auditor's measurement or the
+workstream's, where there is one.
 
 | what | size | time | note |
 |---|---|---|---|
@@ -279,9 +290,11 @@ Re-measured after round 2 (debug Rust builds, CPython, one machine; random 60-by
 | cu.follow from the start (ended output) | 100k lines | 4.3 s | Retained items, lines cut in Lisse |
 | cu.tail 10 without Seekable (tar member) | 1 MB / 10 MB | 1.7 s / 16.9 s | reads every line |
 | cu.hash "adler32" (in Lisse) | 1 MB | 17.3 s | ~58 KB/s: no bitwise ops, no digest native |
-| cu.diff, 1 line changed | 1000 / 3000 / 10000 lines | 0.07 / 0.21 / 0.70 s | before: 30 s / 284 s / (not run) |
-| cu.diff, 1% of lines changed | 1000 / 3000 lines | 0.20 / 0.95 s | before: ~30 s / ~284 s (quadratic whatever changed) |
-| cu.diff, 10% of lines changed | 1000 / 3000 lines | 3.7 / 36 s | O((N+M)·D): D ≈ 200 / 600 |
+| cu.diff, 1 line changed | 1000 / 3000 / 10000 lines | 0.13 / 0.25 / 0.77 s | LCS before round 2: 30 s / 284 s / (not run) |
+| cu.diff, 1% of lines changed | 1000 / 3000 lines | 0.19 / 0.65 s | LCS: ~30 s / ~284 s (quadratic whatever changed) |
+| cu.diff, 10% of lines changed (new lines) | 1000 / 3000 lines | 0.26 / 0.71 s | round 2's Myers: 3.7 / 36 s; lines with no equal are set aside first |
+| cu.diff, all lines different | 1000 / 10000 lines | 0.30 / 2.8 s | round 2's Myers: 179 s (D = 2000 rounds); LCS ~30 s |
+| cu.diff, 10% of lines moved (all shared) | 1000 / 3000 lines | 3.4 / 12 s | capped (`minimal: false`); exact (`{minimal: true}`): 4.2 / 32 s |
 | cu.find / cu.tree | 10k files in 100 folders | 1.5 / 1.6 s | one `list` per folder |
 | cu.du | 10k files | 7.5 s | one decided `stat` per file; fs's native `du`: 0.13 s |
 | cu.grep_tree | 10k small files | 16 s | one open and fold per file |

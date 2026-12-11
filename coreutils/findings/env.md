@@ -39,7 +39,7 @@ Alternatives rejected: a shared file both providers read (couples them, and the 
 namespace inside proc (then "env" is a property of a launcher, not a resource). So `set` is honest only as "this
 provider's scratch copy"; its doc says so.
 
-### 2. Two providers, one secret: a hidden variable reaches a child process. Open (host)
+### 2. Two providers, one secret: a hidden variable reaches a child process. Closed in lsh, as far as a host can (see the final review below); open for other hosts
 
 Every provider process inherits the host's whole environment by default: `ProcessProvider(argv, stderr)` had no
 `env` parameter, so the host couldn't give a provider less (`env=` exists now, fs.md 10; the default is still
@@ -102,3 +102,40 @@ stands and is now written in cu-proc's docs: a policy that lets a program pass `
 `test_to_give_a_program_variables_the_program_passes_them` changed with it: it exports under a policy that lets the
 program read only `CU_T_*` (it failed under `auth.allow_all` on a host whose environment has `PYTHONPATH`), and now
 also checks that an exported `LD_PRELOAD` makes the exec `denied`.
+
+## Final review (2026-12-11): finding 2 in lsh, what is closed and what isn't
+
+Round 2 started cu-proc with `SAFE_ENV` only (consumers.md R10) and called finding 2 closed for lsh. It wasn't: the
+environment of a Linux process is also a file. A program cu-proc runs could read its grandparent's (the lsh host's)
+`/proc/PID/environ`, and cu-fs could read `/proc/<lsh pid>/environ` or cu-env's, each holding every variable a policy
+hides from `env.get` (reviewer's PoC: `env.get TOKEN` denied, `cu.cat(ref("File", "/proc/<lsh>/environ"))` prints it).
+
+Fixed, as far as a host can:
+
+- **lsh and every cu-* provider make themselves not dumpable** at start (`prctl(PR_SET_DUMPABLE, 0)`: lsh's
+  `harden_process()` through ctypes, each provider's `not_dumpable()` in `main`; Linux only, best effort). A
+  non-dumpable process's `/proc/PID/` files belong to root, so `environ` (and `mem`, `maps`, `fd`...) is readable by
+  root only, even to the process itself through its pid. Checked: the PoC's reads now fail `EACCES`.
+- **Only cu-env gets the host's whole environment** (`lsh.FULL_ENV`); fs, proc, http, archive and git get `SAFE_ENV`
+  (PATH, HOME, LANG..., TMPDIR), so none of them holds a secret to leak in the first place.
+- Not done: lsh dropping secrets from its own `os.environ` after starting the providers. It wouldn't help:
+  `/proc/PID/environ` shows the environment block the process was started with, which `unsetenv` doesn't change
+  (scrubbing it would mean overwriting memory Python doesn't expose), and `restart()` needs the variables to start
+  cu-env again. Not being dumpable is what closes that file.
+
+What remains open:
+
+- **Anything same-uid that isn't hardened this way.** `execve` resets the flag, so every program cu-proc runs is
+  dumpable again: two such programs can read each other's environment (a program given a secret in exec's `env` can
+  have it read by another one, or by cu-fs through `/proc`). So can the user's own shells and tools, and any other
+  host that starts these providers without `env=` gives them its whole environment (only the providers' own
+  `/proc` files are now closed).
+- **Policies.** A policy that hides environment variables must also deny fs reads under `/proc` (`/proc/*/environ`,
+  `cmdline`, `/proc/*/root/...`): `/proc` is full of other processes' state, and fs serves it like any folder.
+- Costs of not being dumpable: no core dumps of lsh or of a provider, and no `ptrace` attach (`gdb -p`, `strace -p`,
+  `py-spy`) without `CAP_SYS_PTRACE`; to debug one, start it under the debugger instead. Nothing in the providers
+  reads its own `/proc/self` files (cu-proc reads other processes' `stat` and `cmdline`, which stay world-readable).
+
+Test: `RealProviders.test_no_environment_is_readable_through_proc` (test_consumers.py): `/proc/PID/environ` of the
+host and of each provider is refused through cu-fs, and a program reading its parent's and grandparent's gets
+nothing, while its own (it is dumpable again) still works. It fails on the code before (every read succeeded).

@@ -1373,6 +1373,44 @@ mod tests {
         assert_eq!(*log.borrow(), vec!["abort".to_string()]);
     }
 
+    /// Yields "first", then fails, then would yield "third"; logs its drop.
+    struct FailingReader(u32, Log);
+    impl Iterator for FailingReader {
+        type Item = Result<Item, EffectError>;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0 += 1;
+            Some(match self.0 {
+                1 => Ok(Item::Value(Json::str("first"))),
+                2 => Err(EffectError::new("failed", "crash in read")),
+                _ => Ok(Item::Value(Json::str("third"))),
+            })
+        }
+    }
+    impl Drop for FailingReader {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push("dropped".into());
+        }
+    }
+
+    #[test]
+    fn a_failed_read_drops_the_reader() {
+        // the same sequence as tests/test_providers.py ServeStreams.test_a_failed_read_drops_the_reader
+        let log: Log = Rc::new(RefCell::new(vec![]));
+        let mut p = Provider::new("t", "t", "1");
+        let l = log.clone();
+        p.effect(Effect::new("src", "{}", "Any"), move |_, _| Ok(Out::Reader(Box::new(FailingReader(0, l.clone())))));
+        let input = br#"{"id":1,"method":"invoke","operation":"src","args":{}}
+{"id":2,"method":"read","stream":1}
+{"id":3,"method":"read","stream":1}
+{"id":4,"method":"read","stream":1}
+"#;
+        let out = serve_lines(p, input);
+        assert_eq!(out[1].get("item").unwrap(), &Json::str("first"));
+        assert_eq!(code(&out[2]), "failed");
+        assert_eq!(code(&out[3]), "closed");
+        assert_eq!(*log.borrow(), vec!["dropped".to_string()]);
+    }
+
     #[test]
     fn base64() {
         assert_eq!(base64_decode("").unwrap(), b"");

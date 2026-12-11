@@ -198,7 +198,23 @@ fn read_capped(r: &mut dyn Read, max: usize) -> Result<Vec<u8>, EffectError> {
     Ok(out)
 }
 
+/// Make this process not dumpable (Linux, best effort): its /proc/PID/environ, mem, maps... become readable by root
+/// only, so a program of the same user (one cu-proc runs, a file cu-fs reads) can't read this provider's environment
+/// (findings/env.md 2). Reset by execve: the programs a provider starts are dumpable again. Also: no core dumps, no
+/// ptrace attach (gdb, strace -p) without CAP_SYS_PTRACE.
+#[cfg(target_os = "linux")]
+fn not_dumpable() {
+    extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_DUMPABLE: i32 = 4;
+    unsafe { prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64) };
+}
+#[cfg(not(target_os = "linux"))]
+fn not_dumpable() {}
+
 fn main() {
+    not_dumpable();
     let mut cfg = Config { timeout: Duration::from_secs(30), max_time: Duration::from_secs(300), curl: "curl".into(),
                            cacert: None };
     let mut text_max: usize = 1 << 20;

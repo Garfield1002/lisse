@@ -133,9 +133,9 @@ def _op_discover(rt, ex, st, a):
     args = a["args"]
     if type(args) is not dict:
         raise Fault("type", f"interfaces.discover: the arguments are a record, got {describe(args)}")
-    out = []
+    found = []                  # (the implementation's operations, [(op, its checked arguments)] the args fit)
     for rtype, provider, ops in rt.registry.all_of(iface):
-        applicable, ok = 0, True        # judged: the operations these arguments fit; the others are left to their calls
+        applicable = []         # judged: the operations these arguments fit; the others are left to their calls
         for k, opname in sorted(ops.items()):
             op = rt.ops[opname]
             if op.command is None:
@@ -146,21 +146,45 @@ def _op_discover(rt, ex, st, a):
                 if f.fatal:
                     raise
                 continue                # not applicable to these arguments
-            applicable += 1
-            try:
-                full, resources = rt._targets(op, full)
-            except Fault as f:          # applicable, and its target refused: as refused as by the policy (no
-                if f.fatal:             # oracle on which references are valid)
-                    raise
-                ok = False
-                break
-            if rt._decide(ex, st, op, full, resources) != "allow":
-                ok = False
-                break
-        if ok and applicable:
-            out.append({k: rt.ops[n].command if rt.ops[n].command is not None else rt.ops[n].handler
-                        for k, n in sorted(ops.items())})
-    return out
+            applicable.append((op, full))
+        if applicable:
+            found.append((ops, applicable))
+
+    def judge(known):
+        out = []
+        for ops, applicable in found:
+            ok = True
+            for op, full in applicable:
+                try:
+                    full, resources = rt._targets(op, full, known)
+                except Fault as f:      # applicable, and its target refused: as refused as by the policy (no
+                    if f.fatal:         # oracle on which references are valid)
+                        raise
+                    ok = False
+                    break
+                if rt._decide(ex, st, op, full, resources) != "allow":
+                    ok = False
+                    break
+            if ok:
+                out.append({k: rt.ops[n].command if rt.ops[n].command is not None else rt.ops[n].handler
+                            for k, n in sorted(ops.items())})
+        return out
+    if ex.is_async:
+        # a provider process's canonicalization is awaited, as an invocation's is (_request): asked synchronously
+        # under execute_async it would be refused whenever that provider is busy, and the implementation dropped
+        pre = [x for _, applicable in found for op, full in applicable for x in rt._async_targets(op, full)]
+        if pre:
+            async def canonical_first():
+                known = {}
+                for v, acanon in pre:
+                    if (v.type, v.ref) not in known:
+                        try:
+                            known[(v.type, v.ref)] = await acanon(v.ref)
+                        except Exception as e:
+                            known[(v.type, v.ref)] = e
+                return judge(known)
+            return canonical_first()
+    return judge(None)
 
 
 def _iface_id(i):
@@ -326,14 +350,24 @@ def _op_pipe(rt, ex, st, a):
 
     def abort_unclosed():
         """The writer's close never ran (it would wait, or was cancelled before it started): abort it, without
-        waiting (never left open and looking committed)."""
+        waiting (never left open and looking committed). An asynchronous abort runs as a task of its own, awaited
+        by the end of the execution (execute_async); under the synchronous execute it can't run at all (no event
+        loop): that writer is left neither committed nor aborted (docs/PROTOCOL.md)."""
         abort = getattr(dst.end, "abort", None)
         try:
             r = abort() if abort is not None else None
-            if inspect.isawaitable(r) and hasattr(r, "close"):
-                r.close()
         except Exception:
-            pass
+            return
+        if inspect.isawaitable(r):
+            if ex.is_async:
+                async def run():
+                    try:
+                        await r
+                    except Exception:
+                        pass
+                ex.waits.append(asyncio.ensure_future(run()))
+            elif hasattr(r, "close"):
+                r.close()
 
     def step_sync():
         n = 0
@@ -949,6 +983,11 @@ class Hosting:
             pending = [p.task for p in ex.tasks if p.task is not None and not p.task.done()]
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            for r in [w for w in ex.waits if w not in waits]:      # started by a task's cancel (a copy's abort)
+                try:
+                    await r
+                except Exception:
+                    pass
 
     def _execution(self, context, max_effects, is_async):
         from .runtime import _limit
@@ -962,7 +1001,7 @@ class Hosting:
         """End an execution: its tasks cancelled, its handles closed, its streams released (a writer left open
         aborted). Gives the awaitables of asynchronous releases (execute_async awaits them)."""
         ex.done = True
-        waits = []
+        waits = list(ex.waits)              # releases already started (a cancelled copy's abort)
         for p in ex.tasks:
             if p.outcome is None:
                 p.settle(("cancelled",))

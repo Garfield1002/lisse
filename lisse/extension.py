@@ -452,6 +452,7 @@ class Execution:
     def __init__(self, context, max_effects):
         self.context, self.count, self.max = context, 0, max_effects
         self.tasks, self.handles, self.done = [], [], False
+        self.waits = []             # asynchronous releases started during the execution, awaited at its end
 
     def own(self, h):
         self.handles.append(h)

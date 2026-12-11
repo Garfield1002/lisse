@@ -3,7 +3,7 @@
 
 wait({seconds}) waits, watching ctx.cancelled; stubborn({seconds}) waits and ignores a cancel; ticks({seconds}) is a
 reader whose every read waits (watching the cancel); search({query}) is a domain operation asking allows after a
-short wait; read_doc({of}) reads a Doc (a canonicalized type); shout(s) is a pure function; sink() a writer that logs
+short wait; read_doc({of}) reads a Doc (a canonicalized type; it implements x:Readable's read); shout(s) is a pure function; sink() a writer that logs
 what it commits or aborts (a write of "bad" fails); slow_sink() a sink whose abort takes 1.5 s."""
 import os
 import sys
@@ -74,6 +74,9 @@ def search(ctx, query):
 @p.effect(input="{of: Ref<%s>}" % DOC, output="Str", authorization={"action": "content.read", "target": "of"})
 def read_doc(ctx, of):
     return "text of " + of.ref
+
+
+p.implements(DOC, "x:Readable", {"read": "read_doc"})
 
 
 @p.pure(input="{s: Str}", output="Str")

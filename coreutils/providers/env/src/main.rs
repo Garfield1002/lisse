@@ -90,7 +90,23 @@ fn visible(ctx: &mut Ctx, vars: &Vars, action: &str) -> Vec<String> {
 const ENTRIES: &str = "List<{ref: Any, name: Str, kind: Str}>";
 const STAT: &str = "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}";
 
+/// Make this process not dumpable (Linux, best effort): its /proc/PID/environ, mem, maps... become readable by root
+/// only, so a program of the same user (one cu-proc runs, a file cu-fs reads) can't read this provider's environment
+/// (findings/env.md 2). Reset by execve: the programs a provider starts are dumpable again. Also: no core dumps, no
+/// ptrace attach (gdb, strace -p) without CAP_SYS_PTRACE.
+#[cfg(target_os = "linux")]
+fn not_dumpable() {
+    extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_DUMPABLE: i32 = 4;
+    unsafe { prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64) };
+}
+#[cfg(not(target_os = "linux"))]
+fn not_dumpable() {}
+
 fn main() {
+    not_dumpable();
     let mut p = Provider::new("org.lisse.coreutils.env", "env", "0.1");
     p.resource_type("Var", Some(canon_var));
     p.resource_type("Env", Some(|id: &str| if id == "env" { Some(id.to_string()) } else { None }));
