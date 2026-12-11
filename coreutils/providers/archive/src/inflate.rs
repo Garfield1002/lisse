@@ -59,11 +59,13 @@ impl<R: Read> BitReader<R> {
 struct Huffman {
     count: [u16; MAXBITS + 1],
     symbol: Vec<u16>,
+    complete: bool, // every code of every length is used (else: incomplete)
+    used: usize,    // symbols with a code
 }
 
 impl Huffman {
-    /// Canonical code from code lengths; an over-subscribed set is an error (an incomplete one is allowed: decoding
-    /// a code that isn't there fails then).
+    /// Canonical code from code lengths; an over-subscribed set is an error. An incomplete one is built (the caller
+    /// decides: `dynamic` refuses it as zlib does, but for one code of length 1).
     fn new(lengths: &[u8]) -> Result<Huffman, String> {
         let mut count = [0u16; MAXBITS + 1];
         for &l in lengths {
@@ -88,8 +90,15 @@ impl Huffman {
                 offs[l as usize] += 1;
             }
         }
+        let used = lengths.len() - count[0] as usize;
         count[0] = 0;
-        Ok(Huffman { count, symbol })
+        Ok(Huffman { count, symbol, complete: left == 0, used })
+    }
+
+    /// zlib's rule for literal/length and distance codes: complete, or no code at all, or a single code of length 1
+    /// (inftrees.c: an incomplete set only when the longest code is 1 bit).
+    fn allowed(&self) -> bool {
+        self.complete || self.used == 0 || (self.used == 1 && self.count[1] == 1)
     }
 }
 
@@ -179,6 +188,9 @@ impl<R: Read> Inflater<R> {
             lengths[o] = self.input.bits(3)? as u8;
         }
         let lencode = Huffman::new(&lengths[..19])?;
+        if !lencode.complete && lencode.used != 0 {
+            return Err("incomplete code-length code".into());
+        }
         let mut i = 0;
         while i < nlen + ndist {
             let sym = self.decode(&lencode)?;
@@ -209,7 +221,13 @@ impl<R: Read> Inflater<R> {
             return Err("no end-of-block code".into());
         }
         let l = Huffman::new(&lengths[..nlen])?;
+        if !l.allowed() {
+            return Err("incomplete literal/length code".into());
+        }
         let d = Huffman::new(&lengths[nlen..nlen + ndist])?;
+        if !d.allowed() {
+            return Err("incomplete distance code".into());
+        }
         Ok(Box::new((l, d)))
     }
 
@@ -450,6 +468,18 @@ mod tests {
         // fixed block: zlib.compress(b"aaaaaaaaaa")[2:-4]
         assert_eq!(inflate_all(&[0x4b, 0x4c, 0x84, 0x01, 0x00], 100).unwrap(), b"aaaaaaaaaa");
         assert!(inflate_all(&[0x4b, 0x4c, 0x84, 0x01, 0x00], 5).is_err());
+    }
+
+    #[test]
+    fn incomplete_codes_are_refused_like_zlib() {
+        // one dynamic block "a": code lengths 2 for 'a', 'b', 'c' and end-of-block (complete), no distance code;
+        // then the same with only 'a' and end-of-block (half the code space unused). zlib inflates the first and
+        // refuses the second ("invalid literal/lengths set"): built by hand, checked against zlib.
+        let complete = [5, 128, 1, 9, 0, 0, 0, 64, 182, 226, 255, 7, 49];
+        let incomplete = [5, 128, 1, 9, 0, 0, 0, 64, 182, 250, 127, 66, 8];
+        assert_eq!(inflate_all(&complete, 100).unwrap(), b"a");
+        let e = inflate_all(&incomplete, 100).unwrap_err();
+        assert!(e.contains("incomplete"), "{e}");
     }
 
     #[test]

@@ -837,6 +837,28 @@ class StreamInterfaces(World):
         v = self.go('do Extension { d <- interfaces.resolve(stream.Retained, ref("Log", "build")); <- d.bounds() }')
         self.assertEqual(v, {"start": 0, "end": 2})
 
+    def test_an_implementation_may_have_more_operations_than_the_shape(self):
+        # the interface world is open: only a missing operation is a fault. Checking against the shape's closed
+        # record type refused an implementation registered with an extra operation
+        p = Provider("org.example.tapes", namespace="tapes")
+        p.resource_type("Tape")
+        auth = {"action": "read", "target": "of"}
+        p.effect("opn", input="{of: Ref<Tape>}", output="Any", authorization=auth)(lambda ctx, of: ListReader([7, 8]))
+        p.effect("size", input="{of: Ref<Tape>}", output="Int", authorization=auth)(lambda ctx, of: 2)
+        p.implements("Tape", "std.stream:Replayable", {"open": "opn", "size": "size"})
+        self.rt.register(p)
+        self.assertEqual(self.go('do Extension { d <- interfaces.resolve(stream.Replayable, ref("Tape", "t")); '
+                                 'r <- d.open(); xs <- stream.collect(r); n <- d.size(); '
+                                 '<- Extension.pure([xs, n]) }'), [[7, 8], 2])       # the extra one is kept
+        # the shape's own operations are still checked: missing, or of the wrong type
+        f = self.fault('interfaces.resolve(interfaces.interface("std.stream:Replayable", '
+                       'T => {open: Fn([], Extension<Any>), rewind: Fn([], Extension<Null>)}), ref("Tape", "t"))')
+        self.assertEqual(f.code, "contract")
+        f = self.fault('do Extension { d <- interfaces.resolve(interfaces.interface("std.stream:Replayable", '
+                       'T => {size: Fn([], Extension<Str>)}), ref("Tape", "t")); <- d.size() }')
+        self.assertEqual(f.code, "contract")
+        self.assertIn("std.stream:Replayable for Tape.size: result", f.message)
+
 
 class Discovery(World):
     """interfaces.discover judges the operations the arguments apply to, not the whole interface."""

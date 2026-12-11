@@ -1,6 +1,6 @@
 # The provider protocol
 
-Status: version 0 (2026-12-10). Implemented by `lisse/sdk.py` (host side: `ProcessProvider`; provider side:
+Status: version 0 (2026-12-10; `cancel` added 2026-12-11, announced in the manifest). Implemented by `lisse/sdk.py` (host side: `ProcessProvider`; provider side:
 `serve`) and `sdk/rust` (a std-only Rust crate). A provider in another process, in any language, exposes operations
 to a Lisse host without implementing a Lisse interpreter: the host parses and checks the Lisse contracts the
 provider declares, decides authorization, and only then forwards an invocation.
@@ -11,7 +11,11 @@ The host starts the provider (`ProcessProvider(argv)`: an argument array, never 
 its stdin/stdout: **one JSON object per line** (UTF-8), and **raw byte frames** for bulk data, each announced by a
 JSON line giving its length. The provider's stderr is its own (the host passes it through or to a file). Its environment is the host's unless `ProcessProvider(argv, env={...})` chooses it (a provider that runs programs or reads variables otherwise sees every secret of the host's environment). One
 request is outstanding at a time; while serving it, the provider may **call back** the host (`allows`), and the
-host answers before anything else.
+host answers before anything else. The host may also send `{"cancel": n}` for the outstanding request at any time
+(below): the provider must read its input while it serves a request to see it (both SDKs read on a thread of their
+own). A line the provider can't read (not a JSON object, or nested deeper than it parses: the Rust SDK reads 512
+levels, the host sends at most 500) is answered `{"id": null, "error": ...}`, never skipped: a host waiting for an
+answer would otherwise wait forever (the host takes the id-null answer as the connection being out of step).
 
 ## Messages
 
@@ -26,6 +30,7 @@ Host to provider:
 | `{"id": n, "method": "write", "stream": S, "bytes": k}` + k raw bytes | write binary data as a byte frame (only to a provider whose manifest has `"write_frames": true`; to others it is `"item": {"$bytes": base64}`) |
 | `{"id": n, "method": "abort", "stream": S}` | abandon a writer: the provider discards what was written, never commits it (answered `null`, even for an unknown stream) |
 | `{"reply": k, "result": V}` | the answer to the provider's call `k` |
+| `{"cancel": n}` | give up request `n` (see Cancellation); not a request: it has no answer of its own. Sent only to a provider whose manifest has `"cancel": true` |
 
 Provider to host:
 
@@ -55,7 +60,49 @@ While the host answers any provider's callback, requests to every process provid
 and two providers waiting on each other would never finish). A callback is always answered, even when answering
 fails (a cancelled policy: the answer is false, later callbacks of the request are refused, and the failure is
 raised when the request ends), so the provider never takes the next request for its reply. A connection that
-breaks off mid-exchange is out of step: every later request to it fails.
+breaks off mid-exchange is out of step: every later request to it fails. A provider's code that crashes (a Rust
+panic, a Python exception) fails that request (`failed`; a stream involved is dropped, a writer aborted), never the
+provider: it serves every context. The host reads a byte frame in pieces as it arrives and refuses one announced
+longer than 1 GiB (`failed`, out of step).
+
+## Asynchronous executions and cancellation
+
+Under `execute_async` the Python host runs a provider's exchanges on a worker thread of its own, one at a time and in
+the order they were asked, so the event loop, its timers and the execution's other tasks keep going while a provider
+works: `async.timeout(slow_call, 0.5)` returns after 0.5 s, and two providers work at once. A callback (`allows`,
+`allows_each`) is answered by the context's policies on the event loop's thread (policies and the Lisse machine
+never run on two threads at once), and the rule above still holds: while a callback is answered, no provider can be
+called. Invocations, stream reads/writes/closes and the canonicalization of an invocation's targets run this way;
+pure functions stay synchronous (they are meant to be quick: a pure function of a provider busy with a slow request
+holds the event loop until that request ends). The synchronous `execute` is unchanged.
+
+When a task waiting for a request is cancelled (`async.timeout`, `async.race`, `task.cancel()`, the end of the
+execution), the host:
+
+* drops the request if it wasn't sent yet (it is never sent);
+* otherwise sends `{"cancel": n}`. The provider should stop as soon as it can (`ctx.cancelled` in Python,
+  `ctx.cancelled()` / `ctx.cancel_token()` in Rust; a token kept by a stream's iterator sees the cancel of a later
+  read of that stream) and answer request `n` with anything: the SDKs answer an error `cancelled`. A cancel for any
+  other id is ignored (it can cross the answer);
+* reads the answer and discards it: callbacks of a cancelled request are answered false, a stream the answer made is
+  released (a reader closed, a writer aborted), and a **stream used by a cancelled read, write or close is
+  abandoned** (a reader closed, a writer aborted, never committed; later requests on it fail `closed`). A cancelled
+  read may have consumed an item, so the stream can't be trusted afterwards: abandoning it means an item is never
+  lost silently. (A cancelled close of a writer may already have committed: the program doesn't learn which.)
+
+**A provider that ignores the cancel** (an old provider, a handler that doesn't look): the host waits for its answer
+for `cancel_grace` seconds (`ProcessProvider(argv, cancel_grace=5.0)`; `None`: however long it takes). Past them it
+stops the process and the connection is out of step: every later request fails `failed` ("was stopped"). It is not
+restarted: a new process would have lost the provider's state (its streams, the jobs it runs) while references to
+it are still held, so failing closed is the only answer that is never wrong. Meanwhile the connection is busy: later
+requests to that provider wait behind the cancelled one (each can itself be bounded by a timeout).
+
+**Requests are not multiplexed.** One request is outstanding per connection, and the others queue, so a `stop` from
+one task still waits behind another task's read of the same program's output until that read returns: an item, the
+end, or the read is cancelled (bound it with `async.timeout`, or poll with a `std.stream:Retained` tail that never
+waits). Multiplexing (several outstanding ids, callbacks tagged with theirs) would need every provider to serve
+requests concurrently: both SDKs and every provider's state would have to be thread-safe, for a case cancellation
+and non-waiting reads mostly cover. Not done.
 
 ## Manifest
 
@@ -72,6 +119,8 @@ breaks off mid-exchange is out of step: every later request to it fails.
 * `action` and `targets` are the authorization semantics: what policies see as `request.action`, and which
   arguments name the resources the operation acts on (Refs, canonicalized before any policy sees them).
 * `write_frames: true` (optional): the provider reads binary writes as raw byte frames. Both SDKs set it.
+* `cancel: true` (optional): the provider reads `{"cancel": n}` while it serves a request. Both SDKs set it; to a
+  provider without it, the host sends no cancel (it waits for the answer, within `cancel_grace`).
 * `domain: true` marks an operation that processes "what is available": it must touch only resources `allows`
   approves, never filter afterwards, and decline (an error) if it can't restrict itself.
 
@@ -80,8 +129,8 @@ description is identical).
 
 ## Limits of version 0
 
-* One request at a time per provider; `cancel` is not implemented (an execution's end closes its streams; a
-  pending invocation runs to completion).
+* One request at a time per provider (no multiplexing, see above). A synchronous `execute` can't cancel anything; a
+  provider's pure functions are synchronous even under `execute_async`.
 * No version negotiation: the manifest's `version` is the provider's, recorded, not checked.
 * A provider's callbacks about its own resource types are taken as canonical (it canonicalizes them itself).
 * Remote providers on other machines: the protocol is transport-agnostic (lines and frames), but only pipes to a

@@ -305,6 +305,50 @@ class Policies(Base):
         self.assertNotIn(self.sha["second"] + ":secret", self.stderr())
 
 
+class NotACommit(Base):
+    """Review round (findings/git.md): a canonical Commit id is any 40/64-hex text, so every Commit operation checks it
+    names a commit object. A policy allowing every Commit but only the pub part of the tree must not read a refused
+    blob or tree through git.show/files/commit_stat/log/Entry ops, nor tell an absent object from one of another
+    type."""
+
+    def setUp(self):
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        self.policy = (f'r => if all(r.resources, x => x.type == "Commit" || starts_with(x.ref, "{head}:docs")) '
+                       f'then auth.allow else auth.deny')
+        super().setUp()
+        self.blob = git(self.repo, "rev-parse", "HEAD:secret/keys.txt").strip()
+        self.tree = git(self.repo, "rev-parse", "HEAD:secret").strip()
+        self.tag = git(self.repo, "rev-parse", "v1.0").strip()
+
+    def test_commit_operations_refuse_other_objects_alike(self):
+        git(self.repo, "tag", "-a", "-m", "an annotated tag", "v1.1", self.sha["first"])
+        atag = git(self.repo, "rev-parse", "refs/tags/v1.1").strip()          # the tag object, not its commit
+        absent = "1" * 40
+        for oid in (self.blob, self.tree, atag, absent):
+            for op in ("show", "files", "commit_stat"):
+                with self.subTest(op=op, oid=oid):
+                    f = self.fault(f'git.{op}({{of: {C(oid)}}})')
+                    self.assertEqual((f.code, f.message), ("not_found", f"{oid}: no such commit"))
+            with self.subTest(op="log", oid=oid):
+                f = self.fault(f'git.log({{of: {C(oid)}, n: 3}})')
+                self.assertEqual((f.code, f.message), ("not_found", f"{oid}: no such commit"))
+        for spec in (f"{self.tree}:", f"{self.tree}:keys.txt"):
+            with self.subTest(entry=spec):
+                f = self.fault(f'git.list({{of: {E(spec)}}})')
+                self.assertEqual(f.code, "denied")      # the policy: only HEAD:docs entries
+        self.assertNotIn("needle", self.stderr())
+        self.assertEqual(self.go(f'git.show({{of: {C(self.sha["head"])}}})')["message"],
+                         "third: secret rotation needle")
+        self.assertEqual(len(self.go(f'git.log({{of: {C(self.tag)}, n: 5}})')), 1)
+
+    def test_an_entry_under_a_tree_id_is_not_found(self):
+        ctx = self.rt.create_context("all", "auth.allow_all")
+        for spec in (f"{self.tree}:", f"{self.tree}:keys.txt"):
+            with self.subTest(spec):
+                self.assertEqual(self.fault(f'git.list({{of: {E(spec)}}})', ctx).code, "not_found")
+        self.assertEqual(self.fault(f'git.get({{of: {E(self.tree + ":keys.txt")}}})', ctx).code, "not_found")
+
+
 class SearchOnly(Base):
     """discover: a context that may not search sees no git Searchable at all, and git never runs a search."""
     policy = 'r => if r.action == "search" then auth.deny else auth.allow'

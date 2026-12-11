@@ -143,10 +143,19 @@ class Env(unittest.TestCase):
 
     def test_to_give_a_program_variables_the_program_passes_them(self):
         # the composition `set` can't be: read here, hand to the launcher (two lines of glue in the program)
-        v = self.go('do Extension { _ <- env.set({of: ref("Var", "CU_T_NEW"), value: "v1"}); '
-                    'e <- env.export({}); j <- proc.exec({argv: ["printenv", "CU_T_NEW"], env: e, clear_env: true}); '
-                    '<- cu.cat(j.stdout) }')
-        self.assertEqual(v, "v1\n")
+        only_cu = ('r => if r.action == "env.entry.read" || r.action == "env.content.read" then '
+                   '(if all(r.resources, x => starts_with(x.ref, "CU_T_")) then auth.allow else auth.deny) '
+                   'else auth.allow')
+        export_exec = ('do Extension { e <- env.export({}); '
+                       'j <- proc.exec({argv: ["printenv", "CU_T_NEW"], env: e, clear_env: true}); <- cu.cat(j.stdout) }')
+        self.go('env.set({of: ref("Var", "CU_T_NEW"), value: "v1"})')
+        self.assertEqual(self.go(export_exec, self.rt.create_context("alice", only_cu)), "v1\n")
+        # the whole environment can carry a loader variable (LD_*, PYTHONPATH...): cu-proc refuses it in env
+        # (findings/proc.md R5), so a program exports only what it means to pass (here: what the policy lets it read)
+        self.go('env.set({of: ref("Var", "LD_PRELOAD"), value: ""})')
+        e = self.fault(export_exec)
+        self.assertEqual(e.code, "denied")
+        self.assertIn("--allow-loader-env", str(e))
 
     def test_export_under_a_policy_keeps_secrets_out_of_the_child(self):
         ctx = self.rt.create_context("alice", READ_ONLY_PLAIN)

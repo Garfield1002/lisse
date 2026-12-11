@@ -61,6 +61,9 @@ fn main() {
 - `resource_type(name, canonicalize)`: `canonicalize(id)` returns the canonical id, or `None` to refuse it. It runs
   before the policy decides, even for calls the policy will refuse: keep it cheap and free of side effects.
 - `implements(type, interface, &[(interface_op, your_op)])`.
+- The host can cancel a request (a timeout in the program). A handler that waits checks `ctx.cancelled()` and
+  returns early; a stream's iterator that waits keeps `ctx.cancel_token()` and checks `is_cancelled()` (it sees the
+  cancel of the read being served). A panic in your code fails that request, not the provider.
 
 ## Use it from a host
 
@@ -81,5 +84,5 @@ a byte stream), and `examples/demo` runs it next to Python providers.
 
 ## Limits
 
-- No cancellation in the protocol yet, and one request at a time per provider process.
+- One request at a time per provider process: a second request waits for the first (or for its cancel).
 - The JavaScript runtime doesn't speak the protocol yet: Rust providers need a Python host for now.

@@ -13,6 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 // ------------------------------------------------------------------------------------------------------ JSON
 
@@ -426,13 +429,28 @@ impl Effect {
 type Handler = Box<dyn FnMut(&mut Ctx, &Json) -> Result<Out, EffectError>>;
 type Canon = Box<dyn FnMut(&str) -> Option<String>>;
 
-/// What a handler receives from the host: the principal, and `allows` (asked of the host, which decides).
+/// What a handler receives from the host: the principal, `allows` (asked of the host, which decides), and whether
+/// the host cancelled the request (`cancelled`, `cancel_token`).
 pub struct Ctx<'a> {
     pub principal: Option<String>,
     conn: std::cell::RefCell<&'a mut Conn>,
+    cancel: Cancel,
 }
 
 impl<'a> Ctx<'a> {
+    /// Has the host cancelled this request (a timeout, a race lost, the execution's end)? A handler that waits
+    /// checks it and returns early (with an error, say): its answer is discarded anyway.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// A token for a stream this handler returns: it tells whether the request being served *then* (a later read
+    /// of the stream, a write) is cancelled, so an iterator that waits can stop. The SDK drops a stream whose read is
+    /// cancelled (aborts a writer whose write is).
+    pub fn cancel_token(&self) -> Cancel {
+        self.cancel.clone()
+    }
+
     /// Would the current execution context allow `action` on this resource? (The host decides, with its policies;
     /// a domain operation uses this to touch only authorized resources.) Takes `&self`, so several closures of one
     /// handler (a walk's "may I list" and "may I open") can all ask.
@@ -532,126 +550,171 @@ impl Provider {
             ("resource_types", Json::Arr(rts.collect())),
             ("implements", Json::Arr(ims.collect())),
             ("write_frames", Json::Bool(true)),
+            ("cancel", Json::Bool(true)),
         ])
     }
 
     /// Serve the protocol on stdin/stdout until stdin closes. Writers still open then are aborted.
     pub fn serve(self) {
-        let stdin = io::stdin();
-        let conn = Conn { input: Box::new(stdin.lock()), output: Box::new(io::stdout()), calls: 0 };
+        let conn = Conn::new(Box::new(io::BufReader::new(io::stdin())), Box::new(io::stdout()));
         self.serve_on(conn);
     }
 
-    /// Serve the protocol on any input and output (tests, other transports).
-    pub fn serve_io(self, input: Box<dyn BufRead>, output: Box<dyn Write>) {
-        self.serve_on(Conn { input, output, calls: 0 });
+    /// Serve the protocol on any input and output (tests, other transports). The input is read on a thread of its
+    /// own (so a cancel is seen while a handler runs).
+    pub fn serve_io(self, input: Box<dyn BufRead + Send>, output: Box<dyn Write>) {
+        self.serve_on(Conn::new(input, output));
     }
 
     fn serve_on(mut self, mut conn: Conn) {
         let mut streams: BTreeMap<u64, Live> = BTreeMap::new();
         let mut next_stream = 0u64;
-        loop {
-            let line = match conn.read_line() {
-                Some(l) => l,
-                None => break,
-            };
-            let msg = match Json::parse(&line) {
-                Ok(m) => m,
-                Err(_) => continue,
+        while let Some(incoming) = conn.next() {
+            let (msg, frame) = match incoming {
+                Incoming::Msg(m, f) => (m, f),
+                Incoming::Unreadable => {
+                    // answered, never skipped: a host waiting for an answer would wait forever (it reads id null as
+                    // the connection being out of step)
+                    let e = EffectError::new("failed", "an unreadable message (not JSON, or nested too deeply)");
+                    conn.send(&Json::obj(&[("id", Json::Null), ("error", error_json(&e))]), None);
+                    continue;
+                }
             };
             let id = msg.get("id").cloned().unwrap_or(Json::Null);
             let method = msg.get("method").ok().and_then(|m| m.as_str().ok()).unwrap_or("").to_string();
-            let reply = |extra: &[(&str, Json)]| {
-                let mut pairs = vec![("id", id.clone())];
-                pairs.extend(extra.iter().cloned());
-                Json::obj(&pairs)
-            };
-            let fail = |e: &EffectError| {
-                reply(&[("error", Json::obj(&[("code", Json::str(&e.code)), ("message", Json::str(&e.message))]))])
-            };
-            match method.as_str() {
-                "describe" => conn.send(&reply(&[("result", self.manifest())]), None),
-                "invoke" => {
-                    let op = msg.get("operation").ok().and_then(|o| o.as_str().ok()).unwrap_or("").to_string();
-                    let args = msg.get("args").cloned().unwrap_or(Json::Obj(BTreeMap::new()));
-                    let principal = msg.get("principal").ok().and_then(|p| p.as_str().ok()).map(String::from);
-                    let out = match self.effects.iter_mut().find(|(e, _)| e.name == op) {
-                        None => Err(EffectError::new("no_command", &format!("no operation {op}"))),
-                        Some((_, h)) => {
-                            let mut ctx = Ctx { principal, conn: std::cell::RefCell::new(&mut conn) };
-                            h(&mut ctx, &args)
-                        }
-                    };
-                    let (live, direction) = match out {
-                        Ok(Out::Value(v)) => {
-                            conn.send(&reply(&[("result", v)]), None);
-                            continue;
-                        }
-                        Ok(Out::Bytes(b)) => {
-                            conn.send(&reply(&[("bytes", Json::Num(b.len() as f64))]), Some(&b));
-                            continue;
-                        }
-                        Err(e) => {
-                            conn.send(&fail(&e), None);
-                            continue;
-                        }
-                        Ok(Out::Stream(s)) => (Live::Reader(Box::new(s.map(Ok))), "reader"),
-                        Ok(Out::Reader(s)) => (Live::Reader(s), "reader"),
-                        Ok(Out::Writer(w)) => (Live::Writer(w), "writer"),
-                    };
-                    next_stream += 1;
-                    streams.insert(next_stream, live);
-                    conn.send(&reply(&[("stream", Json::Num(next_stream as f64)), ("direction", Json::str(direction))]),
-                              None)
-                }
-                "canonicalize" => {
-                    let t = msg.get("type").ok().and_then(|t| t.as_str().ok()).unwrap_or("").to_string();
-                    let r = msg.get("ref").ok().and_then(|t| t.as_str().ok()).unwrap_or("").to_string();
-                    let out = self.rtypes.iter_mut().find(|(n, _)| *n == t).and_then(|(_, c)| c.as_mut())
-                        .and_then(|c| c(&r));
-                    match out {
-                        Some(c) => conn.send(&reply(&[("result", Json::Str(c))]), None),
-                        None => conn.send(&fail(&EffectError::new("arg", "not a valid id")), None),
+            conn.cancel.serving.store(wire_id(&id), Ordering::SeqCst);
+            let (mut answer, mut raw, made) = self.answer(&mut conn, &mut streams, &mut next_stream, &msg, &method,
+                                                          frame);
+            if conn.cancel.is_cancelled() {
+                // the host gave up on this request: a stream it made is released, a stream it used abandoned
+                let used = match (method.as_str(), msg.get("stream")) {
+                    ("read" | "write" | "close", Ok(Json::Num(n))) => Some(*n as u64),
+                    _ => None,
+                };
+                for sid in [made, used].into_iter().flatten() {
+                    if let Some(s) = streams.remove(&sid) {
+                        release(s);
                     }
                 }
-                "read" | "write" | "close" | "abort" => {
-                    let sid = match msg.get("stream") {
-                        Ok(Json::Num(n)) => *n as u64,
-                        _ => 0,
-                    };
-                    // a write's item: a byte frame (raw bytes after the line), else JSON ({"$bytes"} is binary)
-                    let item = if method != "write" {
-                        None
-                    } else if let Ok(Json::Num(k)) = msg.get("bytes") {
-                        if *k < 0.0 || k.fract() != 0.0 {
-                            break; // a frame of no length: out of step, nothing after it can be trusted
-                        }
-                        match read_exact(&mut conn.input, *k as usize) {
-                            Ok(b) => Some(Ok(Item::Bytes(b))),
-                            Err(_) => break,
-                        }
-                    } else {
-                        Some(Item::from_wire(msg.get("item").cloned().unwrap_or(Json::Null)))
-                    };
-                    let answer = stream_step(&mut streams, sid, &method, item);
-                    match answer {
-                        Ok(None) => conn.send(&reply(&[("result", Json::Null)]), None),
-                        Ok(Some(None)) => conn.send(&reply(&[("end", Json::Bool(true))]), None),
-                        Ok(Some(Some(Item::Value(v)))) => conn.send(&reply(&[("item", v)]), None),
-                        Ok(Some(Some(Item::Bytes(b)))) => {
-                            conn.send(&reply(&[("bytes", Json::Num(b.len() as f64))]), Some(&b))
-                        }
-                        Err(e) => conn.send(&fail(&e), None),
-                    }
-                }
-                _ => conn.send(&fail(&EffectError::new("no_command", "unknown method")), None),
+                answer = Json::obj(&[("error", error_json(&EffectError::new("cancelled", "cancelled by the host")))]);
+                raw = None;
             }
+            conn.cancel.serving.store(-1, Ordering::SeqCst);
+            if let Json::Obj(m) = &mut answer {
+                m.insert("id".into(), id);
+            }
+            conn.send(&answer, raw.as_deref());
         }
         for (_, s) in streams {
-            if let Live::Writer(w) = s {
-                w.abort();
-            }
+            release(s);
         }
+    }
+
+    /// One request's answer (without its id), the bytes of a frame that follows it, and a stream it made.
+    fn answer(&mut self, conn: &mut Conn, streams: &mut BTreeMap<u64, Live>, next_stream: &mut u64, msg: &Json,
+              method: &str, frame: Option<Vec<u8>>) -> (Json, Option<Vec<u8>>, Option<u64>) {
+        let fail = |e: &EffectError| (Json::obj(&[("error", error_json(e))]), None, None);
+        match method {
+            "describe" => (Json::obj(&[("result", self.manifest())]), None, None),
+            "invoke" => {
+                let op = msg.get("operation").ok().and_then(|o| o.as_str().ok()).unwrap_or("").to_string();
+                let args = msg.get("args").cloned().unwrap_or(Json::Obj(BTreeMap::new()));
+                let principal = msg.get("principal").ok().and_then(|p| p.as_str().ok()).map(String::from);
+                let cancel = conn.cancel.clone();
+                let out = match self.effects.iter_mut().find(|(e, _)| e.name == op) {
+                    None => Err(EffectError::new("no_command", &format!("no operation {op}"))),
+                    Some((_, h)) => {
+                        let mut ctx = Ctx { principal, conn: std::cell::RefCell::new(conn), cancel };
+                        guard(&op, || h(&mut ctx, &args))
+                    }
+                };
+                let (live, direction) = match out {
+                    Ok(Out::Value(v)) => return (Json::obj(&[("result", v)]), None, None),
+                    Ok(Out::Bytes(b)) => return (Json::obj(&[("bytes", Json::Num(b.len() as f64))]), Some(b), None),
+                    Err(e) => return fail(&e),
+                    Ok(Out::Stream(s)) => (Live::Reader(Box::new(s.map(Ok))), "reader"),
+                    Ok(Out::Reader(s)) => (Live::Reader(s), "reader"),
+                    Ok(Out::Writer(w)) => (Live::Writer(w), "writer"),
+                };
+                *next_stream += 1;
+                streams.insert(*next_stream, live);
+                (Json::obj(&[("stream", Json::Num(*next_stream as f64)), ("direction", Json::str(direction))]), None,
+                 Some(*next_stream))
+            }
+            "canonicalize" => {
+                let t = msg.get("type").ok().and_then(|t| t.as_str().ok()).unwrap_or("").to_string();
+                let r = msg.get("ref").ok().and_then(|t| t.as_str().ok()).unwrap_or("").to_string();
+                let out = match self.rtypes.iter_mut().find(|(n, _)| *n == t).and_then(|(_, c)| c.as_mut()) {
+                    None => Ok(None),
+                    Some(c) => guard("canonicalize", || Ok(c(&r))),
+                };
+                match out {
+                    Ok(Some(c)) => (Json::obj(&[("result", Json::Str(c))]), None, None),
+                    Ok(None) => fail(&EffectError::new("arg", "not a valid id")),
+                    Err(e) => fail(&e),
+                }
+            }
+            "read" | "write" | "close" | "abort" => {
+                let sid = match msg.get("stream") {
+                    Ok(Json::Num(n)) => *n as u64,
+                    _ => 0,
+                };
+                // a write's item: a byte frame (raw bytes after the line), else JSON ({"$bytes"} is binary)
+                let item = if method != "write" {
+                    None
+                } else if let Some(b) = frame {
+                    Some(Ok(Item::Bytes(b)))
+                } else {
+                    Some(Item::from_wire(msg.get("item").cloned().unwrap_or(Json::Null)))
+                };
+                match stream_step(streams, sid, method, item) {
+                    Ok(None) => (Json::obj(&[("result", Json::Null)]), None, None),
+                    Ok(Some(None)) => (Json::obj(&[("end", Json::Bool(true))]), None, None),
+                    Ok(Some(Some(Item::Value(v)))) => (Json::obj(&[("item", v)]), None, None),
+                    Ok(Some(Some(Item::Bytes(b)))) => {
+                        (Json::obj(&[("bytes", Json::Num(b.len() as f64))]), Some(b), None)
+                    }
+                    Err(e) => fail(&e),
+                }
+            }
+            _ => fail(&EffectError::new("no_command", "unknown method")),
+        }
+    }
+}
+
+fn error_json(e: &EffectError) -> Json {
+    Json::obj(&[("code", Json::str(&e.code)), ("message", Json::str(&e.message))])
+}
+
+/// A request id as the cancel bookkeeping keeps it (-1: not one the host can cancel).
+fn wire_id(id: &Json) -> i64 {
+    match id {
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= 9007199254740992.0 => *n as i64,
+        _ => -1,
+    }
+}
+
+/// Run provider code: a panic is the request's `failed` error, never the end of the provider (which every context
+/// shares).
+fn guard<T>(what: &str, f: impl FnOnce() -> Result<T, EffectError>) -> Result<T, EffectError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let why = p.downcast_ref::<&str>().map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".into());
+            Err(EffectError::new("failed", &format!("{what}: the provider failed ({why})")))
+        }
+    }
+}
+
+/// Abandon a stream end: a writer aborted (never finished), a reader dropped.
+fn release(s: Live) {
+    if let Live::Writer(w) = s {
+        let _ = guard("abort", || {
+            w.abort();
+            Ok(())
+        });
     }
 }
 
@@ -662,13 +725,13 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
     let closed = || EffectError::new("closed", "no such stream");
     match method {
         "read" => match streams.get_mut(&sid) {
-            Some(Live::Reader(r)) => match r.next() {
-                None => {
+            Some(Live::Reader(r)) => match guard("read", || Ok(r.next())) {
+                Ok(None) => {
                     streams.remove(&sid);
                     Ok(Some(None))
                 }
-                Some(Ok(x)) => Ok(Some(Some(x))),
-                Some(Err(e)) => {
+                Ok(Some(Ok(x))) => Ok(Some(Some(x))),
+                Ok(Some(Err(e))) | Err(e) => {
                     streams.remove(&sid);
                     Err(e)
                 }
@@ -680,14 +743,14 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
             let item = item.unwrap_or_else(|| Err(EffectError::new("arg", "no item")));
             match streams.remove(&sid) {
                 Some(Live::Writer(mut w)) => {
-                    let r = item.and_then(|x| w.write(x));
+                    let r = item.and_then(|x| guard("write", || w.write(x)));
                     match r {
                         Ok(()) => {
                             streams.insert(sid, Live::Writer(w));
                             Ok(None)
                         }
                         Err(e) => {
-                            w.abort();
+                            release(Live::Writer(w));
                             streams.insert(sid, Live::Failed(e.clone()));
                             Err(e)
                         }
@@ -706,7 +769,7 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
             }
         }
         "close" => match streams.remove(&sid) {
-            Some(Live::Writer(w)) => w.finish().map(|_| None),
+            Some(Live::Writer(w)) => guard("close", || w.finish()).map(|_| None),
             Some(Live::Failed(e)) => {
                 Err(EffectError::new(&e.code, &format!("not written: an earlier write failed: {}", e.message)))
             }
@@ -714,27 +777,59 @@ fn stream_step(streams: &mut BTreeMap<u64, Live>, sid: u64, method: &str, item: 
         },
         _ => {
             // abort: abandon without finishing (a reader is just dropped)
-            if let Some(Live::Writer(w)) = streams.remove(&sid) {
-                w.abort();
+            if let Some(s) = streams.remove(&sid) {
+                release(s);
             }
             Ok(None)
         }
     }
 }
 
+/// Whether the host cancelled the request being served now. Cheap to clone and `Send`: a stream's iterator keeps
+/// one (from `Ctx::cancel_token`) and checks it while it waits, since each read is a request of its own.
+#[derive(Clone)]
+pub struct Cancel {
+    serving: Arc<AtomicI64>,
+    cancelled: Arc<AtomicI64>,
+}
+
+impl Cancel {
+    /// A token that is never cancelled (to build a stream outside a request, in tests).
+    pub fn never() -> Cancel {
+        Cancel { serving: Arc::new(AtomicI64::new(-1)), cancelled: Arc::new(AtomicI64::new(-2)) }
+    }
+    /// The host cancelled the request being served: stop as soon as possible and return anything (an error, say);
+    /// the answer is discarded, and a stream the request made or read is dropped (a writer aborted).
+    pub fn is_cancelled(&self) -> bool {
+        let s = self.serving.load(Ordering::SeqCst);
+        s >= 0 && s == self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+enum Incoming {
+    /// a message, and the byte frame that followed it
+    Msg(Json, Option<Vec<u8>>),
+    /// a line that isn't a JSON object (or is nested too deeply to read)
+    Unreadable,
+}
+
 struct Conn {
-    input: Box<dyn BufRead>,
+    rx: Receiver<Incoming>,
     output: Box<dyn Write>,
     calls: u64,
+    cancel: Cancel,
 }
 
 impl Conn {
-    fn read_line(&mut self) -> Option<String> {
-        let mut s = String::new();
-        match self.input.read_line(&mut s) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(s),
-        }
+    fn new(input: Box<dyn BufRead + Send>, output: Box<dyn Write>) -> Conn {
+        let (tx, rx) = channel();
+        let cancel = Cancel::never();
+        let cancelled = cancel.cancelled.clone();
+        std::thread::spawn(move || read_input(input, tx, cancelled));
+        Conn { rx, output, calls: 0, cancel }
+    }
+    fn next(&mut self) -> Option<Incoming> {
+        self.rx.recv().ok()
     }
     fn send(&mut self, msg: &Json, raw: Option<&[u8]>) {
         let mut line = msg.to_string();
@@ -752,8 +847,8 @@ impl Conn {
             m.insert("call".into(), Json::Num(self.calls as f64));
         }
         self.send(&msg, None);
-        match self.read_line().and_then(|l| Json::parse(&l).ok()) {
-            Some(Json::Obj(m)) if m.get("reply") == Some(&Json::Num(self.calls as f64)) => {
+        match self.next() {
+            Some(Incoming::Msg(Json::Obj(m), _)) if m.get("reply") == Some(&Json::Num(self.calls as f64)) => {
                 m.get("result").cloned().unwrap_or(Json::Null)
             }
             _ => Json::Null,
@@ -761,6 +856,46 @@ impl Conn {
     }
 }
 
+/// The input thread: messages in order to the serving thread; a cancel recorded at once.
+fn read_input(mut input: Box<dyn BufRead + Send>, tx: Sender<Incoming>, cancelled: Arc<AtomicI64>) {
+    loop {
+        let mut line = Vec::new();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let msg = match std::str::from_utf8(&line).ok().and_then(|s| Json::parse(s).ok()) {
+            Some(m @ Json::Obj(_)) => m,
+            _ => {
+                if tx.send(Incoming::Unreadable).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if msg.opt("method").is_none() && msg.opt("reply").is_none() {
+            if let Some(k) = msg.opt("cancel") {
+                let k = wire_id(k);
+                if k >= 0 {
+                    cancelled.store(k, Ordering::SeqCst);
+                }
+                continue;
+            }
+        }
+        let is_write = matches!(msg.opt("method"), Some(Json::Str(m)) if m == "write");
+        let frame = match (is_write, msg.opt("bytes")) {
+            (true, Some(Json::Num(k))) if *k >= 0.0 && k.fract() == 0.0 => match read_exact(&mut *input, *k as usize) {
+                Ok(b) => Some(b),
+                Err(_) => return,
+            },
+            (true, Some(_)) => return, // a frame of no length: out of step, nothing after it can be trusted
+            _ => None,
+        };
+        if tx.send(Incoming::Msg(msg, frame)).is_err() {
+            return;
+        }
+    }
+}
 fn read_exact(r: &mut dyn BufRead, n: usize) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
     // (not vec![0; n] first: a hostile length must not allocate before the bytes arrive)
@@ -1003,6 +1138,165 @@ mod tests {
         assert_eq!(lines[0].get("refs").unwrap(), &Json::Arr(vec![Json::str("/a"), Json::str("/b"), Json::str("/c")]));
         assert_eq!(lines.len(), 3); // two calls, one result: the empty ask made no exchange
         assert_eq!(*answers.borrow(), vec![vec![true, false, true], vec![false, false, false], vec![]]);
+    }
+
+    /// Serve `p` on canned input; the answers (frames skipped).
+    fn serve_lines(p: Provider, input: &[u8]) -> Vec<Json> {
+        let out = Shared::default();
+        p.serve_io(Box::new(io::Cursor::new(input.to_vec())), Box::new(out.clone()));
+        let mut lines = vec![];
+        let mut r = io::Cursor::new(out.0.borrow().clone());
+        let mut l = String::new();
+        while r.read_line(&mut l).unwrap() > 0 {
+            let m = Json::parse(&l).unwrap();
+            if let Ok(Json::Num(k)) = m.get("bytes") {
+                read_exact(&mut r, *k as usize).unwrap();
+            }
+            lines.push(m);
+            l.clear();
+        }
+        lines
+    }
+
+    fn code(m: &Json) -> String {
+        m.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_str().map(String::from)).unwrap_or_default()
+    }
+
+    /// Waits until the request being served is cancelled (at most 5 s), then says so.
+    struct UntilCancelled(Cancel);
+    impl Iterator for UntilCancelled {
+        type Item = Result<Item, EffectError>;
+        fn next(&mut self) -> Option<Self::Item> {
+            for _ in 0..500 {
+                if self.0.is_cancelled() {
+                    return Some(Err(EffectError::new("cancelled", "stopped")));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Some(Ok(Item::Value(Json::str("not cancelled"))))
+        }
+    }
+
+    fn waiting_provider() -> Provider {
+        let mut p = Provider::new("t", "t", "1");
+        p.effect(Effect::new("wait", "{}", "Any"), |ctx, _| {
+            for _ in 0..500 {
+                if ctx.cancelled() {
+                    return Err(EffectError::new("cancelled", "stopped"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(Out::Value(Json::str("not cancelled")))
+        });
+        p.effect(Effect::new("ticks", "{}", "Any"), |ctx, _| Ok(Out::Reader(Box::new(UntilCancelled(ctx.cancel_token())))));
+        p.effect(Effect::new("quick", "{}", "Any"), |_, _| Ok(Out::Value(Json::str("ok"))));
+        p
+    }
+
+    #[test]
+    fn a_cancel_reaches_a_waiting_handler_and_its_answer_is_cancelled() {
+        assert!(waiting_provider().manifest().get("cancel").unwrap() == &Json::Bool(true));
+        let input = br#"{"id":1,"method":"invoke","operation":"wait","args":{}}
+{"cancel":1}
+{"id":2,"method":"invoke","operation":"quick","args":{}}
+"#;
+        let t = std::time::Instant::now();
+        let out = serve_lines(waiting_provider(), input);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the cancel wasn't seen");
+        assert_eq!(code(&out[0]), "cancelled");
+        assert_eq!(out[0].get("id").unwrap(), &Json::Num(1.0));
+        assert_eq!(out[1].get("result").unwrap(), &Json::str("ok"));
+    }
+
+    #[test]
+    fn a_cancel_of_another_request_is_ignored() {
+        let input = br#"{"id":1,"method":"invoke","operation":"quick","args":{}}
+{"cancel":7}
+{"id":2,"method":"invoke","operation":"quick","args":{}}
+"#;
+        let out = serve_lines(waiting_provider(), input);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|m| m.get("result").ok() == Some(&Json::str("ok"))), "{out:?}");
+    }
+
+    #[test]
+    fn a_cancelled_read_abandons_the_stream() {
+        let input = br#"{"id":1,"method":"invoke","operation":"ticks","args":{}}
+{"id":2,"method":"read","stream":1}
+{"cancel":2}
+{"id":3,"method":"read","stream":1}
+"#;
+        let out = serve_lines(waiting_provider(), input);
+        assert_eq!(code(&out[1]), "cancelled");
+        assert_eq!(code(&out[2]), "closed"); // dropped: a later read finds no stream
+    }
+
+    #[test]
+    fn an_unreadable_line_is_answered_not_skipped() {
+        // a host value nested deeper than the parser reads: answered (id null), so the host never waits forever
+        let mut input = format!("{{\"id\":1,\"method\":\"invoke\",\"operation\":\"quick\",\"args\":{{\"x\":{}{}}}}}\n",
+                                "[".repeat(600), "]".repeat(600)).into_bytes();
+        input.extend_from_slice(b"not json\n{\"id\":2,\"method\":\"invoke\",\"operation\":\"quick\",\"args\":{}}\n");
+        let out = serve_lines(waiting_provider(), &input);
+        assert_eq!(out.len(), 3, "{out:?}");
+        for m in &out[..2] {
+            assert_eq!(m.get("id").unwrap(), &Json::Null);
+            assert_eq!(code(m), "failed");
+        }
+        assert_eq!(out[2].get("result").unwrap(), &Json::str("ok"));
+    }
+
+    struct PanicSink(Log);
+    impl Sink for PanicSink {
+        fn write(&mut self, _: Item) -> Result<(), EffectError> {
+            panic!("boom in write")
+        }
+        fn finish(self: Box<Self>) -> Result<(), EffectError> {
+            self.0.borrow_mut().push("finish".into());
+            Ok(())
+        }
+        fn abort(self: Box<Self>) {
+            self.0.borrow_mut().push("abort".into());
+        }
+    }
+
+    #[test]
+    fn a_panic_is_a_failed_request_not_the_end_of_the_provider() {
+        let log: Log = Rc::new(RefCell::new(vec![]));
+        let mut p = Provider::new("t", "t", "1");
+        p.effect(Effect::new("boom", "{}", "Any"), |_, _| panic!("boom in a handler"));
+        let l = log.clone();
+        p.effect(Effect::new("sink", "{}", "Any"), move |_, _| Ok(Out::Writer(Box::new(PanicSink(l.clone())))));
+        p.effect(Effect::new("source", "{}", "Any"), |_, _| {
+            Ok(Out::Stream(Box::new((0..3).map(|i| if i == 1 { panic!("boom in a read") } else { Item::Value(Json::Num(i as f64)) }))))
+        });
+        p.effect(Effect::new("quick", "{}", "Any"), |_, _| Ok(Out::Value(Json::str("ok"))));
+        p.resource_type("R", Some(|_: &str| -> Option<String> { panic!("boom in a canonicalizer") }));
+        let input = br#"{"id":1,"method":"invoke","operation":"boom","args":{}}
+{"id":2,"method":"invoke","operation":"sink","args":{}}
+{"id":3,"method":"write","stream":1,"item":"x"}
+{"id":4,"method":"close","stream":1}
+{"id":5,"method":"invoke","operation":"source","args":{}}
+{"id":6,"method":"read","stream":2}
+{"id":7,"method":"read","stream":2}
+{"id":8,"method":"read","stream":2}
+{"id":9,"method":"canonicalize","type":"R","ref":"x"}
+{"id":10,"method":"invoke","operation":"quick","args":{}}
+"#;
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let out = serve_lines(p, input);
+        std::panic::set_hook(prev);
+        assert_eq!(out.len(), 10, "{out:?}");
+        assert_eq!(code(&out[0]), "failed");
+        assert_eq!(code(&out[2]), "failed"); // the write panicked: the writer is aborted, its close fails
+        assert_eq!(code(&out[3]), "failed");
+        assert_eq!(out[5].get("item").unwrap(), &Json::Num(0.0));
+        assert_eq!(code(&out[6]), "failed");
+        assert_eq!(code(&out[7]), "closed"); // the reader that panicked is gone
+        assert_eq!(code(&out[8]), "failed");
+        assert_eq!(out[9].get("result").unwrap(), &Json::str("ok"));
+        assert_eq!(*log.borrow(), vec!["abort".to_string()]);
     }
 
     #[test]

@@ -14,6 +14,9 @@ Messages (one JSON object per line, UTF-8):
                                                                     (binary data, to a provider whose manifest says
                                                                      "write_frames": true)
                        {"reply": k, "result": v}                    (an answer to the provider's call k)
+                       {"cancel": n}                                (give up request n, if it is the one being
+                                                                     served; to a provider whose manifest says
+                                                                     "cancel": true)
     provider -> host   {"id": n, "result": v}  |  {"id": n, "error": {"code": c, "message": m}}
                        {"id": n, "stream": s, "direction": "reader"|"writer"}   (the result is a live stream)
                        {"id": n, "item": v}  |  {"id": n, "end": true}   (a read)
@@ -24,18 +27,22 @@ Messages (one JSON object per line, UTF-8):
 
 Values cross as JSON, with references as {"$ref": {"type": T, "ref": id}} and binary items as byte frames (or
 {"$bytes": base64} inside JSON). A provider runs one request at a time; it may call back (`allows`) while serving
-an invocation. Its stderr is passed through.
+an invocation. Its stderr is passed through. Under execute_async the host's exchanges run on a worker thread per
+provider (the event loop keeps going), and a cancelled task cancels its request (docs/PROTOCOL.md "Cancellation").
 """
 
+import asyncio
 import base64
+import collections
 import io
 import json
+import queue
 import subprocess
 import sys
 import threading
 
 from .values import Fault, Tagged
-from .extension import Provider, Reader, Writer, END, Bytes, EffectContext
+from .extension import Provider, Reader, Writer, END, Bytes, ASYNC_EXECUTION
 
 
 # ------------------------------------------------------------------------------------------- value conversion
@@ -83,32 +90,144 @@ def from_wire(v):
 
 # ---------------------------------------------------------------------------------------------- host side
 
+WIRE_DEPTH_MAX = 500        # nesting a message may have (the Rust SDK parses up to 512 levels)
+FRAME_CHUNK = 1 << 20       # a byte frame is read in pieces of at most this: memory grows only as bytes arrive
+FRAME_MAX = 1 << 30         # the longest byte frame a host reads (longer: the connection is out of step)
+
+# A connection is used by one thread at a time (its holder). An exchange run for an asynchronous execution runs on
+# the provider's worker thread, and the callbacks it gets (allows) are answered on the thread of the event loop that
+# asked (the Lisse machine and the policies run there, never on two threads at once): they are posted to that
+# thread's mailbox. A thread waiting for a busy connection answers its own mail meanwhile, so an event loop blocked
+# on a provider's synchronous call (a pure function) can't deadlock with that provider's worker waiting for it.
+_CV = threading.Condition()
+_MAIL = {}                  # thread ident -> deque of _Mail to be answered on that thread
+
+
+class _Mail:
+    def __init__(self, fn):
+        self.fn, self.done, self.taken = fn, threading.Event(), False
+        self.result = self.error = None
+
+    def run(self):
+        try:
+            self.result = self.fn()
+        except BaseException as e:
+            self.error = e
+        self.done.set()
+
+
+def _take_mail(me):
+    """(under _CV) the next unanswered callback posted for thread `me`, claimed, or None."""
+    box = _MAIL.get(me)
+    while box:
+        m = box.popleft()
+        if not m.taken:
+            m.taken = True
+            if not box:
+                del _MAIL[me]
+            return m
+    _MAIL.pop(me, None)
+    return None
+
+
+def _serve_mail(me):
+    """On thread `me` (its event loop): answer the callbacks posted for it."""
+    if threading.get_ident() != me:
+        return
+    while True:
+        with _CV:
+            m = _take_mail(me)
+        if m is None:
+            return
+        m.run()
+
+
+def _settle(fut, outcome):
+    if not fut.done():
+        fut.set_result(outcome)
+
+
+class _Unsent(Exception):
+    """A request cancelled before it was sent."""
+
+
+class _Job:
+    """A request for the provider's worker thread: from an asynchronous execution (answered through `fut` on `loop`,
+    its callbacks answered on `owner`, the loop's thread), or a release nobody waits for."""
+
+    def __init__(self, msg, raw=None, ectx=None, end=None, owner=None, loop=None, fut=None):
+        self.msg, self.raw, self.ectx, self.end = msg, raw, ectx, end
+        self.owner, self.loop, self.fut = owner, loop, fut
+        self.state, self.rid, self.cancelled, self.answered, self.outcome = "queued", None, False, False, None
+        self.released = False       # what a cancelled answer held was released already
+
+
+def _depth_ok(v, limit=WIRE_DEPTH_MAX):
+    work = [(v, 1)]
+    while work:
+        x, d = work.pop()
+        if isinstance(x, dict):
+            if d > limit:
+                return False
+            work.extend((y, d + 1) for y in x.values())
+        elif isinstance(x, (list, tuple)):
+            if d > limit:
+                return False
+            work.extend((y, d + 1) for y in x)
+    return True
+
+
 class ProcessProvider(Provider):
     """A provider running as a process: described by its `describe` answer, its operations forwarded over the
-    protocol. Trusted like any installed provider (the administrator chose to run it)."""
+    protocol. Trusted like any installed provider (the administrator chose to run it).
 
-    def __init__(self, argv, stderr=None, env=None):
+    Under `execute_async`, invocations and stream requests run on a worker thread (the event loop, its timers and
+    other tasks keep going), one at a time and in order; a task cancelled while waiting sends the provider `cancel`.
+    Pure functions and canonicalization stay synchronous (they are meant to be quick)."""
+
+    def __init__(self, argv, stderr=None, env=None, cancel_grace=5.0):
         """argv: the provider's command line (an argument array, never a shell string). stderr: where its stderr
         goes (default: this process's). env: its environment (a dict; default: this process's, all of it: a
-        provider that runs programs or reads variables sees every secret the host has unless env says otherwise)."""
+        provider that runs programs or reads variables sees every secret the host has unless env says otherwise).
+        cancel_grace: seconds a cancelled request may still take; past them the provider is stopped and the
+        connection is out of step (None: wait for it however long it takes)."""
         if isinstance(argv, str):
             raise TypeError("argv is a list of arguments")
         if env is not None and not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str)
                                                                   for k, v in env.items())):
             raise TypeError("env is a dict of str to str")
+        if cancel_grace is not None and (isinstance(cancel_grace, bool) or not isinstance(cancel_grace, (int, float))
+                                         or not cancel_grace >= 0):
+            raise TypeError("cancel_grace is a number of seconds (or None)")
+        self.cancel_grace = cancel_grace
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
                                      env=env)
         # its output, buffered: a raw pipe's readline reads one byte per system call (a 4 MB answer took 5 s)
         self._out = io.BufferedReader(self.proc.stdout, 1 << 16)
-        self.lock = threading.Lock()
-        self._serving = None
+        self._holder = None                 # the thread using the connection (under _CV)
+        self._wlock = threading.Lock()      # one writer at a time on its stdin (a cancel is sent mid-exchange)
         self._in_step = True
+        self._broken = None                 # why the provider was stopped (it ignored a cancel)
+        self._jobs = queue.SimpleQueue()
+        self._worker = None
         self.next_id = 0
-        kind, man = self._call({"method": "describe"}, None)
-        if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
-            raise ValueError("the provider's describe answer is not a manifest")
+        self.cancellable = False
+        try:
+            kind, man = self._call({"method": "describe"}, None)
+            if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
+                raise ValueError("the provider's describe answer is not a manifest")
+        except BaseException:
+            self.proc.kill()                    # never left running behind a failed start
+            self.proc.wait()
+            for f in (self.proc.stdin, self._out):
+                try:
+                    f.close()
+                except (OSError, ValueError):
+                    pass
+            raise
         super().__init__(man["id"], namespace=man.get("namespace"), version=man.get("version", "0"))
         self.write_frames = man.get("write_frames") is True      # it reads binary writes as raw byte frames
+        self.cancellable = man.get("cancel") is True              # it reads {"cancel": id} while serving a request
         for op in man.get("operations", []):
             if op.get("kind", "effect") == "pure":
                 self.pures[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
@@ -125,61 +244,113 @@ class ProcessProvider(Provider):
             self.implementations.append((im["resource_type"], im["interface"], dict(im["operations"])))
 
     # the connection ------------------------------------------------------------------------------------------
+    def _name(self):
+        return getattr(self, "id", "?")
+
     def _encode(self, msg):
-        """A message's line. A value with no JSON form (a stream, a function passed to an `Any` argument) is the
-        caller's catchable fault, raised before anything is sent: the connection stays in step."""
+        """A message's line. A value with no JSON form (a stream, a function passed to an `Any` argument), or nested
+        deeper than a provider reads, is the caller's catchable fault, raised before anything is sent: the
+        connection stays in step."""
+        if not _depth_ok(msg):
+            raise Fault("type", f"provider {self._name()}: a value nested more than {WIRE_DEPTH_MAX} levels deep "
+                        "can't be sent to a provider process")
         try:
             return json.dumps(msg, ensure_ascii=False).encode() + b"\n"
-        except (TypeError, ValueError) as e:
-            raise Fault("type", f"provider {getattr(self, 'id', '?')}: a value that can't be sent to a provider "
+        except (TypeError, ValueError, RecursionError) as e:
+            raise Fault("type", f"provider {self._name()}: a value that can't be sent to a provider "
                         f"process ({e})") from None
 
     def _send(self, msg, raw=None):
         line = msg if isinstance(msg, bytes) else self._encode(msg)
         try:
-            self.proc.stdin.write(line)
-            if raw is not None:
-                self.proc.stdin.write(raw)
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            raise Fault("failed", f"provider {getattr(self, 'id', '?')} is gone") from None
+            with self._wlock:
+                self.proc.stdin.write(line)
+                if raw is not None:
+                    self.proc.stdin.write(raw)
+                self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            raise Fault("failed", f"provider {self._name()} is gone") from None
 
     def _line(self):
         line = self._out.readline()
         if not line:
-            raise Fault("failed", f"provider {getattr(self, 'id', '?')} closed its output")
+            raise Fault("failed", f"provider {self._name()} closed its output")
         try:
             msg = json.loads(line)
-        except ValueError:
-            raise Fault("failed", f"provider {getattr(self, 'id', '?')} sent malformed JSON") from None
+        except (ValueError, RecursionError):
+            raise Fault("failed", f"provider {self._name()} sent malformed JSON") from None
         if not isinstance(msg, dict):
             raise Fault("failed", "a provider message is a JSON object")
         return msg
 
-    def _call(self, msg, ectx, raw=None):
-        """Send a request and wait for its answer, answering the provider's calls (allows) meanwhile. One request at
-        a time: a request made while answering one of this provider's callbacks (a policy calling the provider's
-        pure function, say) is refused (fault failed), never left to deadlock."""
-        if self._serving == threading.get_ident() or getattr(_CALLBACK, "depth", 0):
-            raise Fault("failed", f"provider {getattr(self, 'id', '?')} can't be called while a provider's callback "
+    def _guard(self):
+        """A request made while answering a provider's callback (a policy calling a provider's pure function, say)
+        is refused (fault failed), never left to deadlock."""
+        with _CV:
+            mine = self._holder == threading.get_ident()
+        if mine or getattr(_CALLBACK, "depth", 0):
+            raise Fault("failed", f"provider {self._name()} can't be called while a provider's callback "
                         "is being answered (one request at a time; no waits across providers)")
-        with self.lock:
-            self._serving = threading.get_ident()
-            try:
-                return self._call_locked(msg, ectx, raw)
-            finally:
-                self._serving = None
 
-    def _call_locked(self, msg, ectx, raw=None):
+    def _acquire(self):
+        me = threading.get_ident()
+        while True:
+            with _CV:
+                while True:
+                    if self._holder is None:
+                        self._holder = me
+                        return
+                    mail = _take_mail(me)
+                    if mail is not None:
+                        break
+                    _CV.wait()
+            mail.run()          # a callback for this thread (whose event loop is waiting here): answer it meanwhile
+
+    def _try_acquire(self):
+        with _CV:
+            if self._holder is None:
+                self._holder = threading.get_ident()
+                return True
+            return False
+
+    def _release_conn(self):
+        with _CV:
+            self._holder = None
+            _CV.notify_all()
+
+    def _call(self, msg, ectx, raw=None):
+        """Send a request and wait for its answer on this thread, answering the provider's calls (allows)
+        meanwhile. One request at a time per connection."""
+        self._guard()
+        self._acquire()
+        try:
+            return self._call_locked(msg, lambda m: self._answer(m, ectx), raw)
+        finally:
+            self._release_conn()
+
+    def _call_locked(self, msg, answer, raw=None, job=None):
+        if self._broken:
+            raise Fault("failed", f"provider {self._name()} was stopped: {self._broken}")
         if not self._in_step:
-            raise Fault("failed", f"provider {self.id} is out of step with the host (an earlier exchange broke off)")
+            raise Fault("failed", f"provider {self._name()} is out of step with the host (an earlier exchange "
+                        "broke off)")
         rid = self.next_id + 1
         line = self._encode(dict(msg, id=rid))      # before the exchange starts: unsendable is a plain fault
         self.next_id = rid
+        if job is not None:
+            with _CV:
+                if job.cancelled:
+                    raise _Unsent()
+                job.rid = rid
         self._in_step = False
-        return self._exchange(line, rid, ectx, raw)
+        try:
+            return self._exchange(line, rid, answer, raw)
+        finally:
+            if job is not None:
+                with _CV:
+                    job.answered = True
 
-    def _exchange(self, line, rid, ectx, raw=None):
+    def _exchange(self, line, rid, answer, raw=None):
         pending = None
         self._send(line, raw)
         while True:
@@ -191,15 +362,19 @@ class ProcessProvider(Provider):
                     result = False
                 else:
                     try:
-                        result = self._answer(m, ectx)
+                        result = answer(m)
                     except BaseException as ex:
                         pending, result = ex, False
                 self._send({"reply": m["call"], "result": result})
                 continue
             if m.get("id") != rid:
-                raise Fault("failed", f"provider answered request {m.get('id')!r}, expected {rid}")
+                raise Fault("failed", f"provider {self._name()} answered request {m.get('id')!r}, expected {rid}"
+                            + (f" ({m['error'].get('message')})" if isinstance(m.get("error"), dict) else ""))
             if "bytes" in m and (type(m["bytes"]) is not int or m["bytes"] < 0):
                 raise Fault("failed", "a byte frame's length is a non-negative int")
+            if "bytes" in m and m["bytes"] > FRAME_MAX:
+                raise Fault("failed", f"provider {self._name()} announced a byte frame of {m['bytes']} bytes (at "
+                            f"most {FRAME_MAX})")
             data = self._read_exact(m["bytes"]) if "bytes" in m else None
             self._in_step = True                            # the exchange is complete: the next one may start
             if pending is not None:
@@ -221,7 +396,8 @@ class ProcessProvider(Provider):
     def _read_exact(self, n):
         out = bytearray()
         while len(out) < n:
-            chunk = self._out.read(n - len(out))
+            # in pieces: a frame's announced length is the provider's word, memory grows only as bytes arrive
+            chunk = self._out.read(min(n - len(out), FRAME_CHUNK))
             if not chunk:
                 raise Fault("failed", "the provider's byte frame was cut short")
             out += chunk
@@ -249,18 +425,202 @@ class ProcessProvider(Provider):
             return [bool(ectx.allows(action, (t, x))) for x in refs]
         return None
 
+    # asynchronous executions: the worker -----------------------------------------------------------------------
+    def _req(self, msg, ectx, then, raw=None, end=None):
+        """A request whose answer (kind, value) is given to then(): now, or, in an asynchronous execution, as an
+        awaitable whose exchange runs on the worker thread (the event loop keeps going)."""
+        if not ASYNC_EXECUTION.get():
+            return then(self._call(msg, ectx, raw))
+        self._guard()
+        return self._acall(msg, ectx, then, raw, end)
+
+    async def _acall(self, msg, ectx, then, raw, end):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        job = _Job(msg, raw, ectx, end, threading.get_ident(), loop, fut)
+        self._submit(job)
+        try:
+            ok, v = await fut
+        except asyncio.CancelledError:
+            self._cancel(job)
+            raise
+        if not ok:
+            raise v
+        return then(v)
+
+    def _submit(self, job):
+        with _CV:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._work, name=f"lisse-provider {self._name()}",
+                                                daemon=True)
+                self._worker.start()
+        self._jobs.put(job)
+
+    def _work(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            with _CV:
+                if job.cancelled:
+                    job.state = "done"
+                    continue
+                job.state = "running"
+            try:
+                outcome = (True, self._run(job))
+            except _Unsent:
+                outcome = (False, Fault("cancelled", "the request was cancelled"))
+            except BaseException as e:
+                outcome = (False, e)
+            with _CV:
+                job.state, job.outcome = "done", outcome
+                late = job.cancelled
+            if late:
+                self._discard(job, outcome)
+            elif job.fut is not None:
+                try:
+                    job.loop.call_soon_threadsafe(_settle, job.fut, outcome)
+                except RuntimeError:            # its event loop is closed: nobody waits for it
+                    self._discard(job, outcome)
+
+    def _run(self, job):
+        answer = (lambda m: self._ask_owner(job, m)) if job.owner is not None else (lambda m: self._answer(m, None))
+        if job.end is not None and job.fut is not None:
+            job.end._check()                    # abandoned while this request waited its turn
+        self._acquire()
+        r = None
+        try:
+            r = self._call_locked(job.msg, answer, job.raw, job)
+            return r
+        finally:
+            try:
+                with _CV:
+                    cancelled = job.cancelled and job.rid is not None
+                if cancelled:
+                    self._after_cancel(job, r)
+            finally:
+                self._release_conn()
+
+    def _ask_owner(self, job, m):
+        """A callback of an asynchronous request: answered by the policies on the event loop's thread (false once
+        the request is cancelled)."""
+        if job.cancelled:
+            return False
+        mail = _Mail(lambda: self._answer(m, job.ectx))
+        with _CV:
+            _MAIL.setdefault(job.owner, collections.deque()).append(mail)
+            _CV.notify_all()
+        try:
+            job.loop.call_soon_threadsafe(_serve_mail, job.owner)
+        except RuntimeError:
+            pass
+        while not mail.done.wait(0.05):
+            if job.cancelled or job.loop.is_closed():
+                with _CV:
+                    if not mail.taken:          # nobody is answering it: take it back
+                        mail.taken = True
+                        return False
+        if mail.error is not None:
+            raise mail.error
+        return mail.result
+
+    def _cancel(self, job):
+        """The task waiting for `job` was cancelled (a timeout, a race, the execution's end)."""
+        with _CV:
+            if job.cancelled:
+                return
+            job.cancelled = True
+            state, rid, answered, outcome = job.state, job.rid, job.answered, job.outcome
+        if state == "done":
+            self._discard(job, outcome)         # answered, but the task went before taking the answer
+            return
+        if state != "running" or rid is None or answered:
+            return                              # not sent: never will be (the worker checks under _CV)
+        if job.end is not None:                 # a stream with a cancelled request: abandoned from now on
+            job.end.gone = "abandoned: a request on it was cancelled"
+        if self.cancellable:
+            # from another thread: the pipe may be full while the worker writes a large frame
+            threading.Thread(target=self._send_cancel, args=(rid,), daemon=True).start()
+        if self.cancel_grace is not None:
+            t = threading.Timer(self.cancel_grace, self._overdue, (job, rid))
+            t.daemon = True
+            t.start()
+
+    def _send_cancel(self, rid):
+        try:
+            self._send({"cancel": rid})
+        except Fault:
+            pass
+
+    def _overdue(self, job, rid):
+        with _CV:
+            if job.answered or job.rid != rid:
+                return
+        self._stop(f"it didn't answer request {rid} within {self.cancel_grace} s of being cancelled")
+
+    def _stop(self, reason):
+        """Give the connection up: the process is killed, every later request fails."""
+        self._broken = reason
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+    def _after_cancel(self, job, r):
+        """(holding the connection) A cancelled request was answered or failed: a stream it made is released, a
+        stream it used is abandoned (a reader closed, a writer aborted): the answer is never delivered."""
+        job.released = True
+        if job.end is not None:
+            job.end.gone = "abandoned: a request on it was cancelled"
+            self._release_now({"method": "abort" if isinstance(job.end, _RemoteWriter) else "close",
+                               "stream": job.end.sid})
+        if isinstance(r, tuple) and r[0] in ("stream", "writer"):
+            self._release_now({"method": "abort" if r[0] == "writer" else "close", "stream": r[1]})
+
+    def _discard(self, job, outcome):
+        """An answer nobody will take: release what it holds."""
+        if job.released:
+            return
+        job.released = True
+        ok, r = outcome
+        if job.end is not None:
+            job.end.gone = "abandoned: a request on it was cancelled"
+            self._release({"method": "abort" if isinstance(job.end, _RemoteWriter) else "close",
+                           "stream": job.end.sid})
+        if ok and isinstance(r, tuple) and r[0] in ("stream", "writer"):
+            self._release({"method": "abort" if r[0] == "writer" else "close", "stream": r[1]})
+
+    def _release_now(self, msg):
+        try:
+            self._call_locked(msg, lambda m: self._answer(m, None))
+        except Fault:
+            pass
+
+    def _release(self, msg):
+        """Close a reader or abort a writer (nothing to wait for): now if the connection is free and this isn't an
+        event loop's turn, else queued for the worker (after what is running)."""
+        if not ASYNC_EXECUTION.get() and self._try_acquire():
+            try:
+                self._release_now(msg)
+            finally:
+                self._release_conn()
+        else:
+            self._submit(_Job(msg))
+
     # operations ------------------------------------------------------------------------------------------------
     def _effect_handler(self, name):
         def handler(ctx, **args):
-            kind, v = self._call({"method": "invoke", "operation": name, "args": to_wire(args),
-                                  "principal": ctx.principal}, ctx)
-            if kind == "stream":
-                return _RemoteReader(self, v)
-            if kind == "writer":
-                return _RemoteWriter(self, v)
-            if kind == "bytes":
-                return Bytes(v)
-            return from_wire(v)
+            def then(r):
+                kind, v = r
+                if kind == "stream":
+                    return _RemoteReader(self, v)
+                if kind == "writer":
+                    return _RemoteWriter(self, v)
+                if kind == "bytes":
+                    return Bytes(v)
+                return from_wire(v)
+            return self._req({"method": "invoke", "operation": name, "args": to_wire(args),
+                              "principal": ctx.principal}, ctx, then)
         return handler
 
     def _pure_handler(self, name):
@@ -271,11 +631,19 @@ class ProcessProvider(Provider):
         return handler
 
     def _canonicalizer(self, rtype):
-        def canon(ref):
-            kind, v = self._call({"method": "canonicalize", "type": rtype, "ref": ref}, None)
-            if not isinstance(v, str):
+        def then(r):
+            if not isinstance(r[1], str):
                 raise ValueError("no canonical identity")
-            return v
+            return r[1]
+
+        def canon(ref):
+            return then(self._call({"method": "canonicalize", "type": rtype, "ref": ref}, None))
+
+        async def acanon(ref):
+            """canon, off the event loop (the runtime awaits it before deciding a request in execute_async)."""
+            self._guard()
+            return await self._acall({"method": "canonicalize", "type": rtype, "ref": ref}, None, then, None, None)
+        canon.acanon = acanon
         return canon
 
     def close(self):
@@ -288,55 +656,68 @@ class ProcessProvider(Provider):
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+        self._jobs.put(None)
         try:
             self._out.close()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 
 class _RemoteEnd:
     """A stream living in a provider process: each read is a request (demand-driven: the provider produces the next
-    item only when asked)."""
+    item only when asked). A stream whose request was cancelled is abandoned (`gone`)."""
 
     def __init__(self, provider, sid):
-        self.p, self.sid = provider, sid
+        self.p, self.sid, self.gone = provider, sid, None
+
+    def _check(self):
+        if self.gone:
+            raise Fault("closed", f"provider {self.p.id}: the stream was {self.gone}")
 
 
 class _RemoteReader(_RemoteEnd, Reader):
     def read(self):
-        kind, v = self.p._call({"method": "read", "stream": self.sid}, None)
-        if kind == "end":
-            return END
-        if kind == "bytes":
-            return v
-        return from_wire(v)
+        self._check()
+
+        def then(r):
+            kind, v = r
+            if kind == "end":
+                return END
+            if kind == "bytes":
+                return v
+            return from_wire(v)
+        return self.p._req({"method": "read", "stream": self.sid}, None, then, end=self)
 
     def close(self):
-        try:
-            self.p._call({"method": "close", "stream": self.sid}, None)
-        except Fault:
-            pass                    # (releasing a reader can't lose anything)
+        if not self.gone:                       # (releasing a reader can't lose anything: never waited for)
+            self.gone = "closed"
+            self.p._release({"method": "close", "stream": self.sid})
 
 
 class _RemoteWriter(_RemoteEnd, Writer):
     def write(self, item):
+        self._check()
         if self.p.write_frames and isinstance(item, (bytes, bytearray, Bytes)):
             data = item.data if isinstance(item, Bytes) else bytes(item)
-            self.p._call({"method": "write", "stream": self.sid, "bytes": len(data)}, None, data)
-        else:
-            self.p._call({"method": "write", "stream": self.sid, "item": to_wire(item)}, None)
+            return self.p._req({"method": "write", "stream": self.sid, "bytes": len(data)}, None, _none, data,
+                               end=self)
+        return self.p._req({"method": "write", "stream": self.sid, "item": to_wire(item)}, None, _none, end=self)
 
     def close(self):
         """Finish the stream: the provider commits what was written, and its failure is the close's fault (a writer
         can fail at the end: a file renamed in place, a request sent)."""
-        self.p._call({"method": "close", "stream": self.sid}, None)
+        self._check()
+        return self.p._req({"method": "close", "stream": self.sid}, None, _none, end=self)
 
     def abort(self):
         """Abandon the stream: the provider discards what was written (never commits it)."""
-        try:
-            self.p._call({"method": "abort", "stream": self.sid}, None)
-        except Fault:
-            pass
+        if not self.gone:
+            self.gone = "aborted"
+            self.p._release({"method": "abort", "stream": self.sid})
+
+
+def _none(_):
+    return None
 
 
 ALLOWS_EACH_MAX = 100000   # resources one allows_each callback may ask about (more: refused, all false)
@@ -347,7 +728,8 @@ _CALLBACK = threading.local()      # depth of provider callbacks being answered 
 # ------------------------------------------------------------------------------------------- provider side
 
 class _WireContext:
-    """What a handler run by `serve` receives: the principal, and allows() answered by the host."""
+    """What a handler run by `serve` receives: the principal, allows()/allows_each() answered by the host, and
+    `cancelled` (the host cancelled the request being served: stop and return anything, the answer is discarded)."""
 
     def __init__(self, conn, principal):
         self._conn, self.principal = conn, principal
@@ -358,10 +740,75 @@ class _WireContext:
             ref = (ref.type, ref.ref)
         return self._conn.ask({"method": "allows", "action": action, "ref": {"type": ref[0], "ref": ref[1]}}) is True
 
+    def allows_each(self, action, rtype, refs):
+        """allows for many resources of one type in one exchange: one Bool per id."""
+        refs = list(refs)
+        if not refs:
+            return []
+        r = self._conn.ask({"method": "allows_each", "action": action, "type": rtype, "refs": refs})
+        if isinstance(r, list) and len(r) == len(refs):
+            return [x is True for x in r]
+        return [False] * len(refs)
+
+    @property
+    def cancelled(self):
+        """Has the host cancelled the request being served now (this invocation, or a later read of a stream it
+        returned)?"""
+        return self._conn.is_cancelled()
+
 
 class _Conn:
+    """The provider's end. A reader thread takes the host's messages (so a cancel is seen while a handler runs);
+    the serving thread takes them in order from `next`."""
+
     def __init__(self, inp, out):
         self.inp, self.out, self.calls = inp, out, 0
+        self.serving = None             # the id of the request being served
+        self.cancelled = None           # the id of the last request the host cancelled
+        self.queue = queue.SimpleQueue()
+        threading.Thread(target=self._read, name="lisse-serve-reader", daemon=True).start()
+
+    def is_cancelled(self):
+        s = self.serving
+        return s is not None and s == self.cancelled
+
+    def _read(self):
+        try:
+            while True:
+                line = self.inp.readline()
+                if not line:
+                    return
+                try:
+                    m = json.loads(line)
+                except (ValueError, RecursionError):
+                    m = None
+                if not isinstance(m, dict):
+                    self.queue.put(("unreadable", None))     # answered (id null): the host sees it is out of step
+                    continue
+                if "cancel" in m and "method" not in m and "reply" not in m:
+                    if type(m["cancel"]) is int:
+                        self.cancelled = m["cancel"]
+                    continue
+                frame = None
+                if m.get("method") == "write" and "bytes" in m:
+                    k = m["bytes"]
+                    if type(k) is not int or k < 0:
+                        return                              # out of step: nothing after it can be trusted
+                    frame = _read_frame(self.inp, k)
+                    if frame is None:
+                        return
+                self.queue.put((m, frame))
+        except (OSError, ValueError):
+            return
+        finally:
+            self.queue.put(None)
+
+    def next(self):
+        """The next message and its frame, ("unreadable", None), or None once the input has ended."""
+        item = self.queue.get()
+        if item is None:
+            self.queue.put(None)        # ended for every later caller too
+        return item
 
     def send(self, msg, raw=None):
         self.out.write(json.dumps(msg, ensure_ascii=False).encode() + b"\n")
@@ -373,96 +820,144 @@ class _Conn:
         self.calls += 1
         k = self.calls
         self.send(dict(msg, call=k))
-        line = self.inp.readline()
-        m = json.loads(line) if line else {}
+        item = self.next()
+        if item is None or item[0] == "unreadable":
+            return None
+        m = item[0]
         return m.get("result") if m.get("reply") == k else None
+
+
+def _read_frame(inp, k):
+    out = bytearray()
+    while len(out) < k:
+        chunk = inp.read(min(k - len(out), FRAME_CHUNK))
+        if not chunk:
+            return None
+        out += chunk
+    return bytes(out)
+
+
+class _FailedWriter:
+    """A writer whose write failed: aborted; later writes and its close fail again (half a result is never
+    committed)."""
+
+    def __init__(self, fault):
+        self.fault = fault
+
+
+def _release_end(s):
+    """Abandon a stream end: a writer aborted (never committed), a reader closed."""
+    try:
+        if isinstance(s, Writer):
+            (getattr(s, "abort", None) or s.close)()
+        elif isinstance(s, Reader):
+            s.close()
+    except Exception:
+        pass
 
 
 def serve(provider, inp=None, out=None):
     """Run a Provider as a protocol process (until stdin closes)."""
-    from .host import RefValue
     inp = inp or sys.stdin.buffer
     out = out or sys.stdout.buffer
     conn = _Conn(inp, out)
     streams, next_stream = {}, [0]
-    man = dict(provider.manifest(), write_frames=True)
+    man = dict(provider.manifest(), write_frames=True, cancel=True)
     for rt in man["resource_types"]:
         rt["canonicalize"] = provider.resource_types[rt["name"]]["canonicalize"] is not None
     while True:
-        line = inp.readline()
-        if not line:
+        item = conn.next()
+        if item is None:
             for s in streams.values():
-                if isinstance(s, Writer) and hasattr(s, "abort"):
-                    s.abort()                       # abandoned, never committed
+                _release_end(s)                     # abandoned, never committed
             return
-        try:
-            m = json.loads(line)
-            rid, method = m.get("id"), m.get("method")
-        except (ValueError, AttributeError):
+        m, frame = item
+        if m == "unreadable":
+            conn.send({"id": None, "error": {"code": "failed", "message": "an unreadable message"}})
             continue
-        frame = None
-        if method == "write" and "bytes" in m:
-            k = m["bytes"]
-            if type(k) is not int or k < 0:
-                return                              # out of step: nothing after it can be trusted
-            frame = inp.read(k)
-            if len(frame) != k:
-                return
+        rid, method = m.get("id"), m.get("method")
+        conn.serving = rid if type(rid) is int else None
+        made = None
         try:
-            if method == "describe":
-                conn.send({"id": rid, "result": man})
-            elif method == "invoke":
-                name = m.get("operation")
-                args = from_wire(m.get("args") or {})
-                if name in provider.effects:
-                    r = provider.effects[name]["handler"](_WireContext(conn, m.get("principal")), **args)
-                elif name in provider.pures:
-                    r = provider.pures[name]["handler"](**args)
-                else:
-                    raise Fault("no_command", f"no operation {name}")
-                if isinstance(r, (Reader, Writer)):
-                    next_stream[0] += 1
-                    streams[next_stream[0]] = r
-                    conn.send({"id": rid, "stream": next_stream[0],
-                               "direction": "reader" if isinstance(r, Reader) else "writer"})
-                elif isinstance(r, (bytes, bytearray, Bytes)):
-                    data = r.data if isinstance(r, Bytes) else bytes(r)
-                    conn.send({"id": rid, "bytes": len(data)}, data)
-                else:
-                    conn.send({"id": rid, "result": to_wire(r)})
-            elif method == "canonicalize":
-                canon = provider.resource_types[m["type"]]["canonicalize"]
-                conn.send({"id": rid, "result": canon(m["ref"])})
-            elif method in ("read", "write", "close", "abort"):
-                s = streams.get(m.get("stream"))
-                if s is None:
-                    raise Fault("closed", "no such stream")
-                if method == "read":
-                    x = s.read()
-                    if x is END:
-                        conn.send({"id": rid, "end": True})
-                    elif isinstance(x, (bytes, bytearray, Bytes)):
-                        data = x.data if isinstance(x, Bytes) else bytes(x)
-                        conn.send({"id": rid, "bytes": len(data)}, data)
-                    else:
-                        conn.send({"id": rid, "item": to_wire(x)})
-                elif method == "write":
-                    s.write(Bytes(frame) if frame is not None else from_wire(m.get("item")))
-                    conn.send({"id": rid, "result": None})
-                elif method == "abort":
-                    streams.pop(m.get("stream"), None)
-                    (getattr(s, "abort", None) or s.close)()
-                    conn.send({"id": rid, "result": None})
-                else:
-                    streams.pop(m.get("stream"), None)
-                    s.close()
-                    conn.send({"id": rid, "result": None})
-            else:
-                raise Fault("no_command", f"unknown method {method!r}")
+            reply, raw, made = _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame)
         except Fault as f:
-            conn.send({"id": rid, "error": {"code": f.code, "message": f.message}})
+            reply, raw = {"id": rid, "error": {"code": f.code, "message": f.message}}, None
         except Exception as ex:
-            conn.send({"id": rid, "error": {"code": "failed", "message": f"{type(ex).__name__}: {ex}"}})
+            reply, raw = {"id": rid, "error": {"code": "failed", "message": f"{type(ex).__name__}: {ex}"}}, None
+        if conn.is_cancelled():
+            # the host gave up on this request: a stream it made is released, a stream it used abandoned
+            for sid in (made, m.get("stream") if method in ("read", "write", "close") else None):
+                if sid is not None and sid in streams:
+                    _release_end(streams.pop(sid))
+            reply, raw = {"id": rid, "error": {"code": "cancelled", "message": "cancelled by the host"}}, None
+        conn.serving = None
+        conn.send(reply, raw)
+
+
+def _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame):
+    """One request: (reply, raw frame or None, the number of a stream it made or None)."""
+    if method == "describe":
+        return {"id": rid, "result": man}, None, None
+    if method == "invoke":
+        name = m.get("operation")
+        args = from_wire(m.get("args") or {})
+        if name in provider.effects:
+            r = provider.effects[name]["handler"](_WireContext(conn, m.get("principal")), **args)
+        elif name in provider.pures:
+            r = provider.pures[name]["handler"](**args)
+        else:
+            raise Fault("no_command", f"no operation {name}")
+        if isinstance(r, (Reader, Writer)):
+            next_stream[0] += 1
+            streams[next_stream[0]] = r
+            return ({"id": rid, "stream": next_stream[0], "direction": "reader" if isinstance(r, Reader) else "writer"},
+                    None, next_stream[0])
+        if isinstance(r, (bytes, bytearray, Bytes)):
+            data = r.data if isinstance(r, Bytes) else bytes(r)
+            return {"id": rid, "bytes": len(data)}, data, None
+        return {"id": rid, "result": to_wire(r)}, None, None
+    if method == "canonicalize":
+        canon = provider.resource_types[m["type"]]["canonicalize"]
+        return {"id": rid, "result": canon(m["ref"])}, None, None
+    if method in ("read", "write", "close", "abort"):
+        sid = m.get("stream")
+        s = streams.get(sid) if isinstance(sid, int) else None
+        if method in ("close", "abort"):
+            streams.pop(sid, None)
+            if isinstance(s, _FailedWriter):
+                if method == "close":
+                    raise Fault(s.fault.code, f"not written: an earlier write failed: {s.fault.message}")
+            elif s is not None:
+                if method == "abort":
+                    _release_end(s)
+                else:
+                    s.close()
+            return {"id": rid, "result": None}, None, None      # (an unknown stream: nothing to do)
+        if s is None:
+            raise Fault("closed", "no such stream")
+        if isinstance(s, _FailedWriter):
+            raise Fault(s.fault.code, f"an earlier write failed: {s.fault.message}")
+        if method == "read":
+            if not isinstance(s, Reader):
+                raise Fault("failed", "this stream is a writer: it can't be read")
+            x = s.read()
+            if x is END:
+                return {"id": rid, "end": True}, None, None
+            if isinstance(x, (bytes, bytearray, Bytes)):
+                data = x.data if isinstance(x, Bytes) else bytes(x)
+                return {"id": rid, "bytes": len(data)}, data, None
+            return {"id": rid, "item": to_wire(x)}, None, None
+        if not isinstance(s, Writer):
+            raise Fault("failed", "this stream is a reader: it can't be written")
+        try:
+            s.write(Bytes(frame) if frame is not None else from_wire(m.get("item")))
+        except Exception as ex:
+            f = ex if isinstance(ex, Fault) else Fault("failed", f"{type(ex).__name__}: {ex}")
+            _release_end(s)                         # a failed write aborts the writer: never committed
+            streams[sid] = _FailedWriter(f)
+            raise f from None
+        return {"id": rid, "result": None}, None, None
+    raise Fault("no_command", f"unknown method {method!r}")
 
 
 __all__ = ["ProcessProvider", "serve", "to_wire", "from_wire"]

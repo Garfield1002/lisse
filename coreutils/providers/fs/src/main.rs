@@ -45,6 +45,8 @@ const DEPTH_MAX: usize = 64; // folders deep a walk goes (each holds a descripto
 const RESULTS_MAX: usize = 10_000; // matches find/grep give at most (more: complete is false)
 const SEARCH_MAX: usize = 200; // results fs.search gives at most
 const SNIFF: usize = 8000; // bytes looked at for a NUL: a file with one is binary (grep and search skip it)
+const LINE_MAX: usize = 64 << 10; // bytes of a line grep looks at (the rest of a longer line is read, not kept)
+const SEARCH_SCAN: u64 = 8 << 20; // bytes of a file fs.search reads for the query at most
 
 // ------------------------------------------------------------------------------------------------------- paths
 
@@ -320,7 +322,8 @@ impl Drop for Replace {
 fn create(path: &str) -> Result<Replace, EffectError> {
     let (dir, name) = parent(path)?;
     let mode = match fs::symlink_metadata(dir.at(&name)) {
-        Ok(m) if m.file_type().is_file() => m.permissions().mode() & 0o7777,
+        // the old file's permissions, but never its setuid/setgid bits: new content isn't what they were given to
+        Ok(m) if m.file_type().is_file() => m.permissions().mode() & 0o1777,
         Ok(m) => {
             return Err(err("conflict", &format!("{path}: a {} is there: not replaced (a link is never written \
                                                  through: remove it first)", kind(m.file_type()))))
@@ -467,30 +470,56 @@ fn glob(pat: &str, name: &str) -> bool {
     p[i..].iter().all(|&c| c == '*')
 }
 
-/// Lines of regular file `path` holding `needle` (literal), at most `want`: (line number, line). None for a binary
-/// file (a NUL in its first SNIFF bytes).
-fn grep_file(path: &str, needle: &str, want: usize) -> Result<Option<Vec<(usize, String)>>, EffectError> {
+/// What grep found in one file.
+struct Grepped {
+    lines: Vec<(usize, String)>, // (line number, line)
+    long: bool,                  // a line over LINE_MAX: only its first LINE_MAX bytes were looked at
+    cut: bool,                   // stopped after `scan` bytes
+}
+
+/// Lines of regular file `path` holding `needle` (literal), at most `want`, reading at most `scan` bytes (None:
+/// all). None for a binary file (a NUL in its first SNIFF bytes). Memory is bounded: a line is kept up to LINE_MAX
+/// bytes, the rest of it read and dropped (a match past that is missed: `long` says so).
+fn grep_file(path: &str, needle: &str, want: usize, scan: Option<u64>) -> Result<Option<Grepped>, EffectError> {
     let f = open_file(path)?;
     let mut r = BufReader::with_capacity(CHUNK, f);
     let head = r.fill_buf().map_err(|e| os_err(path, &e))?;
     if head[..head.len().min(SNIFF)].contains(&0) {
         return Ok(None);
     }
-    let mut out = vec![];
-    let mut line = vec![];
-    let mut no = 0;
-    while out.len() < want {
-        line.clear();
-        if r.read_until(b'\n', &mut line).map_err(|e| os_err(path, &e))? == 0 {
+    let mut g = Grepped { lines: vec![], long: false, cut: false };
+    let (mut line, mut rest) = (vec![], vec![]);
+    let (mut no, mut read) = (0usize, 0u64);
+    while g.lines.len() < want {
+        if scan.map_or(false, |s| read >= s) {
+            g.cut = true;
             break;
+        }
+        line.clear();
+        let n = (&mut r).take(LINE_MAX as u64).read_until(b'\n', &mut line).map_err(|e| os_err(path, &e))?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        if n == LINE_MAX && !line.ends_with(b"\n") {
+            // an over-long line: the rest of it read a chunk at a time, never kept
+            loop {
+                rest.clear();
+                let k = (&mut r).take(CHUNK as u64).read_until(b'\n', &mut rest).map_err(|e| os_err(path, &e))?;
+                read += k as u64;
+                if k == 0 || rest.ends_with(b"\n") || scan.map_or(false, |s| read >= s) {
+                    break;
+                }
+            }
+            g.long = true;
         }
         no += 1;
         let l = String::from_utf8_lossy(&line);
         if l.contains(needle) {
-            out.push((no, l.trim_end_matches(['\n', '\r']).chars().take(500).collect()));
+            g.lines.push((no, l.trim_end_matches(['\n', '\r']).chars().take(500).collect()));
         }
     }
-    Ok(Some(out))
+    Ok(Some(g))
 }
 
 fn known_num(n: f64) -> Json {
@@ -878,9 +907,11 @@ fn main() {
                     "{matches: List<{ref: Ref<File>, line: Int, text: Str}>, skipped: List<{ref: Ref<File>, why: Str}>, \
                      complete: Bool}")
             .action("content.read").target("of")
-            .doc("Lines holding `text` (literal) in a file, or in the files under a folder: each file opened only if \
-                  the context allows content.read on it, each folder below listed only if it allows tree.read. Binary files \
-                  are skipped (said). Lines are shown as UTF-8 (odd bytes replaced), at most 500 characters."),
+            .doc("Lines holding `text` (literal) in a file, or in the files under a folder: a folder only if the \
+                  context also allows tree.read on it (else denied), each file opened only if it allows content.read on \
+                  it, each folder below listed only if it allows tree.read. Binary files are skipped (said). Lines are \
+                  shown as UTF-8 (odd bytes replaced), at most 500 characters; only a line's first 64 KiB is searched \
+                  (said in skipped)."),
         |ctx, a| {
             let path = file_arg(a, "of")?;
             let needle = a.get("text")?.as_str()?.to_string();
@@ -890,11 +921,17 @@ fn main() {
             let ctx: &Ctx = ctx;
             let (mut matches, mut skipped, mut stopped) = (vec![], vec![], false);
             let one = |p: &str, matches: &mut Vec<Json>, skipped: &mut Vec<Json>| -> Result<(), EffectError> {
-                match grep_file(p, &needle, RESULTS_MAX - matches.len())? {
-                    Some(found) => matches.extend(found.into_iter().map(|(no, t)| {
-                        Json::obj(&[("ref", Json::reference("File", p)), ("line", Json::Num(no as f64)),
-                                    ("text", Json::Str(t))])
-                    })),
+                match grep_file(p, &needle, RESULTS_MAX - matches.len(), None)? {
+                    Some(g) => {
+                        if g.long {
+                            skipped.push(skip(p, &format!("lines over {} KiB: only their start searched",
+                                                          LINE_MAX >> 10)));
+                        }
+                        matches.extend(g.lines.into_iter().map(|(no, t)| {
+                            Json::obj(&[("ref", Json::reference("File", p)), ("line", Json::Num(no as f64)),
+                                        ("text", Json::Str(t))])
+                        }))
+                    }
                     None => skipped.push(skip(p, "binary")),
                 }
                 Ok(())
@@ -902,6 +939,12 @@ fn main() {
             if !lstat_path(&path)?.file_type().is_dir() {
                 one(&path, &mut matches, &mut skipped)?; // the target itself, which the policy allowed
             } else {
+                // content.read on a folder is no leave to list it: its names are what list would give, so the
+                // walk needs tree.read on it as du and find do (their target's action). Below it, a refused entry
+                // is named in skipped only because its folder may be listed: never a name list wouldn't show.
+                if !ctx.allows("tree.read", "File", &path) {
+                    return Err(err("denied", &format!("{path}: grep in a folder needs tree.read on it")));
+                }
                 let w = walk_tree(ctx, &path, usize::MAX, Some("content.read"), &mut |_, _, p, k, allowed| {
                     if k != "file" {
                         return Ok(Step::Go);
@@ -926,9 +969,10 @@ fn main() {
 
     p.effect(
         Effect::new("search", "{query: Str}", "List<{ref: Any, title: Str}>").action("search").domain()
-            .doc("Files under the provider's roots whose name (case-insensitive) or text (literal) holds the query, \
-                  among those this context may read (std.search:Searchable): a folder is listed only if the context \
-                  allows tree.read on it, a file named or opened only if it allows content.read. At most 200."),
+            .doc("Files under the provider's roots whose name (case-insensitive) or text (literal, in its first 8 \
+                  MiB) holds the query, among those this context may read (std.search:Searchable): a folder is listed \
+                  only if the context allows tree.read on it, a file named or opened only if it allows content.read. \
+                  At most 200."),
         move |ctx, a| {
             let q = a.get("query")?.as_str()?.to_string();
             let ctx: &Ctx = ctx;
@@ -946,7 +990,7 @@ fn main() {
                         return Ok(Step::Go);
                     }
                     let hit = name.to_lowercase().contains(&ql)
-                        || matches!(grep_file(p, &q, 1), Ok(Some(f)) if !f.is_empty());
+                        || matches!(grep_file(p, &q, 1, Some(SEARCH_SCAN)), Ok(Some(g)) if !g.lines.is_empty());
                     if hit {
                         out.push(Json::obj(&[("ref", Json::reference("File", p)), ("title", Json::str(p))]));
                     }

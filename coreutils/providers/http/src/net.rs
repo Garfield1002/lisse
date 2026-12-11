@@ -2,6 +2,8 @@
 //! private, linklocal). A URL's host is a name; what it reaches is known only after a lookup, which a canonicalizer
 //! may not do (spec/extension.md §5). So the provider authorizes the address it is about to connect to, after the
 //! lookup and before the connection, with a callback (`ctx.allows`), and connects to exactly that address (pinned).
+//! When connecting, any address of this machine itself (whatever its class alone: public, private, CGNAT, ULA,
+//! link-local, IPv4-mapped) is classed loopback: it reaches the same local services 127.0.0.1 does.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs};
 
@@ -71,15 +73,23 @@ pub fn class_of(ip: IpAddr) -> &'static str {
 }
 
 /// Whether `ip` is one of this machine's own addresses (a socket can be bound to it): connecting to it reaches
-/// this machine's services as loopback does.
-fn is_own(ip: IpAddr) -> bool {
+/// this machine's services as loopback does. An IPv4-mapped address (::ffff:a.b.c.d) reaches its IPv4 address.
+pub fn is_own(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(a) => a.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        a => a,
+    };
     TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
-/// The class used when connecting: a public address of this machine itself is loopback.
+/// The class used when connecting: any address of this machine itself is loopback, whatever its class alone says
+/// (a public address, but also a private 10.x/192.168.x, a CGNAT 100.64.x, a unique-local fd00::/8, a link-local,
+/// or the IPv4-mapped form of one): connecting to it reaches services listening on this machine only, which is
+/// what a policy refusing "loopback" means to refuse.
 pub fn class_connect(ip: IpAddr) -> &'static str {
     match class_of(ip) {
-        "public" if is_own(ip) => "loopback",
+        "loopback" => "loopback",
+        _ if is_own(ip) => "loopback",
         c => c,
     }
 }

@@ -287,7 +287,7 @@ pub fn join(base: &Url, loc: &str) -> Result<Url, String> {
         return Ok(base.clone());
     }
     let p = base.path();
-    let dir = &p[..p.rfind('/').map(|i| i + 1).unwrap_or(1)];
+    let dir = p.rfind('/').map(|i| &p[..i + 1]).unwrap_or("/"); // ('/' is one byte: a char boundary)
     canon(&format!("{origin}{dir}{loc}"))
 }
 

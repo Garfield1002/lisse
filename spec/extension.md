@@ -100,8 +100,10 @@ or just its id. Implementations are registered by providers (`provider.implement
 * `interfaces.resolve(I, ref)` (an Extension): the implementation for `ref`'s resource type, its operations bound
   to `ref` by partial application (`{get: files.read @ {of: ref}}`). Given an interface value (not just its id),
   the dictionary is checked against `shape(ref.type)`: an operation the shape has and the implementation lacks is
-  the fault `contract` at once, and each operation is wrapped by its `Fn` contract, so wrong arguments or a result
-  of the wrong type fail at the call, naming the interface and the resource type (a no-argument operation is
+  the fault `contract` at once (the world is open: a shape written as a record is checked as an open record, so
+  operations the implementation has beyond the shape are kept, unchecked; a shape given as a type value, such as
+  `Record(...)`, is checked as written), and each operation is wrapped by its `Fn` contract, so wrong arguments or a
+  result of the wrong type fail at the call, naming the interface and the resource type (a no-argument operation is
   `Fn([], R)`; `Fn<[], R>` is one argument, an empty tuple). Several implementations: the fault
   `ambiguous` unless the administrator chose one with `prefer` (**E4**: registration order never decides). None:
   `no_implementation`. Resolution isn't authorization: each invocation is decided.

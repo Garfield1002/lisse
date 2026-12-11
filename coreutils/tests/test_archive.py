@@ -407,6 +407,49 @@ class Hostile(Base):
         self.assertIn("not a regular file", self.fault(f'cu.ls({self.m("")})').message)   # the folder itself
 
 
+class ReviewRound(Base):
+    """Regressions from the adversarial review (findings/archive.md, review round)."""
+
+    def test_a_link_among_the_archive_paths_folders_is_never_followed(self):
+        os.makedirs(os.path.join(self.dir, "priv"), exist_ok=True)
+        shutil.copy(os.path.join(self.dir, "t.tar"), os.path.join(self.dir, "priv", "s.tar"))
+        if not os.path.lexists(os.path.join(self.dir, "pub-link")):
+            os.symlink("priv", os.path.join(self.dir, "pub-link"))
+        f = self.fault(f'cu.cat({self.m("pub-link/s.tar", "docs/readme.txt")})')
+        self.assertEqual(f.code, "conflict")
+        self.assertIn("symbolic link", f.message)
+        self.assertNotIn("s.tar", "".join(l for l in self.stderr().splitlines() if l.startswith(("index", "open"))))
+        self.assertIn("hello", self.go(f'cu.cat({self.m("priv/s.tar", "docs/readme.txt")})'))
+
+    def test_hostile_headers_are_faults_and_the_provider_lives_on(self):
+        with open(os.path.join(self.dir, "tiny.zip"), "wb") as f:
+            f.write(b"PK\x05\x06")
+        h = bytearray(512)
+        h[0:5] = b"a.txt"
+        h[100:108], h[108:116], h[116:124] = b"0000644\0", b"0000000\0", b"0000000\0"
+        h[124:136] = b"\x80\x00\x00\x00" + b"\xff" * 8                 # base-256 size: 2^64-1
+        h[136:148], h[156:157], h[257:263], h[263:265] = b"00000000000\0", b"0", b"ustar\0", b"00"
+        h[148:156] = b" " * 8
+        h[148:156] = b"%06o\0 " % sum(h)
+        with open(os.path.join(self.dir, "huge.tar"), "wb") as f:
+            f.write(bytes(h) + b"\0" * 1024)
+        for a in ("tiny.zip", "huge.tar", "tiny.zip"):
+            with self.subTest(a):
+                self.assertEqual(self.fault(f'cu.ls({self.m(a)})').code, "failed")
+        self.assertIsNone(self.proc.proc.poll())
+        self.assertIn("docs", [k["name"] for k in self.go(f'cu.ls({self.m("t.zip")})')])
+
+    def test_a_failed_index_is_kept_not_redone(self):
+        for _ in range(3):
+            self.assertIn("damaged", self.fault(f'cu.ls({self.m("cut.tar.gz")})').message)
+        self.assertEqual(self.stderr().count(f"index {self.dir}/cut.tar.gz"), 1)
+
+    def test_open_staging_writers_are_capped(self):
+        names = ", ".join(f'"@w{i}!"' for i in range(17))
+        f = self.fault(f'Extension.sequence(map([{names}], n => archive.create({{of: ref("Member", n)}})))')
+        self.assertIn("staging writers open", f.message)
+
+
 class NotAFile(Base):
     """Experiments: an archive that is another provider's resource (here a Blob: like an http body or a git blob)."""
 

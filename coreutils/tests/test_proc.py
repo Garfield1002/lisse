@@ -5,11 +5,13 @@ never revealed), stopping only processes these tests started, and pid reuse. Fin
 Needs cargo and Linux (/proc)."""
 
 import asyncio
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -229,15 +231,18 @@ class Output(Base):
         }''')
         self.assertEqual(v, "0\n1\n2\n")
 
-    @unittest.expectedFailure
     def test_blocking_read_holds_the_whole_execution(self):
-        # findings/proc.md "A blocking read freezes execute_async": a process provider's call runs on the event loop
-        # thread, so a read waiting for output stops timers and every other task: async.timeout can't fire.
+        # findings/proc.md "A blocking read freezes execute_async": a process provider's call ran on the event loop
+        # thread, so a read waiting for output stopped timers and every other task: async.timeout couldn't fire.
+        # Fixed: exchanges run off the loop, and the timed-out read is cancelled (cu-proc's reader watches the
+        # cancel), so the provider is free at once: the stop that follows isn't queued behind the read.
         t = time.monotonic()
-        v = self.go_async('do Extension { j <- proc.exec({argv: ["sleep", "1.5"]}); '
-                          '<- attempt(async.timeout(cu.cat(j.stdout), 0.2)) }')
-        self.assertLess(time.monotonic() - t, 1.0)
-        self.assertEqual(v.tag, "err")
+        v = self.go_async('do Extension { j <- proc.exec({argv: ["sleep", "3"]}); '
+                          'a <- attempt(async.timeout(cu.cat(j.stdout), 0.2)); _ <- cu.stop(j.exec); '
+                          's <- proc.wait({of: j.exec, seconds: 5}); <- Extension.pure([a, s.state]) }')
+        self.assertLess(time.monotonic() - t, 1.5)
+        self.assertEqual((v[0].tag, v[0].value["code"]), ("err", "timeout"))
+        self.assertEqual(v[1], "exited")
 
     def test_remove_only_once_ended(self):
         v = self.go('do Extension { j <- proc.exec({argv: ["sleep", "30"]}); a <- attempt(cu.rm(j.exec)); '
@@ -266,8 +271,8 @@ class Jobs(Base):
         self.assertEqual(self.go(f'cu.cat(ref("Output", "{j["stdout"].ref}"))', alice), "secret\n")
         for r in ('ref("Output", "alice/1/stdout")', 'ref("Exec", "alice/1")'):
             self.assertEqual(self.fault(f'cu.cat({r})', bob).code, "denied")
-        # bob's own jobs are numbered by the same provider, but named for him
-        self.assertEqual(self.go('proc.exec({argv: ["true"]})', bob)["exec"].ref, "bob/2")
+        # bob's own jobs are numbered for him: his first is bob/1, whatever alice ran (one counter per owner)
+        self.assertEqual(self.go('proc.exec({argv: ["true"]})', bob)["exec"].ref, "bob/1")
 
     def test_a_policy_can_see_the_program_but_that_is_no_boundary(self):
         ctx = self.rt.create_context("alice", 'r => if r.action == "proc.exec" then '
@@ -275,7 +280,8 @@ class Jobs(Base):
         self.assertEqual(self.go('Extension.flat_map(proc.exec({argv: ["echo", "hi"]}), j => cu.cat(j.stdout))', ctx),
                          "hi\n")
         self.assertEqual(self.fault('proc.exec({argv: ["sh", "-c", "echo hi"]})', ctx).code, "denied")
-        # argv[0] is looked up on PATH by the provider: "echo" names whatever comes first there (findings/proc.md)
+        # argv[0] is looked up on the provider's own PATH: "echo" names whatever comes first there, never what a
+        # PATH in env would pick (test_a_bare_argv0_is_found_on_the_providers_path_never_envs)
 
     def test_exec_denied_starts_nothing(self):
         ctx = self.rt.create_context("alice", 'r => if r.action == "proc.exec" then auth.deny else auth.allow')
@@ -365,6 +371,115 @@ class Processes(Base):
         ctx = self.rt.create_context("alice", 'r => if r.action == "proc.stop" then auth.deny else auth.allow')
         self.assertEqual(self.fault(f'cu.stop(ref("Process", "{p.pid}"))', ctx).code, "denied")
         self.assertIsNone(p.poll())
+
+
+
+def lingering(token):
+    """pids of processes this test made run `sleep TOKEN`."""
+    out = subprocess.run(["pgrep", "-f", f"^sleep {token}$"], capture_output=True, text=True).stdout
+    return [int(x) for x in out.split()]
+
+
+class Review(Base):
+    """The adversarial review's findings (findings/proc.md, review round)."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = f"{3000 + os.getpid() % 1000}.{time.monotonic_ns() % 10 ** 6}"
+        self.addCleanup(self.kill_lingering)
+
+    def kill_lingering(self):
+        for pid in lingering(self.token):          # (only the sleeps this test made run: its own token)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_a_bare_argv0_is_found_on_the_providers_path_never_envs(self):
+        d = tempfile.mkdtemp(prefix="cu-proc-path-")
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, "ls"), "w") as f:
+            f.write("#!/bin/sh\necho PLANTED\n")
+        os.chmod(os.path.join(d, "ls"), 0o755)
+        ctx = self.rt.create_context("alice", 'r => if r.action == "proc.exec" then '
+                                     '(if r.args.argv[0] == "ls" then auth.allow else auth.deny) else auth.allow')
+        v = self.go('do Extension { j <- proc.exec({argv: ["ls", "/"], env: {PATH: ' + json.dumps(d) + '}}); '
+                    's <- proc.wait({of: j.exec, seconds: 10}); o <- cu.cat(j.stdout); '
+                    '<- Extension.pure([j.program, s.program, s.argv[0], o]) }', ctx)
+        self.assertNotIn("PLANTED", v[3])
+        self.assertEqual(v[0], shutil.which("ls"))
+        self.assertEqual(v[1:3], [shutil.which("ls"), "ls"])        # what ran, and the name it was given
+
+    def test_loader_variables_are_refused_in_env(self):
+        for k in ("LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "PYTHONPATH", "BASH_FUNC_ls%%"):
+            src = 'proc.exec({argv: ["true"], env: {' + json.dumps(k) + ': "/tmp/x"}})'
+            e = self.fault(src)
+            self.assertEqual(e.code, "denied", k)
+            self.assertIn("--allow-loader-env", str(e))
+        self.assertEqual(self.go('proc.exec({argv: ["true"], env: {CU_PLAIN: "ok"}})')["exec"].type, "Exec")
+        # the administrator can allow them (the provider's flag), then they pass
+        allowing = ProcessProvider([os.path.join(BIN, "cu-proc"), "--allow-loader-env"])
+        self.addCleanup(lambda: (allowing.close(), allowing.proc.stdout.close()))
+        rt = lisse.Runtime(modules=modules())
+        rt.register(allowing)
+        v = rt.execute(rt.run('do Extension { j <- proc.exec({argv: ["printenv", "BASH_ENV"], '
+                              'env: {BASH_ENV: "/dev/null"}}); <- cu.cat(j.stdout) }'),
+                       context=rt.create_context("alice", "auth.allow_all"))
+        self.assertEqual(v, "/dev/null\n")
+
+    def test_an_aborted_stdin_writer_kills_the_job_before_its_input_ends(self):
+        """docs/PROTOCOL.md: an aborted writer commits nothing. A job reading its stdin to the end and then acting
+        on it must never see a clean end of a partial input."""
+        d = tempfile.mkdtemp(prefix="cu-proc-abort-")
+        self.addCleanup(shutil.rmtree, d)
+        out = os.path.join(d, "committed")
+        prog = f"import sys; d = sys.stdin.buffer.read(); open({out!r}, 'wb').write(d)"
+        src = ('do Extension { j <- proc.exec({argv: ["python3", "-c", ' + json.dumps(prog) + '], pipe_stdin: true}); '
+               'w <- interfaces.resolve(iface.Writable, j.exec); s <- w.create(); '
+               '_ <- s.write(bytes.from_text("half of it")); _ <- proc.status({of: ref("Exec", "alice/999")}); '
+               '<- s.close() }')
+        self.assertEqual(self.fault(src).code, "not_found")
+        st = self.go('proc.wait({of: ref("Exec", "alice/1"), seconds: 10})')
+        self.assertEqual(st["state"], "exited")
+        self.assertEqual(st["signal"].value, "KILL")
+        self.assertIn("KILL", st["signals_sent"])
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(out), "the job committed a partial input")
+
+    def test_what_a_job_left_in_its_group_can_be_stopped_and_blocks_remove(self):
+        v = self.go('do Extension { j <- proc.exec({argv: ["sh", "-c", "sleep ' + self.token + ' & echo started"]}); '
+                    's <- proc.wait({of: j.exec, seconds: 10}); r <- attempt(cu.rm(j.exec)); '
+                    '<- Extension.pure([s.state, s.lingering, r]) }')
+        self.assertEqual(v[:2], ["exited", 1])
+        self.assertEqual(v[2].value["code"], "failed")
+        self.assertIn("left processes", v[2].value["message"])
+        self.assertEqual(len(lingering(self.token)), 1)
+        self.go('cu.stop(ref("Exec", "alice/1"))')
+        for _ in range(50):
+            if not lingering(self.token):
+                break
+            time.sleep(0.1)
+        self.assertEqual(lingering(self.token), [])
+        time.sleep(0.8)                              # (reaped by the provider, which adopted it)
+        self.assertEqual(self.go('proc.status({of: ref("Exec", "alice/1")})')["lingering"], 0)
+        self.go('cu.rm(ref("Exec", "alice/1"))')
+
+    def test_the_provider_ending_stops_what_jobs_left_behind(self):
+        self.go('do Extension { j <- proc.exec({argv: ["sh", "-c", "sleep ' + self.token + ' & echo started"]}); '
+                '<- proc.wait({of: j.exec, seconds: 10}) }')
+        self.assertEqual(len(lingering(self.token)), 1)
+        self.proc.close()
+        for _ in range(50):
+            if not lingering(self.token):
+                break
+            time.sleep(0.1)
+        self.assertEqual(lingering(self.token), [])
+
+    def test_job_numbers_are_per_owner(self):
+        for _ in range(3):
+            self.go('proc.exec({argv: ["true"]})', self.rt.create_context("alice", "auth.allow_all"))
+        self.assertEqual(self.go('proc.exec({argv: ["true"]})',
+                                 self.rt.create_context("bob", "auth.allow_all"))["exec"].ref, "bob/1")
 
 
 if __name__ == "__main__":

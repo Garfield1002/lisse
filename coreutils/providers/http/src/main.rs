@@ -10,7 +10,14 @@
 //! * every redirect, as the `Url` it leads to (a resource the policy never saw).
 //! Refused: the fault `denied`, and nothing was sent there.
 //!
-//! Usage: cu-http [--timeout SECONDS] [--cacert FILE] [--curl PATH] [--text-max BYTES]
+//! Usage: cu-http [--timeout SECONDS] [--max-time SECONDS] [--cacert FILE] [--curl PATH] [--text-max BYTES]
+//!                [--digest-max BYTES] [--skip-max BYTES]
+//! * --timeout (30): the longest wait for one read, one write or the connection;
+//! * --max-time (300): the longest one exchange may take, connection to last byte, streamed bodies and uploads
+//!   included. The provider answers one request at a time: an operation that reads a whole body before answering
+//!   (get, digest, open_at's skip, stat's head) holds every other client up to this long;
+//! * --digest-max (1 GiB): the most `digest` hashes (too_large past it); --skip-max (16 MiB): the most open_at
+//!   reads and drops when the server ignores Range (failed past it); --text-max (1 MiB): get's cap.
 //! Every connection is logged on stderr: "connect ADDRESS URL".
 
 mod fetch;
@@ -184,14 +191,26 @@ fn read_capped(r: &mut dyn Read, max: usize) -> Result<Vec<u8>, EffectError> {
 }
 
 fn main() {
-    let mut cfg = Config { timeout: Duration::from_secs(30), curl: "curl".into(), cacert: None };
+    let mut cfg = Config { timeout: Duration::from_secs(30), max_time: Duration::from_secs(300), curl: "curl".into(),
+                           cacert: None };
     let mut text_max: usize = 1 << 20;
+    let mut digest_max: u64 = 1 << 30;
+    let mut skip_max: u64 = 16 << 20;
+    let secs = |v: &str, what: &str| -> Duration {
+        match v.parse::<f64>() {
+            Ok(s) if s > 0.0 && s < 1e9 => Duration::from_secs_f64(s),
+            _ => panic!("{what} SECONDS (a positive number)"),
+        }
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
-            "--timeout" => cfg.timeout = Duration::from_secs_f64(v.parse().expect("--timeout SECONDS")),
+            "--timeout" => cfg.timeout = secs(&v, "--timeout"),
+            "--max-time" => cfg.max_time = secs(&v, "--max-time"),
+            "--digest-max" => digest_max = v.parse().expect("--digest-max BYTES"),
+            "--skip-max" => skip_max = v.parse().expect("--skip-max BYTES"),
             "--cacert" => cfg.cacert = Some(v),
             "--curl" => cfg.curl = v,
             "--text-max" => text_max = v.parse().expect("--text-max BYTES"),
@@ -253,7 +272,8 @@ fn main() {
     let c = cfg.clone();
     p.effect(
         Effect::new("digest", "{of: Ref<Url>, algorithm: Str}", "Str").action("content.read").target("of")
-            .doc("GET, the body hashed as it comes (sha256), never kept: lower-case hex."),
+            .doc("GET, the body hashed as it comes (sha256), never kept: lower-case hex. At most --digest-max bytes \
+                  (too_large past it)."),
         move |ctx, args| {
             if args.get("algorithm")?.as_str()? != "sha256" {
                 return Err(EffectError::new("arg", "algorithm: only sha256"));
@@ -261,10 +281,18 @@ fn main() {
             let mut o = open(&c, ctx, "content.read", args.get("of")?, Method::Get)?;
             let mut h = util::Sha256::new();
             let mut buf = vec![0u8; CHUNK];
+            let mut total: u64 = 0;
             loop {
                 match o.resp.body.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => h.update(&buf[..n]),
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > digest_max {
+                            return Err(EffectError::new("too_large", &format!(
+                                "over {digest_max} bytes (--digest-max): hash it as a stream")));
+                        }
+                        h.update(&buf[..n])
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(fail(format!("the body was cut: {e}"))),
                 }
@@ -292,7 +320,8 @@ fn main() {
     p.effect(
         Effect::new("open_at", "{of: Ref<Url>, offset: Int}", "Any").action("content.read").target("of")
             .doc("GET from a byte offset (Range: bytes=N-): a stream of the rest. A server that ignores Range (200) \
-                  has the first N bytes read and dropped here; past the end (416): a stream that ends at once."),
+                  has the first N bytes read and dropped here (at most --skip-max: failed past it); past the end \
+                  (416): a stream that ends at once."),
         move |ctx, args| {
             let off = args.get("offset")?.as_i64()?;
             if off < 0 {
@@ -309,6 +338,10 @@ fn main() {
                     o.resp.body
                 }
                 _ => {
+                    if off as u64 > skip_max {
+                        return Err(fail(format!("the server ignores Range: skipping {off} bytes is over --skip-max \
+                                                 ({skip_max})")));
+                    }
                     eprintln!("range ignored: skipping {off} bytes");
                     let skipped = std::io::copy(&mut (&mut o.resp.body).take(off as u64), &mut std::io::sink())
                         .map_err(|e| fail(format!("the body was cut: {e}")))?;

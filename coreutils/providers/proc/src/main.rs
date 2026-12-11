@@ -15,10 +15,23 @@
 //! text). Their output is read as it comes (the program never blocks on a full pipe) and kept in memory, the first
 //! OUTPUT_MAX bytes of each stream (more is counted in `dropped`).
 //!
+//! What runs: a bare argv[0] ("ls") is looked up on this provider's own PATH (the one it was started with, absolute
+//! entries only), never on the PATH the program passes in `env`, and the absolute path is executed (and returned, as
+//! `program`, by exec and status). Variables that make a program load other code (LD_*, BASH_ENV, PYTHONPATH... see
+//! LOADER_VARS) are refused in `env` unless the provider runs with --allow-loader-env. That list is a safety net,
+//! not a boundary: what a program does with the rest of its environment is the program's (a script's PATH decides
+//! what *it* runs). A policy that lets a program choose `env` must police it key by key (`r.args.env`).
+//!
+//! The provider is a child subreaper (PR_SET_CHILD_SUBREAPER): a program's own children that outlive it stay this
+//! provider's descendants (reaped here), so they can still be found by process group, signalled by `exec_stop`,
+//! and are stopped when the provider ends.
+//!
+//! Usage: cu-proc [--allow-loader-env]
+//!
 //! Every resource an operation reveals beyond its targets (a list's children, the domain operation `ps`) is asked
 //! of the host first (`ctx.allows`), before anything about it but its identity is read.
 
-use lisse_provider::{Ctx, Effect, EffectError, Item, Json, Out, Provider};
+use lisse_provider::{Cancel, Ctx, Effect, EffectError, Item, Json, Out, Provider};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -38,6 +51,45 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn sysconf(name: i32) -> i64;
     fn syscall(num: i64, ...) -> i64;
+    fn prctl(option: i32, ...) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn getpid() -> i32;
+}
+const PR_SET_CHILD_SUBREAPER: i32 = 36;
+const WNOHANG: i32 = 1;
+const SIGKILL: i32 = 9;
+
+/// Variables refused in exec's `env` (without --allow-loader-env): each makes a program (the dynamic loader, a
+/// shell, an interpreter) load or run code the variable names. A prefix ends with `*`.
+const LOADER_VARS: &[&str] = &[
+    "LD_*", "GCONV_PATH", "GLIBC_TUNABLES", "MALLOC_*", "HOSTALIASES", "LOCPATH", "NLSPATH",
+    "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_*", "PS4", "PROMPT_COMMAND", "IFS",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONUSERBASE", "PYTHONBREAKPOINT",
+    "PERL5LIB", "PERLLIB", "PERL5OPT", "PERL5DB", "RUBYLIB", "RUBYOPT", "NODE_OPTIONS", "NODE_PATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_CONFIG_*", "GIT_PAGER", "PAGER", "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE",
+];
+
+fn loader_var(k: &str) -> bool {
+    LOADER_VARS.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => k.starts_with(prefix),
+        None => k == *p,
+    })
+}
+
+/// argv[0] as the program to execute: a name with a `/` as it is; a bare name looked up in `path` (this provider's
+/// own PATH: only absolute entries, the first executable regular file). None: not found.
+fn resolve_program(name: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.contains('/') {
+        return Some(name.into());
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|c| {
+        std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 const SC_CLK_TCK: i32 = 2;
 const SC_PAGESIZE: i32 = 30;
@@ -113,6 +165,7 @@ struct PStat {
     name: String,
     state: char,
     ppid: u32,
+    pgrp: u32,
     start: u64,
     cpu_ticks: u64,
     rss_pages: u64,
@@ -131,6 +184,7 @@ fn read_stat(pid: u32) -> Option<PStat> {
         name,
         state: f.first()?.chars().next()?,
         ppid: n(1)? as u32,
+        pgrp: n(2)? as u32,
         start: n(19)?,
         cpu_ticks: n(11)? + n(12)?,
         rss_pages: n(21)?,
@@ -252,6 +306,50 @@ fn signal_process(pid: u32, start: u64, sig: i32) -> Result<bool, EffectError> {
     Ok(true)
 }
 
+/// The processes still in process group `pgid` that descend from this provider (its programs' children, kept as
+/// descendants by the subreaper). While one exists the group id can't be given to another group, so signalling
+/// -pgid reaches only them.
+fn group_members(pgid: u32) -> Vec<u32> {
+    let me = unsafe { getpid() } as u32;
+    let mut out = vec![];
+    for pid in all_pids().unwrap_or_default() {
+        let st = match read_stat(pid) {
+            Some(st) if st.pgrp == pgid && st.state != 'Z' => st,
+            _ => continue,
+        };
+        // a descendant of this provider: its parent chain reaches us
+        let (mut up, mut hops) = (st.ppid, 0);
+        while up > 1 && up != me && hops < 64 {
+            up = read_stat(up).map(|s| s.ppid).unwrap_or(0);
+            hops += 1;
+        }
+        if up == me {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Reap the processes this provider adopted (a program's children orphaned when it exits: see the subreaper),
+/// never a job's own leader (its waiter thread reaps it, for its exit status). `leaders` is held across each job's
+/// spawn, so a leader is never seen here before it is in the set.
+fn reaper(leaders: Arc<Mutex<std::collections::BTreeSet<u32>>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let me = unsafe { getpid() } as u32;
+        let l = leaders.lock().unwrap();
+        for pid in all_pids().unwrap_or_default() {
+            if l.contains(&pid) {
+                continue;
+            }
+            if matches!(read_stat(pid), Some(st) if st.ppid == me && st.state == 'Z') {
+                let mut status = 0;
+                unsafe { waitpid(pid as i32, &mut status, WNOHANG) };
+            }
+        }
+    });
+}
+
 // ------------------------------------------------------------------------------------------------ jobs (Exec)
 
 struct Buf {
@@ -295,11 +393,20 @@ fn drain<R: Read + Send + 'static>(mut r: R, pipe: Arc<Pipe>) {
     });
 }
 
-/// A reader of a pipe from an offset: each item waits for data (or the end) when there is none yet. Past what is
-/// kept, the read fails (never an early end, which would read as the whole output).
+/// How often a waiting read looks at the host's cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+fn cancelled() -> EffectError {
+    err("cancelled", "the host cancelled the read")
+}
+
+/// A reader of a pipe from an offset: each item waits for data (or the end) when there is none yet, or until the
+/// host cancels the read (a timeout: the provider is free again at once). Past what is kept, the read fails (never
+/// an early end, which would read as the whole output).
 struct PipeReader {
     pipe: Arc<Pipe>,
     off: usize,
+    cancel: Cancel,
 }
 impl Iterator for PipeReader {
     type Item = Result<Item, EffectError>;
@@ -319,7 +426,10 @@ impl Iterator for PipeReader {
             if b.eof {
                 return None;
             }
-            b = self.pipe.cv.wait(b).unwrap();
+            if self.cancel.is_cancelled() {
+                return Some(Err(cancelled()));
+            }
+            b = self.pipe.cv.wait_timeout(b, CANCEL_POLL).unwrap().0;
         }
     }
 }
@@ -330,6 +440,7 @@ struct TailReader {
     pipe: Arc<Pipe>,
     off: usize,
     follow: bool,
+    cancel: Cancel,
 }
 impl Iterator for TailReader {
     type Item = Result<Item, EffectError>;
@@ -349,7 +460,10 @@ impl Iterator for TailReader {
             if b.eof || !self.follow {
                 return None;
             }
-            b = self.pipe.cv.wait(b).unwrap();
+            if self.cancel.is_cancelled() {
+                return Some(Err(cancelled()));
+            }
+            b = self.pipe.cv.wait_timeout(b, CANCEL_POLL).unwrap().0;
         }
     }
 }
@@ -370,19 +484,30 @@ fn base64(data: &[u8]) -> String {
 /// The stdin of a job started with `pipe_stdin`: written by the program's writer, closed when it is closed. The
 /// bytes go through a thread, so a program that doesn't read its stdin never holds the provider (a full pipe would
 /// block it, and with it every request); what waits is capped at OUTPUT_MAX bytes (more fails the write).
+///
+/// Aborted (the program writing it failed, or abandoned it): the job's process group is killed (SIGKILL) *before*
+/// its stdin is closed and what still waits is dropped, so the job never reads a clean end of a partial input
+/// (docs/PROTOCOL.md: an aborted writer commits nothing). The job then shows signal KILL.
 struct StdinSink {
     tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     failed: Arc<Mutex<Option<String>>>,
+    aborted: Arc<std::sync::atomic::AtomicBool>,
+    jobs: Jobs,
+    id: String,
 }
 impl StdinSink {
-    fn new(mut w: std::process::ChildStdin) -> StdinSink {
+    fn new(mut w: std::process::ChildStdin, jobs: Jobs, id: String) -> StdinSink {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failed = Arc::new(Mutex::new(None));
-        let (p, f) = (pending.clone(), failed.clone());
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, f, a) = (pending.clone(), failed.clone(), aborted.clone());
         std::thread::spawn(move || {
             for b in rx {
+                if a.load(std::sync::atomic::Ordering::SeqCst) {
+                    return; // aborted: what still waits is never written
+                }
                 let n = b.len();
                 if let Err(e) = w.write_all(&b) {
                     *f.lock().unwrap() = Some(e.to_string());
@@ -391,7 +516,7 @@ impl StdinSink {
                 p.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
             }
         }); // the sender dropped (finish/abort): w drops, the program reads the end
-        StdinSink { tx: Some(tx), pending, failed }
+        StdinSink { tx: Some(tx), pending, failed, aborted, jobs, id }
     }
     fn check(&self) -> Result<(), EffectError> {
         match &*self.failed.lock().unwrap() {
@@ -419,6 +544,17 @@ impl lisse_provider::Sink for StdinSink {
         self.tx.take(); // the writer thread ends after what is queued, closing the program's stdin
         self.check()
     }
+    fn abort(mut self: Box<Self>) {
+        self.aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+        // killed first: the stdin closes (the thread drops it) only after, so no read of it can return the end
+        let _ = with_job(&self.jobs, &self.id, |job| {
+            if signal_group(job, SIGKILL) {
+                job.signals.push("KILL".into());
+            }
+            Ok(())
+        });
+        self.tx.take();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -431,6 +567,7 @@ struct Exit {
 
 struct Job {
     argv: Vec<String>,
+    program: String,
     pid: u32,
     start: Option<u64>,
     started: f64,
@@ -467,6 +604,7 @@ impl Job {
         };
         Json::obj(&[
             ("argv", Json::Arr(self.argv.iter().map(|a| Json::str(a)).collect())),
+            ("program", Json::str(&self.program)),
             ("pid", num(self.pid)),
             ("state", Json::str(if x.done { "exited" } else { "running" })),
             ("code", code),
@@ -477,13 +615,23 @@ impl Job {
             ("dropped", num((od + ed) as f64)),
             ("started", num(self.started)),
             ("ended", if x.done { known(num(x.ended)) } else { unknown("still running") }),
+            ("lingering", num(if x.done { group_members(self.pid).len() as f64 } else { 0.0 })),
         ])
     }
 }
 
-const STATUS: &str = "{argv: List<Str>, pid: Int, state: Str, code: Known<Int>, signal: Known<Str>, \
+const STATUS: &str = "{argv: List<Str>, program: Str, pid: Int, state: Str, code: Known<Int>, signal: Known<Str>, \
                       signals_sent: List<Str>, stdout_bytes: Int, stderr_bytes: Int, dropped: Int, started: Num, \
-                      ended: Known<Num>}";
+                      ended: Known<Num>, lingering: Int}";
+
+/// Signal a job's process group: while its leader isn't reaped (the group id is still ours), or after, while
+/// processes it left in its group remain (they keep the id from being reused). false: nothing to signal.
+fn signal_group(job: &Job, sig: i32) -> bool {
+    if !job.exit().done || !group_members(job.pid).is_empty() {
+        return unsafe { kill(-(job.pid as i32), sig) } == 0;
+    }
+    false
+}
 const ENTRIES: &str = "List<{ref: Any, name: Str, kind: Str}>";
 const STAT: &str = "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}";
 
@@ -509,6 +657,15 @@ fn canon_output(id: &str) -> Option<String> {
 
 type Jobs = Rc<RefCell<BTreeMap<String, Job>>>;
 
+/// What exec needs beyond its arguments: the provider's own PATH (taken at start), the job counters (one per owner:
+/// a principal's job numbers say nothing about another's activity), the leaders the reaper must leave alone.
+struct Spawner {
+    path: std::ffi::OsString,
+    allow_loader_env: bool,
+    next: RefCell<BTreeMap<String, u64>>,
+    leaders: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+}
+
 fn with_job<T>(jobs: &Jobs, id: &str, f: impl FnOnce(&mut Job) -> Result<T, EffectError>) -> Result<T, EffectError> {
     let mut j = jobs.borrow_mut();
     let job = j.get_mut(id).ok_or_else(|| err("not_found", &format!("no job {id}")))?;
@@ -531,7 +688,7 @@ fn read_all(pipe: &Arc<Pipe>) -> Result<String, EffectError> {
     String::from_utf8(b.data.clone()).map_err(|_| err("failed", "the output isn't UTF-8 text (open it as bytes)"))
 }
 
-fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Result<Json, EffectError> {
+fn spawn(jobs: &Jobs, sp: &Spawner, owner: &str, args: &Json) -> Result<Json, EffectError> {
     let argv: Vec<String> = match args.get("argv")? {
         Json::Arr(xs) => xs.iter().map(|x| x.as_str().map(String::from)).collect::<Result<_, _>>()?,
         _ => return Err(err("arg", "argv is a list of strings")),
@@ -539,8 +696,11 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
     if argv.is_empty() || argv.len() > ARGV_MAX || argv.iter().any(|a| a.contains('\0')) {
         return Err(err("arg", "argv: 1 to 4096 arguments, without NUL characters"));
     }
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // resolved before env applies (and executed by its absolute path): the program's PATH never picks the program
+    let program = resolve_program(&argv[0], &sp.path)
+        .ok_or_else(|| err("not_found", &format!("{}: no such program on this provider's PATH", argv[0])))?;
+    let mut cmd = Command::new(&program);
+    cmd.arg0(&argv[0]).args(&argv[1..]).process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(Json::Bool(true)) = opt(args, "clear_env") {
         cmd.env_clear();
     }
@@ -554,6 +714,11 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
             for (k, v) in m {
                 if k.is_empty() || k.contains('=') || k.contains('\0') {
                     return Err(err("arg", &format!("{k:?} is not a variable name")));
+                }
+                if !sp.allow_loader_env && loader_var(k) {
+                    return Err(err("denied", &format!(
+                        "env {k}: a variable that makes a program load other code is refused (cu-proc \
+                         --allow-loader-env)")));
                 }
                 cmd.env(k, v.as_str()?);
             }
@@ -572,6 +737,7 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
     }
     cmd.stdin(if input.is_some() || pipe_stdin { Stdio::piped() } else { Stdio::null() });
     let started = now();
+    let mut leaders = sp.leaders.lock().unwrap(); // (held until the pid is in: the reaper never takes a leader)
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             err("not_found", &format!("{}: no such program (or cwd)", argv[0]))
@@ -580,6 +746,8 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
         }
     })?;
     let pid = child.id();
+    leaders.insert(pid);
+    drop(leaders);
     let start = read_stat(pid).map(|s| s.start); // before it can be reaped: the waiter starts below
     let (out, errp) = (Pipe::new(started), Pipe::new(started));
     drain(child.stdout.take().unwrap(), out.clone());
@@ -595,8 +763,10 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
     }
     let exit = Arc::new((Mutex::new(Exit::default()), Condvar::new()));
     let ex = exit.clone();
+    let ls = sp.leaders.clone();
     std::thread::spawn(move || {
         let st = child.wait();
+        ls.lock().unwrap().remove(&pid);
         let mut x = ex.0.lock().unwrap();
         x.done = true;
         x.ended = now();
@@ -607,12 +777,15 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
         ex.1.notify_all();
     });
     let n = {
-        let mut n = next.borrow_mut();
+        let mut next = sp.next.borrow_mut();
+        let n = next.entry(owner.to_string()).or_insert(0);
         *n += 1;
         *n
     };
     let id = format!("{owner}/{n}");
-    let job = Job { argv, pid, start, started, out, err: errp, exit, signals: vec![], stdin: piped };
+    let program = program.to_string_lossy().into_owned();
+    let job = Job { argv, program: program.clone(), pid, start, started, out, err: errp, exit, signals: vec![],
+                    stdin: piped };
     let process = match job.process_id() {
         Some(p) => known(Json::reference("Process", &p)),
         None => unknown("it exited before its start time could be read"),
@@ -623,18 +796,19 @@ fn spawn(jobs: &Jobs, next: &Rc<RefCell<u64>>, owner: &str, args: &Json) -> Resu
         ("process", process),
         ("stdout", Json::reference("Output", &format!("{id}/stdout"))),
         ("stderr", Json::reference("Output", &format!("{id}/stderr"))),
+        ("program", Json::Str(program)),
     ]))
 }
 
-fn wait_exit(job: &Job, seconds: f64) {
+fn wait_exit(job: &Job, seconds: f64, cancel: &Cancel) {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, WAIT_MAX));
     let mut x = job.exit.0.lock().unwrap();
     while !x.done {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || cancel.is_cancelled() {
             break;
         }
-        x = job.exit.1.wait_timeout(x, left).unwrap().0;
+        x = job.exit.1.wait_timeout(x, left.min(CANCEL_POLL)).unwrap().0;
     }
 }
 
@@ -671,7 +845,22 @@ fn main() {
     p.resource_type("Output", Some(canon_output));
     let h = Rc::new(host());
     let jobs: Jobs = Rc::new(RefCell::new(BTreeMap::new()));
-    let next = Rc::new(RefCell::new(0u64));
+    let mut allow_loader_env = false;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--allow-loader-env" => allow_loader_env = true,
+            a => panic!("unknown argument {a} (usage: cu-proc [--allow-loader-env])"),
+        }
+    }
+    let spawner = Rc::new(Spawner {
+        path: std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        allow_loader_env,
+        next: RefCell::new(BTreeMap::new()),
+        leaders: Arc::new(Mutex::new(Default::default())),
+    });
+    // a program's orphaned children stay ours (findable by group, stoppable, stopped at the end), reaped here
+    unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1u64, 0u64, 0u64, 0u64) };
+    reaper(spawner.leaders.clone());
 
     // ---- processes
     p.effect(
@@ -784,13 +973,17 @@ fn main() {
     );
 
     // ---- jobs
-    let (j, n) = (jobs.clone(), next.clone());
+    let (j, n) = (jobs.clone(), spawner.clone());
     p.effect(
         Effect::new("exec", "{argv: List<Str>, cwd?: Str, env?: Map<Str>, clear_env?: Bool, stdin?: Str, pipe_stdin?: Bool}",
-                    "{exec: Ref<Exec>, process: Known<Ref<Process>>, stdout: Ref<Output>, stderr: Ref<Output>}")
+                    "{exec: Ref<Exec>, process: Known<Ref<Process>>, stdout: Ref<Output>, stderr: Ref<Output>, \
+                     program: Str}")
             .action("proc.exec")
-            .doc("Start argv[0] (on PATH, or a path) with these arguments: never through a shell. Its own process \
-                  group; env is added to (or, with clear_env, replaces) this provider's environment."),
+            .doc("Start argv[0] with these arguments: never through a shell. A bare name is looked up on this \
+                  provider's own PATH, never env's; `program` is the path executed. Its own process group; env is \
+                  added to (or, with clear_env, replaces) this provider's environment; loader variables (LD_*, \
+                  BASH_ENV, PYTHONPATH...) are refused unless the provider allows them. A policy that lets a \
+                  program choose env must check it key by key."),
         move |ctx, args| {
             let owner = ctx.principal.clone().unwrap_or_else(|| "_".into());
             if !valid_owner(&owner) {
@@ -808,14 +1001,14 @@ fn main() {
     p.effect(
         Effect::new("wait", "{of: Ref<Exec>, seconds: Num}", STATUS).action("proc.entry.read").target("of")
             .doc("Wait for it to exit, at most `seconds` (300 max), then its status (state says whether it did). \
-                  The provider answers nothing else meanwhile."),
-        move |_, args| {
+                  The provider answers nothing else meanwhile (unless the host cancels the wait)."),
+        move |ctx, args| {
             let secs = match args.get("seconds")? {
                 Json::Num(s) => *s,
                 _ => return Err(err("arg", "seconds is a number")),
             };
             with_job(&j, args.get("of")?.ref_id()?, |job| {
-                wait_exit(job, secs);
+                wait_exit(job, secs, &ctx.cancel_token());
                 Ok(Out::Value(job.status()))
             })
         },
@@ -856,9 +1049,9 @@ fn main() {
     p.effect(
         Effect::new("exec_open", "{of: Ref<Exec>}", "Any").action("proc.content.read").target("of")
             .doc("Its stdout, as a byte stream (the same as opening OWNER/N/stdout)."),
-        move |_, args| {
+        move |ctx, args| {
             let pipe = with_job(&j, args.get("of")?.ref_id()?, |job| Ok(job.out.clone()))?;
-            Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0 })))
+            Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0, cancel: ctx.cancel_token() })))
         },
     );
     let j = jobs.clone();
@@ -873,14 +1066,12 @@ fn main() {
     let j = jobs.clone();
     p.effect(
         Effect::new("exec_stop", "{of: Ref<Exec>}", "Null").action("proc.stop").target("of")
-            .doc("SIGTERM to its process group (nothing if it has exited)."),
+            .doc("SIGTERM to its process group: while it runs, and after, to what it left in its group (`lingering` \
+                  in its status)."),
         move |_, args| {
             with_job(&j, args.get("of")?.ref_id()?, |job| {
-                if !job.exit().done {
-                    // the group leader isn't reaped yet (its waiter marks it done first), so the pgid is still ours
-                    if unsafe { kill(-(job.pid as i32), SIGTERM) } == 0 {
-                        job.signals.push("TERM".into());
-                    }
+                if signal_group(job, SIGTERM) {
+                    job.signals.push("TERM".into());
                 }
                 Ok(Out::Value(Json::Null))
             })
@@ -889,14 +1080,17 @@ fn main() {
     let j = jobs.clone();
     p.effect(
         Effect::new("exec_remove", "{of: Ref<Exec>}", "Null").action("proc.entry.remove").target("of")
-            .doc("Forget a job that has ended, with its output (stop it first)."),
+            .doc("Forget a job that has ended, with its output (stop it first): refused while processes it started \
+                  remain in its group (forgotten, they could no longer be stopped)."),
         move |_, args| {
             let id = args.get("of")?.ref_id()?.to_string();
             with_job(&j, &id, |job| {
-                if job.exit().done {
-                    Ok(())
-                } else {
+                if !job.exit().done {
                     Err(err("failed", &format!("job {id} is still running: stop it first")))
+                } else if !group_members(job.pid).is_empty() {
+                    Err(err("failed", &format!("job {id} has ended but left processes in its group: stop it first")))
+                } else {
+                    Ok(())
                 }
             })?;
             j.borrow_mut().remove(&id);
@@ -909,22 +1103,22 @@ fn main() {
     p.effect(
         Effect::new("out_open", "{of: Ref<Output>}", "Any").action("proc.content.read").target("of")
             .doc("The stream from its start, following it until the program closes it."),
-        move |_, args| {
+        move |ctx, args| {
             let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
-            Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0 })))
+            Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0, cancel: ctx.cancel_token() })))
         },
     );
     let j = jobs.clone();
     p.effect(
         Effect::new("out_open_at", "{of: Ref<Output>, offset: Int}", "Any").action("proc.content.read").target("of")
             .doc("The stream from byte `offset`."),
-        move |_, args| {
+        move |ctx, args| {
             let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
             let off = match args.get("offset")? {
                 Json::Num(o) if *o >= 0.0 => *o as usize,
                 _ => return Err(err("arg", "offset is a non-negative Int")),
             };
-            Ok(Out::Reader(Box::new(PipeReader { pipe, off })))
+            Ok(Out::Reader(Box::new(PipeReader { pipe, off, cancel: ctx.cancel_token() })))
         },
     );
     let j = jobs.clone();
@@ -956,7 +1150,7 @@ fn main() {
             let id = args.get("of")?.ref_id()?.to_string();
             let w = with_job(&j, &id, |job| job.stdin.take().ok_or_else(|| err("failed", &format!(
                 "job {id} has no stdin to write (start it with pipe_stdin; it can be opened once)"))))?;
-            Ok(Out::Writer(Box::new(StdinSink::new(w))))
+            Ok(Out::Writer(Box::new(StdinSink::new(w, j.clone(), id))))
         },
     );
     let j = jobs.clone();
@@ -974,11 +1168,11 @@ fn main() {
         Effect::new("out_tail", "{of: Ref<Output>, offset: Int, follow: Bool}", "Any").action("proc.content.read")
             .target("of")
             .doc("Retained: {offset, data} items from offset; without follow, up to what is there now (no wait)."),
-        move |_, args| {
+        move |ctx, args| {
             let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
             let off = args.get("offset")?.as_i64()?.max(0) as usize;
             let follow = args.get("follow")?.as_bool()?;
-            Ok(Out::Reader(Box::new(TailReader { pipe, off, follow })))
+            Ok(Out::Reader(Box::new(TailReader { pipe, off, follow, cancel: ctx.cancel_token() })))
         },
     );
 
@@ -1006,10 +1200,9 @@ fn main() {
     }
     p.implements("Output", "std.stream:Retained", &[("bounds", "out_bounds"), ("tail", "out_tail")]);
     p.serve();
-    // the host is gone (stdin closed): what it started here, still running, goes with it
+    // the host is gone (stdin closed): what it started here, still running (or left behind in a job's group), goes
+    // with it
     for job in jobs.borrow().values() {
-        if !job.exit().done {
-            unsafe { kill(-(job.pid as i32), SIGTERM) };
-        }
+        signal_group(job, SIGTERM);
     }
 }

@@ -402,5 +402,249 @@ class Transport(unittest.TestCase):
             big.close()
 
 
+class Async(unittest.TestCase):
+    """execute_async with provider processes (docs/PROTOCOL.md "Cancellation"): exchanges run off the event loop,
+    a task cancelled while it waits cancels its request, and the provider isn't left wedged."""
+
+    POLICY = ('r => if r.action == "content.read" && len(r.resources) > 0 && r.resources[0].ref == "secret" '
+              'then auth.deny else auth.allow')
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lisse-async-")
+        self.log = os.path.join(self.tmp, "log")
+        open(self.log, "w").close()
+        self.provs = []
+        self.rt = lisse.Runtime()
+        self.slow = self.start("slow")
+        self.ctx = self.rt.create_context("agent", self.POLICY)
+
+    def tearDown(self):
+        for p in self.provs:
+            p.close()
+        shutil.rmtree(self.tmp)
+
+    def start(self, ns, **kw):
+        p = _provider("slowprov.py", self.log, ns, **kw)
+        self.provs.append(p)
+        self.rt.register(p)
+        return p
+
+    def go(self, src):
+        import asyncio
+        import time
+        t = time.monotonic()
+        v = asyncio.run(self.rt.execute_async(self.rt.run(src), context=self.ctx))
+        return v, time.monotonic() - t
+
+    def logged(self, line, wait=2.0):
+        import time
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            with open(self.log) as f:
+                got = f.read().splitlines()
+            if line in got:
+                return got
+            time.sleep(0.02)
+        return got
+
+    def test_a_timeout_bounds_a_slow_call_and_cancels_it(self):
+        v, took = self.go('attempt(async.timeout(slow.wait({seconds: 3}), 0.3))')
+        self.assertEqual((v.tag, v.value["code"]), ("err", "timeout"))
+        self.assertLess(took, 1.5)                              # it took 3 s: the call blocked the event loop
+        self.assertIn("cancelled wait", self.logged("cancelled wait"))    # the provider was told, and stopped
+        v, took = self.go('slow.wait({seconds: 0.05})')        # and it is free again at once
+        self.assertEqual(v, "waited")
+        self.assertLess(took, 1.0)
+
+    def test_a_spawned_call_doesnt_freeze_other_tasks(self):
+        v, took = self.go('async.race([slow.wait({seconds: 3}), Extension.map(async.sleep(0.2), _ => "slept")])')
+        self.assertEqual(v, "slept")
+        self.assertLess(took, 1.5)
+
+    def test_two_providers_work_at_once(self):
+        self.start("other")
+        v, took = self.go('async.all([slow.wait({seconds: 0.8}), other.wait({seconds: 0.8})])')
+        self.assertEqual(v, ["waited", "waited"])
+        self.assertLess(took, 1.4)                              # one after the other: 1.6 s
+
+    def test_a_target_is_canonicalized_without_holding_the_event_loop(self):
+        # the Doc reference is canonicalized by the provider, which is busy: the timer must still fire
+        v, took = self.go('do Extension { t <- async.spawn(slow.wait({seconds: 3})); _ <- async.sleep(0.05); '
+                          'r <- attempt(async.timeout(slow.read_doc({of: ref("Doc", "/a")}), 0.3)); _ <- t.cancel(); '
+                          '<- Extension.pure(r) }')
+        self.assertEqual((v.tag, v.value["code"]), ("err", "timeout"))
+        self.assertLess(took, 1.5)
+        v, _ = self.go('slow.read_doc({of: ref("Doc", "/a/")})')
+        self.assertEqual(v, "text of a")
+
+    def test_a_cancelled_read_abandons_the_stream(self):
+        v, took = self.go('do Extension { r <- slow.ticks({seconds: 3}); a <- attempt(async.timeout(r.read(), 0.2)); '
+                          'b <- attempt(r.read()); <- Extension.pure([a, b]) }')
+        self.assertEqual([x.value["code"] for x in v], ["timeout", "closed"])
+        self.assertIn("abandoned", v[1].value["message"])       # never an item lost silently
+        self.assertLess(took, 1.5)
+        self.assertIn("closed ticks", self.logged("closed ticks"))
+
+    def test_callbacks_are_answered_by_the_policy(self):
+        # allows/allows_each of an exchange run on the worker thread are answered by the context's policy on the
+        # event loop's thread, while a pure function of the same provider is called meanwhile (no deadlock)
+        import threading
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.go(
+            'async.all([slow.search({query: "q"}), Extension.map(async.sleep(0.05), _ => slow.shout("a"))])')[0]),
+            daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "deadlocked")
+        self.assertEqual(out, [[["a", "b"], "A"]])
+        self.assertEqual(self.rt.execute(self.rt.run('slow.search({query: "q"})'), context=self.ctx), ["a", "b"])
+
+    def test_a_policy_calling_the_provider_mid_callback_is_refused_not_deadlocked(self):
+        import threading
+        out = []
+        src = ('extension.restrict(r => if len(r.resources) == 0 then auth.allow else '
+               '(if slow.shout("a") == "A" then auth.allow else auth.deny), slow.search({query: "q"}))')
+        t = threading.Thread(target=lambda: out.append(self.go(src)[0]), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "deadlocked")
+        self.assertEqual(out, [[]])                             # refused: the policy denied, fail closed
+
+    def test_a_provider_ignoring_a_cancel_is_stopped_after_the_grace(self):
+        import time
+        stub = self.start("stub", cancel_grace=0.3)
+        v, took = self.go('attempt(async.timeout(stub.stubborn({seconds: 5}), 0.1))')
+        self.assertEqual(v.value["code"], "timeout")
+        self.assertLess(took, 1.0)
+        time.sleep(0.6)
+        self.assertIsNotNone(stub.proc.poll())                  # killed: it didn't answer within the grace
+        v, _ = self.go('attempt(stub.wait({seconds: 0}))')
+        self.assertEqual(v.value["code"], "failed")             # out of step for good: never a wrong answer
+        self.assertIn("was stopped", v.value["message"])
+        self.assertEqual(self.go('slow.wait({seconds: 0})')[0], "waited")     # other providers are unaffected
+
+    def test_a_cancelled_call_that_finishes_anyway_is_discarded(self):
+        # within the grace, an answer to a cancelled request is read and thrown away: the connection stays in step
+        v, _ = self.go('attempt(async.timeout(slow.stubborn({seconds: 0.4}), 0.1))')
+        self.assertEqual(v.value["code"], "timeout")
+        self.assertEqual(self.go('slow.wait({seconds: 0})')[0], "waited")
+        self.assertIn("done stubborn", self.logged("done stubborn"))
+
+    def test_the_synchronous_path_is_unchanged(self):
+        self.assertEqual(self.rt.execute(self.rt.run('slow.wait({seconds: 0})'), context=self.ctx), "waited")
+        v = self.rt.execute(self.rt.run('do Extension { r <- slow.ticks({seconds: 0}); a <- r.read(); '
+                                        'b <- r.read(); <- Extension.pure([a, b]) }'), context=self.ctx)
+        self.assertEqual([(x.tag, x.value) for x in v], [("some", 1), ("some", 2)])
+
+
+class Review3(unittest.TestCase):
+    """The third review of the protocol: regressions."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lisse-rev3-")
+        self.log = os.path.join(self.tmp, "log")
+        open(self.log, "w").close()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_1_a_value_nested_too_deeply_is_a_fault_before_anything_is_sent(self):
+        rw = _provider("wprov.py")
+        try:
+            rt = lisse.Runtime()
+            rt.register(rw)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            with self.assertRaises(Fault) as cm:
+                rt.execute(rt.run('letrec nest = n => if n == 0 then 1 else [nest(n - 1)]; rw.echo({x: nest(600)})'),
+                           context=ctx)
+            self.assertEqual(cm.exception.code, "type")
+            self.assertEqual(rt.execute(rt.run('rw.echo({x: [[1]]})'), context=ctx), [[1]])    # still in step
+        finally:
+            rw.close()
+
+    def test_2_a_python_writer_whose_write_failed_never_commits(self):
+        p = _provider("slowprov.py", self.log)
+        try:
+            rt = lisse.Runtime()
+            rt.register(p)
+            ctx = rt.create_context("agent", "auth.allow_all")
+            v = rt.execute(rt.run('do Extension { w <- slow.sink({}); _ <- w.write("a"); b <- attempt(w.write("bad")); '
+                                  'c <- attempt(w.write("c")); d <- attempt(w.close()); <- Extension.pure([b, c, d]) }'),
+                           context=ctx)
+            self.assertEqual([x.tag for x in v], ["err", "err", "err"])
+        finally:
+            p.close()
+        with open(self.log) as f:
+            self.assertEqual(f.read().splitlines(), ["abort"])        # aborted at the failed write, never committed
+
+    def test_5_an_asynchronous_writer_left_open_is_aborted(self):
+        import asyncio
+        ev = []
+
+        class W(lisse.extension.Writer):
+            async def write(self, x):
+                ev.append(("write", x))
+
+            async def close(self):
+                ev.append("commit")
+
+            async def abort(self):
+                await asyncio.sleep(0)
+                ev.append("abort")
+        prov = lisse.extension.Provider("org.example.a", namespace="a")
+        prov.effect(output="Any", authorization={"action": "w"})(lambda ctx: W())
+        prov.effects["sink"] = prov.effects.pop("<lambda>")
+        rt = lisse.Runtime()
+        rt.register(prov)
+        v = asyncio.run(rt.execute_async(rt.run('do Extension { w <- a.sink({}); _ <- w.write("x"); '
+                                                '<- Extension.pure(1) }'),
+                                         context=rt.create_context("agent", "auth.allow_all")))
+        self.assertEqual(v, 1)
+        self.assertEqual(ev, [("write", "x"), "abort"])
+
+    def test_6_an_enormous_frame_is_refused_not_allocated(self):
+        import time
+        t = time.monotonic()
+        with self.assertRaises(Fault) as cm:
+            _provider("hugeframe.py")
+        self.assertEqual(cm.exception.code, "failed")
+        self.assertLess(time.monotonic() - t, 5)
+
+    def test_7_python_serve_matches_the_protocol(self):
+        import io
+        import types
+        rw = _provider("wprov.py")
+        try:
+            for method in ("close", "abort"):                   # an unknown stream: null, like the Rust SDK
+                self.assertEqual(rw._call({"method": method, "stream": 99}, None), ("result", None))
+        finally:
+            rw.close()
+        # a truncated frame ends the connection, and the writers still open are aborted (never committed)
+        got = []
+
+        class W(lisse.extension.Writer):
+            def write(self, x):
+                got.append(x)
+
+            def close(self):
+                got.append("commit")
+
+            def abort(self):
+                got.append("abort")
+        prov = lisse.extension.Provider("org.example.t", namespace="t")
+        prov.effect(output="Any", authorization={"action": "w"})(lambda ctx: W())
+        prov.effects["sink"] = prov.effects.pop("<lambda>")
+        from lisse.sdk import serve
+        inp = io.BytesIO(b'{"id": 1, "method": "invoke", "operation": "sink", "args": {}}\n'
+                         b'{"id": 2, "method": "write", "stream": 1, "bytes": 10}\nabc')
+        out = io.BytesIO()
+        serve(prov, inp, out)
+        self.assertEqual(got, ["abort"])
+        # allows_each from a Python provider
+        from lisse.sdk import _WireContext
+        conn = types.SimpleNamespace(ask=lambda m: [True, False] if m["method"] == "allows_each" else None)
+        self.assertEqual(_WireContext(conn, None).allows_each("read", "Doc", ["a", "b"]), [True, False])
+
+
 if __name__ == "__main__":
     unittest.main()

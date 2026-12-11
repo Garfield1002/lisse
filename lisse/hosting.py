@@ -18,7 +18,8 @@ from . import types as T
 from . import stdlib as S
 from .plans import Command, Invocation, Approval, State, steps, from_host, to_host, _Reader
 from .extension import (Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader,
-                        Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect)
+                        Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect,
+                        ASYNC_EXECUTION)
 
 STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std")
 STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream")
@@ -806,9 +807,10 @@ class Hosting:
                 registry.add(iface, rtype, p.id, resolved)
 
     # ----------------------------------------------------------------------------------------- deciding
-    def _canonical(self, ref):
+    def _canonical(self, ref, known=None):
         """A reference's validated identity: its type must be a known resource type, its id what that type's
-        provider says is canonical. Anything else is refused (fault denied: fail closed)."""
+        provider says is canonical. Anything else is refused (fault denied: fail closed). known: answers already
+        obtained asynchronously ((type, id) -> the canonical id, or the exception)."""
         from .host import RefValue
         entry = self.rtypes.get(ref.type)
         if entry is None:
@@ -817,14 +819,33 @@ class Hosting:
         if canon is None:
             return ref
         try:
-            out = canon(ref.ref)
+            if known is not None and (ref.type, ref.ref) in known:
+                out = known[(ref.type, ref.ref)]
+                if isinstance(out, BaseException):
+                    raise out
+            else:
+                out = canon(ref.ref)
         except Exception as ex:
             raise Fault("denied", f"the reference {quote(ref.ref)} isn't a valid {ref.type}: {ex}") from None
         if type(out) is not str:
             raise Fault("denied", f"the reference {quote(ref.ref)} has no canonical {ref.type}")
         return RefValue(ref.type, well_formed(out))
 
-    def _targets(self, op, args):
+    def _async_targets(self, op, args):
+        """The targets whose canonicalizer can answer asynchronously (`acanon`: a provider process's): (ref, acanon),
+        to be awaited before the request is decided, so the event loop isn't held by a busy provider."""
+        from .host import RefValue
+        out = []
+        for t in op.targets:
+            v = args.get(t)
+            if isinstance(v, RefValue):
+                entry = self.rtypes.get(v.type)
+                acanon = getattr(entry[1], "acanon", None) if entry is not None and entry[1] is not None else None
+                if acanon is not None:
+                    out.append((v, acanon))
+        return out
+
+    def _targets(self, op, args, known=None):
         """args with the operation's target references replaced by their canonical identities, and those identities
         (what a policy sees and the handler receives)."""
         from .host import RefValue
@@ -837,7 +858,7 @@ class Hosting:
             if not isinstance(v, RefValue):
                 raise Fault("type", f"{op.name}: {t} names the resource it acts on: a Ref, got {describe(v)}")
             try:
-                v = self._canonical(v)
+                v = self._canonical(v, known)
             except Fault as f:      # said as a policy's refusal: a refused client can't tell valid from invalid ids
                 if f.fatal or f.code != "denied":
                     raise
@@ -872,19 +893,35 @@ class Hosting:
         its authorize). Returns its result or raises the Fault that stopped it. Asynchronous operations and handlers
         need execute_async."""
         ex = self._execution(context, max_effects, False)
+        mode = ASYNC_EXECUTION.set(False)
         try:
             return to_host(self._drive_sync(steps(self.machine, plan), ex), self.poll)
         finally:
-            self._end(ex)
+            try:
+                self._end(ex)
+            finally:
+                ASYNC_EXECUTION.reset(mode)
 
     async def execute_async(self, plan, context=None, max_effects=None):
         """execute, awaiting asynchronous handlers and operations (tasks spawned by the computation run concurrently;
         all of them end with the execution)."""
         ex = self._execution(context, max_effects, True)
+        # operations that would block (a provider process's exchange) give awaitables run off the event loop; the
+        # tasks spawned by this execution inherit the setting (a task copies its context when it is created)
+        mode = ASYNC_EXECUTION.set(True)
         try:
             return to_host(await self._drive_async(steps(self.machine, plan), ex), self.poll)
         finally:
-            self._end(ex)
+            ASYNC_EXECUTION.set(False)          # the end's releases never wait (a busy provider queues them)
+            try:
+                waits = self._end(ex)
+            finally:
+                ASYNC_EXECUTION.reset(mode)
+            for r in waits:
+                try:
+                    await r
+                except Exception:
+                    pass
             pending = [p.task for p in ex.tasks if p.task is not None and not p.task.done()]
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -898,7 +935,10 @@ class Hosting:
         return ex
 
     def _end(self, ex):
+        """End an execution: its tasks cancelled, its handles closed, its streams released (a writer left open
+        aborted). Gives the awaitables of asynchronous releases (execute_async awaits them)."""
         ex.done = True
+        waits = []
         for p in ex.tasks:
             if p.outcome is None:
                 p.settle(("cancelled",))
@@ -917,10 +957,14 @@ class Hosting:
                         r = abort() if abort is not None else None
                     else:
                         r = h.end.close()
-                    if inspect.isawaitable(r) and hasattr(r, "close"):
-                        r.close()
+                    if inspect.isawaitable(r):
+                        if ex.is_async:
+                            waits.append(r)     # awaited by execute_async: an asynchronous abort still runs
+                        elif hasattr(r, "close"):
+                            r.close()
                 except Exception:
                     pass
+        return waits
 
     def _spawn(self, ex, m, state):
         p = Promise(ex)
@@ -1048,7 +1092,24 @@ class Hosting:
             except Fault as f:
                 raise host_fault(f) from None
             return self._finish(cmd, r, req.name, None, ex)
-        args, resources = self._targets(op, args)
+        if ex.is_async:
+            pre = self._async_targets(op, args)
+            if pre:
+                async def canonical_first():
+                    known = {}
+                    for v, acanon in pre:
+                        try:
+                            known[(v.type, v.ref)] = await acanon(v.ref)
+                        except Exception as e:
+                            known[(v.type, v.ref)] = e
+                    r = self._invoke(ex, req, cmd, op, args, known)
+                    return (await r) if inspect.isawaitable(r) else r
+                return canonical_first()
+        return self._invoke(ex, req, cmd, op, args)
+
+    def _invoke(self, ex, req, cmd, op, args, known=None):
+        from .runtime import host_fault
+        args, resources = self._targets(op, args, known)
         self._check(ex, req.state, op, args, resources)
         kwargs = {k: v.data if isinstance(v, Bytes) else to_host(v, self.poll) for k, v in args.items()}
         auth = Auth(op, (args, resources), req.state, ex.context)

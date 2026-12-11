@@ -29,13 +29,71 @@ use std::rc::Rc;
 
 const GET_MAX: u64 = 1 << 20; // Readable.get: small things only
 const BYTES_MAX: usize = 64 << 20; // decode_*: an archive given as Bytes
-const CACHE: usize = 8; // archives whose index is kept
+const CACHE: usize = 8; // archives whose index (or failure) is kept
+const CACHE_COST: usize = 64 << 20; // what the kept indexes may hold in all (Index::cost)
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW: i32 = 0o400000;
 const O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_DIRECTORY: i32 = 0o200000;
+const O_PATH: i32 = 0o10000000;
+
+/// Regular file `path` (canonical, absolute), opened for reading one component at a time from `/`, each folder
+/// with O_PATH|O_DIRECTORY|O_NOFOLLOW through the previous one's descriptor (as cu-fs's walk does): a symbolic link
+/// anywhere on the way is never followed (fault `conflict`, as cu-fs says it), so the archive read is exactly the one
+/// the policy decided on, whatever is swapped in meanwhile. The last component is lstat'ed, then opened with
+/// O_NOFOLLOW and checked to be that same regular file.
+fn open_nofollow(path: &str) -> Result<File, EffectError> {
+    use std::os::unix::io::AsRawFd;
+    let at = |d: &File, name: &str| format!("/proc/self/fd/{}/{}", d.as_raw_fd(), name);
+    let os = |here: &str, e: std::io::Error| match e.raw_os_error() {
+        Some(2) => err("not_found", &format!("{path}: no such archive")),
+        Some(20) => err("failed", &format!("{path}: {here} is not a folder")),
+        _ => err("failed", &format!("{path}: {e}")),
+    };
+    let mut d = std::fs::OpenOptions::new().read(true).custom_flags(O_PATH | O_DIRECTORY).open("/")
+        .map_err(|e| os("/", e))?;
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    let (last, dirs) = parts.split_last().ok_or_else(|| err("failed", "/: not a regular file"))?;
+    let mut here = String::new();
+    for comp in dirs {
+        here.push('/');
+        here.push_str(comp);
+        let next = std::fs::OpenOptions::new().read(true).custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW)
+            .open(at(&d, comp));
+        d = match next {
+            Ok(n) => n,
+            Err(e) => {
+                // O_NOFOLLOW|O_DIRECTORY on a link is ELOOP or ENOTDIR: say which it is
+                return Err(match std::fs::symlink_metadata(at(&d, comp)) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        err("conflict", &format!("{path}: {here} is a symbolic link: not followed"))
+                    }
+                    _ => os(&here, e),
+                });
+            }
+        };
+    }
+    let lst = std::fs::symlink_metadata(at(&d, last)).map_err(|e| os(path, e))?;
+    if lst.file_type().is_symlink() {
+        return Err(err("conflict", &format!("{path}: not a regular file (a symbolic link: not followed)")));
+    }
+    if !lst.file_type().is_file() {
+        return Err(err("failed", &format!("{path}: not a regular file (a link is not followed)")));
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(at(&d, last))
+        .map_err(|e| os(path, e))?;
+    let m = f.metadata().map_err(|e| err("failed", &e.to_string()))?;
+    if m.dev() != lst.dev() || m.ino() != lst.ino() || !m.file_type().is_file() {
+        return Err(err("failed", &format!("{path}: changed while opened")));
+    }
+    Ok(f)
+}
 
 fn err(code: &str, m: &str) -> EffectError {
     EffectError::new(code, m)
@@ -114,13 +172,15 @@ impl Backing {
 
 #[derive(Default)]
 struct Archives {
-    cache: HashMap<String, (Key, Rc<Index>)>,
+    cache: HashMap<String, (Key, Result<Rc<Index>, String>)>,
     staged: HashMap<String, (Shared, Option<Rc<Index>>)>,
+    pending: usize, // bytes held by open staging writers
+    writers: usize, // open staging writers
 }
 
 impl Archives {
-    /// An archive's bytes and index. A file: a regular file, its last component never a link, its index cached while
-    /// its identity, size and times are unchanged. `@NAME`: a staged archive.
+    /// An archive's bytes and index. A file: a regular file reached through no link (open_nofollow), its index (or
+    /// why it has none) cached while its identity, size and times are unchanged. `@NAME`: a staged archive.
     fn open(&mut self, path: &str) -> Result<(Backing, Rc<Index>, Option<f64>), EffectError> {
         if path.starts_with('@') {
             let (data, idx) = self.staged.get_mut(path)
@@ -131,41 +191,58 @@ impl Archives {
             }
             return Ok((Backing::Mem(data.clone()), idx.clone().unwrap(), None));
         }
-        let lst = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => err("not_found", &format!("{path}: no such archive")),
-            _ => err("failed", &format!("{path}: {e}")),
-        })?;
-        if !lst.file_type().is_file() {
-            return Err(err("failed", &format!("{path}: not a regular file (a link is not followed)")));
-        }
-        let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path)
-            .map_err(|e| err("failed", &format!("{path}: {e}")))?;
+        let f = open_nofollow(path)?;
         let m = f.metadata().map_err(|e| err("failed", &e.to_string()))?;
-        if m.dev() != lst.dev() || m.ino() != lst.ino() || !m.file_type().is_file() {
-            return Err(err("failed", &format!("{path}: changed while opened")));
-        }
         let key: Key = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime_nsec());
         let mtime = m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9;
         let f = Rc::new(f);
-        if let Some((k, idx)) = self.cache.get(path) {
-            if *k == key {
-                return Ok((Backing::File(f), idx.clone(), Some(mtime)));
+        // a failure is kept too: a hostile archive (a tar.gz bomb) costs its work once, not once per call
+        let got = match self.cache.get(path) {
+            Some((k, got)) if *k == key => got.clone(),
+            _ => {
+                eprintln!("index {path}");
+                let got = formats::index(&mut &*f).map(Rc::new);
+                let cost = got.as_ref().map_or(0, |i| i.cost);
+                let kept: usize = self.cache.values().map(|(_, g)| g.as_ref().map_or(0, |i| i.cost)).sum();
+                if self.cache.len() >= CACHE || kept + cost > CACHE_COST {
+                    self.cache.clear();
+                }
+                self.cache.insert(path.to_string(), (key, got.clone()));
+                got
             }
-        }
-        let idx = Rc::new(formats::index(&mut &*f).map_err(|e| err("failed", &format!("{path}: {e}")))?);
-        if self.cache.len() >= CACHE {
-            self.cache.clear();
-        }
-        self.cache.insert(path.to_string(), (key, idx.clone()));
+        };
+        let idx = got.map_err(|e| err("failed", &format!("{path}: {e}")))?;
         Ok((Backing::File(f), idx, Some(mtime)))
     }
 }
 
-/// A writer into the staging area: the bytes are kept here until close, then replace `@NAME` whole.
+/// A writer into the staging area: the bytes are kept here until close, then replace `@NAME` whole. What open
+/// writers hold counts against STAGED_TOTAL as it is written (with what is staged under other names), and at most
+/// STAGED_COUNT writers are open at once: the staging area's memory is bounded whatever a program opens.
 struct Stage {
     name: String,
     buf: Vec<u8>,
+    counted: usize, // bytes of buf counted in Archives::pending
     st: Rc<RefCell<Archives>>,
+}
+
+impl Stage {
+    fn new(name: String, st: &Rc<RefCell<Archives>>) -> Result<Stage, EffectError> {
+        let mut a = st.borrow_mut();
+        if a.writers >= STAGED_COUNT {
+            return Err(err("failed", &format!("{name}: more than {STAGED_COUNT} staging writers open")));
+        }
+        a.writers += 1;
+        Ok(Stage { name, buf: vec![], counted: 0, st: st.clone() })
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let mut a = self.st.borrow_mut();
+        a.pending -= self.counted;
+        a.writers -= 1;
+    }
 }
 
 impl Sink for Stage {
@@ -175,21 +252,30 @@ impl Sink for Stage {
                 if self.buf.len() + b.len() > STAGED_MAX {
                     return Err(err("failed", &format!("{}: over {STAGED_MAX} bytes", self.name)));
                 }
+                let mut a = self.st.borrow_mut();
+                let others: usize = a.staged.iter().filter(|(n, _)| **n != self.name).map(|(_, (d, _))| d.0.len()).sum();
+                if others + a.pending + b.len() > STAGED_TOTAL {
+                    return Err(err("failed", "the staging area is full"));
+                }
+                a.pending += b.len();
+                self.counted += b.len();
                 self.buf.extend_from_slice(&b);
                 Ok(())
             }
             Item::Value(_) => Err(err("arg", "an archive is written as Bytes")),
         }
     }
-    fn finish(self: Box<Self>) -> Result<(), EffectError> {
-        let mut st = self.st.borrow_mut();
-        st.staged.remove(&self.name);
-        let total: usize = st.staged.values().map(|(d, _)| d.0.len()).sum();
-        if total + self.buf.len() > STAGED_TOTAL || st.staged.len() >= STAGED_COUNT {
+    fn finish(mut self: Box<Self>) -> Result<(), EffectError> {
+        let buf = std::mem::take(&mut self.buf);
+        let st = self.st.clone();
+        let mut st = st.borrow_mut();
+        // what is staged under other names (the one replaced is kept if this fails)
+        let others: Vec<usize> = st.staged.iter().filter(|(n, _)| **n != self.name).map(|(_, (d, _))| d.0.len()).collect();
+        if others.iter().sum::<usize>() + buf.len() > STAGED_TOTAL || others.len() >= STAGED_COUNT {
             return Err(err("failed", "the staging area is full"));
         }
-        eprintln!("staged {} ({} bytes)", self.name, self.buf.len());
-        st.staged.insert(self.name.clone(), (Shared(Rc::new(self.buf)), None));
+        eprintln!("staged {} ({} bytes)", self.name, buf.len());
+        st.staged.insert(self.name.clone(), (Shared(Rc::new(buf)), None));
         Ok(())
     }
 }
@@ -395,7 +481,7 @@ fn main() {
             if !a.starts_with('@') || !inner.is_empty() {
                 return Err(err("failed", &format!("{id}: only a staged archive's root (@NAME!) can be written")));
             }
-            Ok(Out::Writer(Box::new(Stage { name: a, buf: vec![], st: s.clone() })))
+            Ok(Out::Writer(Box::new(Stage::new(a, &s)?)))
         },
     );
 
@@ -457,4 +543,54 @@ fn main() {
     p.implements("Member", "std.content:Readable", &[("get", "get")]);
     p.implements("Member", "cu.content:Writable", &[("create", "create")]);
     p.serve();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_staging_writers_count_against_the_total() {
+        let st = Rc::new(RefCell::new(Archives::default()));
+        // 250 MiB already staged (zeroed pages, never touched: cheap)
+        st.borrow_mut().staged.insert("@big".into(), (Shared(Rc::new(vec![0u8; 250 << 20])), None));
+        let mut a = Stage::new("@a".into(), &st).unwrap();
+        let mut b = Stage::new("@b".into(), &st).unwrap();
+        a.write(Item::Bytes(vec![1u8; 4 << 20])).unwrap();
+        // b's bytes would pass its own 64 MiB, but not the area's 256 MiB with a's still open
+        assert!(b.write(Item::Bytes(vec![1u8; 4 << 20])).is_err());
+        drop(a); // abandoned: its bytes are released
+        b.write(Item::Bytes(vec![1u8; 4 << 20])).unwrap();
+        // replacing @big counts what replaces it, not what it replaces
+        let mut c = Stage::new("@big".into(), &st).unwrap();
+        c.write(Item::Bytes(vec![1u8; 1 << 20])).unwrap();
+        drop((b, c));
+        assert_eq!((st.borrow().pending, st.borrow().writers), (0, 0));
+    }
+
+    #[test]
+    fn open_staging_writers_are_capped() {
+        let st = Rc::new(RefCell::new(Archives::default()));
+        let mut open: Vec<Stage> = (0..STAGED_COUNT).map(|i| Stage::new(format!("@s{i}"), &st).unwrap()).collect();
+        assert!(Stage::new("@more".into(), &st).is_err());
+        open.pop();
+        assert!(Stage::new("@more".into(), &st).is_ok());
+    }
+
+    #[test]
+    fn a_link_in_the_archive_path_is_never_followed() {
+        let d = std::env::temp_dir().join(format!("cu-archive-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("priv")).unwrap();
+        std::fs::write(d.join("priv/s.tar"), b"x").unwrap();
+        std::os::unix::fs::symlink("priv", d.join("l")).unwrap();
+        let d = std::fs::canonicalize(&d).unwrap();
+        let via = format!("{}/l/s.tar", d.display());
+        let e = open_nofollow(&via).unwrap_err();
+        assert_eq!(e.code, "conflict", "{}", e.message);
+        assert!(open_nofollow(&format!("{}/priv/s.tar", d.display())).is_ok());
+        assert_eq!(open_nofollow(&format!("{}/l", d.display())).unwrap_err().code, "conflict");
+        assert_eq!(open_nofollow(&format!("{}/nope/s.tar", d.display())).unwrap_err().code, "not_found");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

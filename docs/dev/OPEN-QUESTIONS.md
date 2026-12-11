@@ -143,4 +143,5 @@ Taken without the user (overnight); each can be reversed. Details in spec/extens
 * **Open**: should `ask` inside a domain operation (discovery, search) be visible to the user as "more results need
   elevation"? Currently silent (§9: broad discovery must not request elevation).
 * **Open**: `Stream<T>`, `Watch<T>`, `Promise<T>` type constructors (handles are typed `Any` today).
-* **Open**: protocol cancellation and concurrency (one request at a time per provider).
+* **Decided (2026-12-11)**: protocol cancellation (`{"cancel": n}`; a provider ignoring it is stopped after the host's
+  `cancel_grace`, never restarted). **Open**: concurrency (one request at a time per provider, no multiplexing).

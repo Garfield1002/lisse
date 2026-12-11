@@ -172,6 +172,7 @@ impl Git {
 
     /// What `<commit>:<path>` is: (mode, type, object, size). The root is its commit's tree.
     fn entry(&self, commit: &str, path: &str, what: &str) -> Result<Obj, EffectError> {
+        self.need_commit(commit)?;
         if path.is_empty() {
             let o = self.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{commit}^{{tree}}")])?;
             let oid = String::from_utf8_lossy(&o.1).trim().to_string();
@@ -179,9 +180,6 @@ impl Git {
                 return Err(err("not_found", &format!("{what}: no such commit")));
             }
             return Ok(Obj { mode: "040000".into(), kind: "tree".into(), oid, size: None });
-        }
-        if !self.exists(commit)? {
-            return Err(err("not_found", &format!("{what}: no such commit")));
         }
         let o = self.out(&["ls-tree", "-z", "-l", "--full-tree", "--end-of-options", commit, "--", path])?;
         for rec in o.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -193,8 +191,17 @@ impl Git {
         Err(err("not_found", &format!("{what}: no such file or folder")))
     }
 
-    fn exists(&self, commit: &str) -> Result<bool, EffectError> {
-        Ok(self.run(&["cat-file", "-e", "--end-of-options", &format!("{commit}^{{commit}}")])?.0)
+    /// A canonical Commit id (any 40/64-hex text: canonicalization asks git nothing) must name a commit object
+    /// itself, never a tree, a blob or a tag (which `show`, `ls-tree` or `^{tree}` would act on: a refused blob's
+    /// text through git.show). Anything else is not_found, worded the same whether the object is absent or of
+    /// another type (no oracle for which objects a repository holds). One git call, the same for every case.
+    fn need_commit(&self, c: &str) -> Result<(), EffectError> {
+        let (ok, o) = self.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{c}^{{commit}}")])?;
+        if ok && String::from_utf8_lossy(&o).trim() == c {
+            Ok(())
+        } else {
+            Err(err("not_found", &format!("{c}: no such commit")))
+        }
     }
 
     fn tree(&self, oid: &str) -> Result<Vec<(Obj, String)>, EffectError> {
@@ -520,6 +527,7 @@ fn main() {
             .action("entry.read").target("of").doc("A commit as a folder: modified is its committer time."),
         move |_ctx, args| {
             let c = commit_id(args.get("of")?.ref_id()?)?;
+            g.need_commit(&c)?;
             let (ok, o) = g.run(&["show", "-s", "--format=%ct", "--end-of-options", &c])?;
             let t: f64 = String::from_utf8_lossy(&o).trim().parse()
                 .map_err(|_| err("not_found", &format!("{c}: no such commit")))?;
@@ -574,6 +582,7 @@ fn main() {
             .action("content.read").target("of").doc("A commit's author, committer time, message and parents."),
         move |_ctx, args| {
             let c = commit_id(args.get("of")?.ref_id()?)?;
+            g.need_commit(&c)?;
             let (ok, o) = g.run(&["show", "-s", "--format=%an%x00%ct%x00%P%x00%B", "--end-of-options", &c])?;
             if !ok {
                 return Err(err("not_found", &format!("{c}: no such commit")));
@@ -602,6 +611,7 @@ fn main() {
                 Json::Num(n) if *n >= 0.0 => (*n as usize).min(LOG_MAX),
                 _ => return Err(err("arg", "n is a non-negative Int")),
             };
+            g.need_commit(&c)?;
             let list = g.out(&["rev-list", "--end-of-options", &c])?;
             let mut shas = vec![];
             for s in String::from_utf8_lossy(&list).split_whitespace() {

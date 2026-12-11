@@ -55,3 +55,9 @@ characters read literally, and Unicode names.
 | G11 | streams | A blob stream owns a `git cat-file` process. Closing the reader early (`head`) dropped the `Child` without killing or reaping it: the process stayed blocked on its pipe, then a zombie until the provider exited. Fixed with a kill-and-wait on drop; regression test `test_a_stream_closed_early_leaves_no_process` (fails on the old code: verified) | fixed |
 | G12 | sdk/rust | Handlers are `'static` closures: the repository is shared through `Rc<Git>` captured by each; canonicalizers are closures too, so one can run git. Fine. A canonicalizer can only answer `None` (no reason): refusals are all alike, as the spec wants | helped |
 | G13 | protocol | One request at a time per provider, no cancel: a search over a big repository blocks every other git call (and canonicalization of every Commit/Entry reference, so policies' requests wait too) | open (protocol) |
+
+## Review round (adversarial review, 2026-12-11)
+
+| # | what was found | fix | test |
+|---|---|---|---|
+| G14 MED | The Commit canonicalizer accepts any 40/64-hex id without asking git (G1: no oracle), and the Commit operations acted on whatever object it named: `git.show({of: Commit <blob oid>})` printed a refused blob (`show` of a blob), `files` listed a refused tree (`<tree>^{tree}`), and `Entry <tree oid>:path` reached into a tree; the differing errors were also an existence oracle (hash a guess with `git hash-object`, ask) | Every Commit operation (`files`, `commit_stat`, `show`, `log`, and every Entry operation) first checks `rev-parse --verify --quiet --end-of-options <id>^{commit}` gives the id itself: a commit object, never a tree, blob or (annotated) tag object. Otherwise `not_found` "<id>: no such commit", the same words and the same one git call whether the object is absent or of another type. Canonicalization stays lexical (cheap, no oracle) | `NotACommit` in tests/test_git.py (fails on the old code: verified) |

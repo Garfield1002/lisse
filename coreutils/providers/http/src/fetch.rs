@@ -6,14 +6,24 @@ use crate::url::Url;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+/// The bytes of an answer's heads, interim (1xx) ones included: one budget for the whole exchange.
 pub const HEAD_MAX: usize = 64 << 10;
+/// The bytes of a chunked body's trailers (read and ignored).
+pub const TRAILERS_MAX: usize = 64 << 10;
+/// The bytes of curl's stderr kept for a message (the rest is read and dropped).
+const CURL_ERR_MAX: u64 = 8 << 10;
+const EOF_BEFORE_ANSWER: &str = "the server closed the connection before answering";
 pub const HEADERS_MAX: usize = 200;
 pub const UA: &str = "lisse-cu-http/0.1";
 
 pub struct Config {
+    /// the longest wait for any one read or write (and for the connection)
     pub timeout: Duration,
+    /// the longest a whole exchange may take, from the connection to the body's last byte (--max-time)
+    pub max_time: Duration,
     pub curl: String,
     pub cacert: Option<String>,
 }
@@ -64,19 +74,65 @@ pub fn exchange(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> R
 
 // ------------------------------------------------------------------------------------------- http:// (std only)
 
-fn plain(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+/// At most `max` bytes of `s`, cut on a character boundary (for untrusted text quoted in a message).
+pub fn clip(s: &str, max: usize) -> &str {
+    let mut i = s.len().min(max);
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+/// A connection read under two bounds: no read waits more than `idle` (--timeout), and nothing is read past
+/// `deadline` (--max-time, for the whole exchange). Every reader above it (heads, Content-Length, chunked, until
+/// close) is bounded by it, so a server dripping a byte a second can't hold the provider.
+struct Timed {
+    s: TcpStream,
+    idle: Duration,
+    deadline: Instant,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the exchange took longer than --max-time"));
+        }
+        self.s.set_read_timeout(Some(self.idle.min(left)))?;
+        match (&self.s).read(buf) {
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                let why = if Instant::now() >= self.deadline {
+                    "the exchange took longer than --max-time"
+                } else {
+                    "nothing came for --timeout"
+                };
+                Err(io::Error::new(io::ErrorKind::TimedOut, why))
+            }
+            r => r,
+        }
+    }
+}
+
+fn connect(cfg: &Config, addr: SocketAddr) -> Result<TcpStream, String> {
     let s = TcpStream::connect_timeout(&addr, cfg.timeout).map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(cfg.timeout)).ok();
     s.set_write_timeout(Some(cfg.timeout)).ok();
+    Ok(s)
+}
+
+fn plain(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+    let deadline = Instant::now() + cfg.max_time;
+    let s = connect(cfg, addr)?;
     let range = method.range().map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
     let req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {UA}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n{range}Connection: close\r\n\r\n",
         method.name(), url.target, url.authority()
     );
     (&s).write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
-    let mut r = BufReader::with_capacity(64 << 10, s);
+    let mut r = BufReader::with_capacity(64 << 10, Timed { s, idle: cfg.timeout, deadline });
+    let mut budget = HEAD_MAX; // shared by every head of the exchange: endless 1xx answers run out of it
     loop {
-        let (status, reason, headers) = read_head(&mut r)?;
+        let (status, reason, headers) = read_head(&mut r, &mut budget, deadline)?;
         if (100..200).contains(&status) {
             if status == 101 {
                 return Err("the server switched protocols".into());
@@ -93,21 +149,26 @@ fn plain(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<R
     }
 }
 
-/// One answer head: the status line and the headers (obsolete line folding refused).
-fn read_head(r: &mut impl BufRead) -> Result<(u16, String, Vec<(String, String)>), String> {
-    let mut total = 0;
+/// One answer head: the status line and the headers (obsolete line folding refused). `budget`: the head bytes the
+/// exchange has left (taken from by every head, interim ones too); `deadline`: checked before every line (the
+/// reader below bounds each read too, for http://; curl is bounded by its own --max-time).
+fn read_head(r: &mut impl BufRead, budget: &mut usize, deadline: Instant)
+             -> Result<(u16, String, Vec<(String, String)>), String> {
     let mut line = Vec::new();
     let mut next = |r: &mut dyn BufRead, line: &mut Vec<u8>| -> Result<String, String> {
+        if Instant::now() >= deadline {
+            return Err("the answer took longer than --max-time".into());
+        }
         line.clear();
-        let n = r.take((HEAD_MAX - total.min(HEAD_MAX)) as u64 + 1).read_until(b'\n', line)
+        let n = r.take(*budget as u64 + 1).read_until(b'\n', line)
             .map_err(|e| format!("reading the answer: {e}"))?;
-        total += n;
         if n == 0 {
-            return Err("the server closed the connection before answering".into());
+            return Err(EOF_BEFORE_ANSWER.into());
         }
-        if total > HEAD_MAX || !line.ends_with(b"\n") {
-            return Err("an answer head over 64 KiB".into());
+        if n > *budget || !line.ends_with(b"\n") {
+            return Err("answer heads over 64 KiB".into());
         }
+        *budget -= n;
         let s = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
         Ok(s)
     };
@@ -138,7 +199,7 @@ fn status_line(l: &str) -> Result<(u16, String), String> {
     let mut it = l.splitn(3, ' ');
     let v = it.next().unwrap_or("");
     if !v.starts_with("HTTP/") {
-        return Err(format!("not an HTTP answer: {:?}", &l[..l.len().min(60)]));
+        return Err(format!("not an HTTP answer: {:?}", clip(l, 60)));
     }
     let code = it.next().unwrap_or("");
     if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_digit()) {
@@ -159,7 +220,7 @@ fn framed<R: BufRead + 'static>(r: R, headers: &[(String, String)]) -> Result<Bo
         if cl.is_some() {
             return Err("both Transfer-Encoding and Content-Length".into());
         }
-        return Ok(Box::new(Chunked { r, left: 0, done: false, started: false }));
+        return Ok(Box::new(Chunked { r, left: 0, done: false, started: false, trailers: 0 }));
     }
     match cl {
         Some(n) => Ok(Box::new(Exact { r, left: n })),
@@ -214,6 +275,7 @@ struct Chunked<R> {
     left: u64,
     done: bool,
     started: bool,
+    trailers: usize,
 }
 
 impl<R: BufRead> Chunked<R> {
@@ -248,9 +310,14 @@ impl<R: BufRead> Read for Chunked<R> {
             self.left = u64::from_str_radix(size, 16).unwrap();
             if self.left == 0 {
                 loop {
-                    // trailers, ignored, up to the empty line
-                    if self.line()?.is_empty() {
+                    // trailers, ignored, up to the empty line (TRAILERS_MAX bytes: an endless list is refused)
+                    let l = self.line()?;
+                    if l.is_empty() {
                         break;
+                    }
+                    self.trailers += l.len() + 2;
+                    if self.trailers > TRAILERS_MAX {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailers over 64 KiB"));
                     }
                 }
                 self.done = true;
@@ -282,11 +349,13 @@ fn curl_command(cfg: &Config, url: &Url, addr: SocketAddr) -> Command {
         SocketAddr::V6(a) => format!("[{}]", a.ip()),
     };
     let secs = cfg.timeout.as_secs().max(1).to_string();
+    // the whole transfer (a server dripping a byte a second passes --speed-limit 1, not --max-time)
+    let max = format!("{:.3}", cfg.max_time.as_secs_f64().max(0.001));
     let mut cmd = Command::new(&cfg.curl);
     cmd.arg("-q")
         .args(["--silent", "--show-error", "--include", "--globoff", "--path-as-is", "--max-redirs", "0"])
         .args(["--proto", "=https", "--noproxy", "*", "--connect-timeout", &secs])
-        .args(["--speed-limit", "1", "--speed-time", &secs])
+        .args(["--speed-limit", "1", "--speed-time", &secs, "--max-time", &max])
         .args(["--resolve", &format!("{host}:{}:{ip}", url.port)])
         .args(["-H", &format!("User-Agent: {UA}"), "-H", "Accept-Encoding: identity"]);
     if let Some(ca) = &cfg.cacert {
@@ -296,7 +365,22 @@ fn curl_command(cfg: &Config, url: &Url, addr: SocketAddr) -> Command {
     cmd
 }
 
+/// curl started: its stderr drained on a thread from the start (a curl writing much to it never blocks, and
+/// waiting for its exit never deadlocks on it), the first CURL_ERR_MAX bytes kept for the message.
+fn spawn_curl(cmd: &mut Command) -> Result<(Child, JoinHandle<String>), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("running curl: {e}"))?;
+    let mut e = child.stderr.take().unwrap();
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = (&mut e).take(CURL_ERR_MAX).read_to_end(&mut b);
+        let _ = io::copy(&mut e, &mut io::sink());
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    Ok((child, err))
+}
+
 fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Response, String> {
+    let deadline = Instant::now() + cfg.max_time;
     let mut cmd = curl_command(cfg, url, addr);
     if matches!(method, Method::Head) {
         cmd.arg("--head");
@@ -306,11 +390,12 @@ fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Re
     }
     cmd.arg("--url").arg(url.text());
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("running curl: {e}"))?;
+    let (mut child, err) = spawn_curl(&mut cmd)?;
     let out = child.stdout.take().unwrap();
     let mut r = BufReader::with_capacity(64 << 10, out);
+    let mut budget = HEAD_MAX;
     let head = loop {
-        match read_head(&mut r) {
+        match read_head(&mut r, &mut budget, deadline) {
             Ok((s, _, _)) if (100..200).contains(&s) && s != 101 => continue,
             Ok(h) => break Ok(h),
             Err(e) => break Err(e),
@@ -319,25 +404,30 @@ fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method) -> Result<Re
     let (status, reason, headers) = match head {
         Ok(h) => h,
         Err(e) => {
-            let msg = finish(&mut child).err().unwrap_or(e);
-            return Err(msg);
+            // Refused here while curl may still be sending (a head too big, then a body): curl is stopped and its
+            // output dropped before it is waited for (waiting first, with the pipe full, would never end). Only
+            // when curl itself ended the output (it failed: couldn't connect, TLS...) is its own message the news.
+            drop(r);
+            let ended_by_curl = e == EOF_BEFORE_ANSWER;
+            if !ended_by_curl {
+                let _ = child.kill();
+            }
+            return Err(finish(&mut child, Some(err)).err().filter(|_| ended_by_curl).unwrap_or(e));
         }
     };
-    Ok(Response { status, reason, headers, body: Box::new(CurlBody { r, child: Some(child) }) })
+    Ok(Response { status, reason, headers, body: Box::new(CurlBody { r, child: Some(child), err: Some(err) }) })
 }
 
 /// curl's exit: Ok, or its own message (stderr) when it failed.
-fn finish(child: &mut Child) -> Result<(), String> {
+fn finish(child: &mut Child, err: Option<JoinHandle<String>>) -> Result<(), String> {
     let st = child.wait().map_err(|e| e.to_string())?;
     if st.success() {
         return Ok(());
     }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = err.and_then(|h| h.join().ok()).unwrap_or_default();
     match st.code() {
         Some(7) => Err(format!("connect (curl): {}", err.trim())), // couldn't connect: the next address may do
+        Some(28) => Err(format!("curl: over --max-time or --timeout: {}", err.trim())),
         c => Err(format!("curl failed ({}): {}", c.unwrap_or(-1), err.trim())),
     }
 }
@@ -345,6 +435,7 @@ fn finish(child: &mut Child) -> Result<(), String> {
 struct CurlBody {
     r: BufReader<ChildStdout>,
     child: Option<Child>,
+    err: Option<JoinHandle<String>>,
 }
 
 impl Read for CurlBody {
@@ -353,7 +444,7 @@ impl Read for CurlBody {
         if n == 0 {
             if let Some(mut c) = self.child.take() {
                 // the end of curl's output is the end of the body only if curl says it went well (exit 18: cut)
-                finish(&mut c).map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
+                finish(&mut c, self.err.take()).map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
             }
         }
         Ok(n)
@@ -374,30 +465,34 @@ impl Drop for CurlBody {
 /// A PUT whose body is written as the program writes it: chunked over http://, curl's stdin over https://. The
 /// answer is read once the body is complete (`finish`).
 pub enum Upload {
-    Plain(TcpStream),
-    Curl { child: Child, stdin: Option<std::process::ChildStdin>, out: Option<std::thread::JoinHandle<Vec<u8>>> },
+    Plain { s: TcpStream, idle: Duration, deadline: Instant },
+    Curl {
+        child: Child,
+        stdin: Option<std::process::ChildStdin>,
+        out: Option<JoinHandle<Vec<u8>>>,
+        err: Option<JoinHandle<String>>,
+    },
 }
 
 pub type Head = (u16, String, Vec<(String, String)>);
 
 impl Upload {
     pub fn start(cfg: &Config, url: &Url, addr: SocketAddr) -> Result<Upload, String> {
+        let deadline = Instant::now() + cfg.max_time;
         if url.scheme == "http" {
-            let s = TcpStream::connect_timeout(&addr, cfg.timeout).map_err(|e| format!("connect {addr}: {e}"))?;
-            s.set_read_timeout(Some(cfg.timeout)).ok();
-            s.set_write_timeout(Some(cfg.timeout)).ok();
+            let s = connect(cfg, addr)?;
             let req = format!(
                 "PUT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {UA}\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
                 url.target, url.authority()
             );
             (&s).write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
-            return Ok(Upload::Plain(s));
+            return Ok(Upload::Plain { s, idle: cfg.timeout, deadline });
         }
         let mut cmd = curl_command(cfg, url, addr);
         cmd.args(["--upload-file", "-", "-H", "Expect:", "-H", "Content-Type: application/octet-stream"]);
         cmd.arg("--url").arg(url.text());
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("running curl: {e}"))?;
+        let (mut child, err) = spawn_curl(&mut cmd)?;
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().unwrap();
         // drained on a thread: a server that answers before the body is whole must not block curl (and us)
@@ -407,7 +502,7 @@ impl Upload {
             let _ = io::copy(&mut stdout, &mut io::sink());
             b
         });
-        Ok(Upload::Curl { child, stdin, out: Some(out) })
+        Ok(Upload::Curl { child, stdin, out: Some(out), err: Some(err) })
     }
 
     pub fn write(&mut self, b: &[u8]) -> Result<(), String> {
@@ -415,7 +510,7 @@ impl Upload {
             return Ok(()); // (a chunk of 0 bytes would end the body)
         }
         match self {
-            Upload::Plain(s) => {
+            Upload::Plain { s, .. } => {
                 let mut frame = format!("{:X}\r\n", b.len()).into_bytes();
                 frame.extend_from_slice(b);
                 frame.extend_from_slice(b"\r\n");
@@ -430,23 +525,26 @@ impl Upload {
     /// The body is complete: the server's answer.
     pub fn finish(self) -> Result<Head, String> {
         match self {
-            Upload::Plain(s) => {
+            Upload::Plain { s, idle, deadline } => {
                 (&s).write_all(b"0\r\n\r\n").map_err(|e| format!("sending the body: {e}"))?;
-                let mut r = BufReader::new(s);
+                let mut r = BufReader::new(Timed { s, idle, deadline });
+                let mut budget = HEAD_MAX;
                 loop {
-                    let h = read_head(&mut r)?;
+                    let h = read_head(&mut r, &mut budget, deadline)?;
                     if !(100..200).contains(&h.0) {
                         return Ok(h);
                     }
                 }
             }
-            Upload::Curl { mut child, stdin, mut out } => {
+            Upload::Curl { mut child, stdin, mut out, err } => {
                 drop(stdin); // the end of the body
                 let bytes = out.take().unwrap().join().unwrap_or_default();
-                finish(&mut child)?;
+                finish(&mut child, err)?;
                 let mut r = io::Cursor::new(bytes);
+                let mut budget = HEAD_MAX;
+                let far = Instant::now() + Duration::from_secs(3600); // (in memory already: no wait)
                 loop {
-                    let h = read_head(&mut r)?;
+                    let h = read_head(&mut r, &mut budget, far)?;
                     if !(100..200).contains(&h.0) {
                         return Ok(h);
                     }
@@ -458,10 +556,10 @@ impl Upload {
     /// Abandoned: the connection is dropped before the last chunk, so the server never sees a complete body.
     pub fn abort(self) {
         match self {
-            Upload::Plain(s) => {
+            Upload::Plain { s, .. } => {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
-            Upload::Curl { mut child, stdin, out } => {
+            Upload::Curl { mut child, stdin, out, .. } => {
                 let _ = child.kill();
                 drop(stdin);
                 let _ = child.wait();
@@ -470,5 +568,36 @@ impl Upload {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_cuts_on_a_character_boundary() {
+        let l = format!("{}é rest", "x".repeat(59)); // 'é' is bytes 59..61: byte 60 is inside it
+        assert_eq!(clip(&l, 60), "x".repeat(59));
+        assert_eq!(clip("abc", 60), "abc");
+        assert_eq!(clip("éé", 1), "");
+        assert!(status_line(&l).is_err()); // (it used to panic slicing at 60)
+    }
+
+    #[test]
+    fn interim_heads_share_one_budget() {
+        let mut flood = b"HTTP/1.1 100 Continue\r\n\r\n".repeat(5000);
+        flood.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+        let mut r = io::Cursor::new(flood);
+        let mut budget = HEAD_MAX;
+        let far = Instant::now() + Duration::from_secs(60);
+        let err = loop {
+            match read_head(&mut r, &mut budget, far) {
+                Ok((100, _, _)) => continue,
+                Ok(h) => panic!("got through: {}", h.0),
+                Err(e) => break e,
+            }
+        };
+        assert!(err.contains("64 KiB"), "{err}");
     }
 }

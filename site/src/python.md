@@ -171,7 +171,9 @@ from lisse.sdk import ProcessProvider
 rt.register(ProcessProvider(["python3", "mail_provider.py"]))
 ```
 
-The [Rust SDK](rust.md) speaks the same protocol.
+Under `execute_async` the host's exchanges with the process run off the event loop, and a task that is cancelled
+(`async.timeout`) cancels its request: a handler that waits checks `ctx.cancelled`. One request runs at a time per
+process. The [Rust SDK](rust.md) speaks the same protocol.
 
 ## Reference
 

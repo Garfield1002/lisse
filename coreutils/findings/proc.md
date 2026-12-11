@@ -1,7 +1,7 @@
 # proc: findings
 
 Provider `cu-proc` (coreutils/providers/proc, namespace `proc`), modelled on grovy's taskmgr and exec plugins.
-Tests: coreutils/tests/test_proc.py (29 tests, 1 an expected failure that documents finding 1).
+Tests: coreutils/tests/test_proc.py (35 tests; 6 added by the review round below).
 
 Resource types:
 
@@ -9,7 +9,7 @@ Resource types:
 |---|---|---|
 | `Process` | `PID@START` (START: /proc start time in clock ticks); a bare `PID` is canonicalized to the process that has it now | Stat, Listable (children), Stoppable, Searchable (pgrep) |
 | `Processes` | `all` only | Listable (the table), Stat |
-| `Exec` | `OWNER/N`, OWNER = the principal that started it | Openable + Readable (its stdout), Writable (its stdin, with `pipe_stdin`), Listable (process while running, stderr, stdout), Stat (kind dir), Stoppable (SIGTERM to its group), Removable (only once ended) |
+| `Exec` | `OWNER/N`, OWNER = the principal that started it | Openable + Readable (its stdout), Writable (its stdin, with `pipe_stdin`), Listable (process while running, stderr, stdout), Stat (kind dir), Stoppable (SIGTERM to its group, also what it left there after exiting), Removable (only once ended and its group is empty) |
 | `Output` | `OWNER/N/stdout`, `OWNER/N/stderr` | Openable (follows until the program closes it), Readable, Stat (size so far), std.stream Seekable, Replayable, Retained |
 
 Other operations: `ps({})` (domain), `info`, `argv` (own action), `exec`, `status`, `wait`.
@@ -40,25 +40,28 @@ Matrix (consumer x type): free unless said.
 
 ## Findings
 
-### 1. A blocking read freezes the whole execute_async execution (host, protocol). Open
+### 1. A blocking read froze the whole execute_async execution (host, protocol). Fixed (2026-12-11), one limit left
 
-Where: lisse/sdk.py `ProcessProvider._effect_handler` and `_RemoteEnd.read` are synchronous; lisse/hosting.py calls a
-handler's result directly unless it is awaitable. What: a read of a running program's output blocks the event loop
-thread until the program writes. `async.timeout(cu.cat(j.stdout), 0.2)` on `sleep 1.5` returns after 1.5 s with the
-full result instead of timing out; every other task, timer and provider waits too
-(test_blocking_read_holds_the_whole_execution, marked expectedFailure: it is the regression test for a fix). Even
-with the host fixed, the protocol is one request at a time per provider and has no cancel, so `cu.stop(job)` from
-another task queues behind the read of that job's output: a program can't stop what it is reading from through the
-same provider (measured: stop issued 0.2 s in, served after the 3 s `sleep` ended by itself).
-Proposed fix, in order: (a) under `execute_async`, ProcessProvider handlers and stream reads return awaitables that
-run the exchange in a worker thread (`asyncio.to_thread`; the provider's lock already serializes); (b) protocol
-`cancel {id}` for a pending read, which the Rust SDK would need to pass to the iterator (a poll-style
-`Iterator<Item = Poll<..>>` or a cancel flag); (c) request multiplexing (several outstanding ids per provider), so
-`stop` isn't queued behind `read`.
-Worked around in the provider: `Output` implements `std.stream:Retained` with `tail({offset, follow: false})` never
-waiting, so a follower polls (`tail`, `async.sleep`, `tail` from the new offset) and the provider is never held
-(test_retained_tail_without_follow...). Cost: ~10 lines of Lisse per consumer that wants it, and it is not what
-`cu.cat` does; cu.lis has no follower.
+Where: lisse/sdk.py `ProcessProvider._effect_handler` and `_RemoteEnd.read` were synchronous; lisse/hosting.py called
+a handler's result directly unless it was awaitable. What: a read of a running program's output blocked the event
+loop thread until the program wrote. `async.timeout(cu.cat(j.stdout), 0.2)` on `sleep 1.5` returned after 1.5 s with
+the full result instead of timing out; every other task, timer and provider waited too. And `cu.stop(job)` from
+another task queued behind the read of that job's output (measured: stop issued 0.2 s in, served after the 3 s
+`sleep` ended by itself).
+Fixed: (a) under `execute_async`, ProcessProvider exchanges run on a worker thread per provider (and the
+canonicalization of a target too: `cu.stop(j.exec)` canonicalizes its Exec, which used to block the loop behind
+the read); (b) protocol `{"cancel": n}`, which the Rust SDK exposes as `ctx.cancelled()` / `ctx.cancel_token()`;
+cu-proc's `PipeReader`, `TailReader` (follow) and `proc.wait` watch the token (a condvar wait of 20 ms at a time),
+so a timed-out read frees the provider at once and the stream is abandoned (PROTOCOL.md "Asynchronous executions
+and cancellation"). test_blocking_read_holds_the_whole_execution now passes (it was expectedFailure) and also
+checks that the `cu.stop` after the timed-out read is served at once.
+Left, by decision: (c) no request multiplexing. A `stop` issued from another task *while* a read of the same job's
+output is waiting still queues behind it until the read returns or is cancelled (bound the read with
+`async.timeout`, or poll with the Retained tail below). Multiplexing would need every provider (both SDKs, every
+provider's state) to serve requests concurrently.
+Worked around in the provider before the fix, still useful: `Output` implements `std.stream:Retained` with
+`tail({offset, follow: false})` never waiting, so a follower polls (`tail`, `async.sleep`, `tail` from the new
+offset) and the provider is never held (test_retained_tail_without_follow...).
 
 ### 2. Rust SDK streams couldn't fail, so truncated output read as complete. Fixed (by the fs workstream)
 
@@ -143,7 +146,8 @@ allows *.read" convention lets it through: the convention has no notion of sensi
 
 `proc.exec` targets nothing: a policy can look at `r.args.argv[0]` (test_a_policy_can_see_the_program...), but the
 program is found on PATH by the provider, so `"echo"` names whatever is first there, and the policy can't
-canonicalize it. `cwd` is a `Str`, not a `Ref<File>`: a File ref would make the fs provider canonicalize it and the
+canonicalize it. (Since the review round, that PATH is always the provider's own, never one passed in `env`, and
+`exec`/`status` return the path executed as `program`: R5.) `cwd` is a `Str`, not a `Ref<File>`: a File ref would make the fs provider canonicalize it and the
 policy apply fs path rules, but it couples cu-proc to the fs provider (if fs isn't registered, the reference type is
 unknown and every exec with a cwd is refused). Lisse has no "optional foreign resource type". As grovy says of its
 own exec: a convenience, not a boundary, for whoever may run any program.
@@ -182,3 +186,46 @@ not this provider). `ps` with ~1500 per-process `allows` callbacks under a Lisse
 - Uniform refusal wording: invalid job ids, unknown pids and denials are indistinguishable.
 - `Known<T>`: exit code, signal, start time, sizes say *why* they are unknown.
 - Cross-provider values: a `Map<Str>` from env's `export` goes straight into `proc.exec({env})`.
+
+## Review round (adversarial review, 2026-12-11)
+
+Each fixed with a regression test in test_proc.py (class `Review`, plus the corrected owner test) that fails on the
+old code (checked in a worktree of the previous commit).
+
+* **R5. A planted program through env's PATH (MED).** `Command::new(argv[0])` with `env: {PATH: ...}` searched the
+  *child's* PATH (std does when PATH is set on the Command), so a policy allowing `argv[0] == "ls"` ran a planted
+  `ls`; `LD_PRELOAD`, `BASH_ENV` and the like passed too. Fixed: a bare argv[0] is resolved on the provider's own PATH
+  (taken at start, absolute entries only) before `env` applies, and that absolute path is executed (argv[0] as given
+  is still what the program sees); `exec` and `status` return it as `program`. `env` refuses (`denied`) variables
+  that make a program load other code (`LOADER_VARS`: `LD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `MALLOC_*`,
+  `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `BASH_FUNC_*`, `PS4`, `PROMPT_COMMAND`, `IFS`, `PYTHONPATH` & co,
+  `PERL5LIB`/`PERL5OPT`, `RUBYOPT`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `GIT_SSH*`/`GIT_CONFIG_*`, pagers and
+  editors...) unless the provider runs with `--allow-loader-env`. That list is a denylist, a safety net and not a
+  boundary: a script still runs what *its* PATH says, and a variable the list doesn't know may matter to some
+  program. A policy that lets a program choose `env` must check it key by key (`r.args.env`), or require
+  `clear_env` with known keys. Tests: `test_a_bare_argv0_is_found_on_the_providers_path_never_envs`,
+  `test_loader_variables_are_refused_in_env`.
+* **R6. An aborted stdin writer committed its partial input (MED).** `StdinSink` had no `abort`, so the SDK's
+  default dropped it: the writer thread flushed the queue and closed the pipe, the job read a clean end and acted on
+  half an input (docs/PROTOCOL.md: an aborted writer commits nothing). Fixed: `abort` marks the queue dropped, sends
+  SIGKILL to the job's process group *before* its stdin closes (a read returning the end can't return to the
+  program once the kill is pending), and records `KILL` in `signals_sent`; the job's status shows signal KILL.
+  Limit: a process the job moved to another group or session (setsid) isn't killed and keeps its copy of the pipe.
+  Test: `test_an_aborted_stdin_writer_kills_the_job_before_its_input_ends`.
+* **R7. What a job left in its group outlived stop, remove and the provider (LOW-MED).** Signals went to `-pgid`
+  only while the leader was unreaped, and `exec_remove` forgot the job. Fixed: the provider is a child subreaper
+  (`PR_SET_CHILD_SUBREAPER`), so a job's orphaned children stay its descendants (a reaper thread reaps them every
+  0.5 s, never a job's leader: leaders are registered under a lock held across the spawn); `group_members(pgid)`
+  finds the processes still in the group that descend from the provider (while one exists the group id can't be
+  reused, so `-pgid` reaches only them); `exec_stop` and the provider's exit signal the group while it has members;
+  `status` reports them as `lingering`; `exec_remove` is refused while any remain. Limits: a process that left the
+  group (setsid, its own group) is not found, stopped or counted; the exit signals SIGTERM only (no KILL after a
+  grace period). Tests: `test_what_a_job_left_in_its_group_can_be_stopped_and_blocks_remove`,
+  `test_the_provider_ending_stops_what_jobs_left_behind`.
+* **R8. A global job counter leaked other principals' activity (LOW).** `bob/4` told bob alice had run three jobs.
+  Fixed: one counter per owner (bob's first job is `bob/1`). `test_a_job_is_its_starters_under_an_owner_policy`
+  had encoded the leak (`bob/2`) and was corrected; `test_job_numbers_are_per_owner`.
+* Also seen while reviewing, left open: env finding 2 (a variable hidden from `env.get` reaches a child through
+  cu-proc's inherited environment) still holds; R5 doesn't change it. Closing it needs the host to give each provider
+  its environment (`ProcessProvider(env=...)`, lisse/sdk.py, not this workstream's) or cu-proc to start children
+  with an environment the administrator lists.

@@ -168,3 +168,22 @@ natively: the bytes never become Lisse values. This is the best answer found, an
 | A8 | fault codes | interfaces.lis says failures are `failed`/`not_found`; cu-fs answers `invalid` for "not a folder" (`cu.ls` on an archive File): consumers can't branch on one code | open (cross-workstream) |
 | A9 | limits | Lisse has no byte accounting: `max_effects` counts calls, so a program can read a 1 GiB member chunk by chunk; every bomb bound is the provider's own | open (host) |
 | A10 | protocol | One request at a time per provider, no cancel: indexing a large tar.gz (decompressing all of it) blocks every other archive call from every context | open (protocol) |
+
+## Review round (adversarial review, 2026-12-11)
+
+Each fixed with a regression test that fails on the old code (verified on a copy of HEAD with the new tests in;
+`ancestors_are_placed_once_and_checked` is a behaviour-keeping test and passes on both).
+
+| # | what was found | fix | test |
+|---|---|---|---|
+| R1 HIGH | Only the archive path's last component was opened O_NOFOLLOW: `archive.get(pub/l/s.tar!secret.txt)` with `pub/l -> ../priv` read an archive the policy refused | `open_nofollow`: from `/`, one component at a time, O_PATH\|O_DIRECTORY\|O_NOFOLLOW through the previous descriptor (cu-fs's walk); a link anywhere is fault `conflict`, as cu-fs says it. `members` (`--files`) goes through the same open | `ReviewRound.test_a_link_among_the_archive_paths_folders_is_never_followed`, unit `a_link_in_the_archive_path_is_never_followed` |
+| R2 HIGH | Hostile headers panicked the provider (debug: overflow; release: index out of bounds), killing it for every context: a 4-byte `PK\x05\x06` zip, base-256 / pax sizes of 2^64-1 (`data_off + skip`, `meta_bytes += size`), a pax record length of usize::MAX (`i + n`) | zip: refuse < 22 bytes; tar: every size checked against the archive's length (a tar.gz: TGZ_MAX) with checked arithmetic before skipping, metadata sizes saturating; pax: `n > len - i`. Audited the rest of formats.rs/inflate.rs: zip offsets are u32s summed in u64, the inflater's indices are bounded by its tables (and the differential fuzzer against zlib, 600 cases, finds no panic or mismatch) | `ReviewRound.test_hostile_headers_are_faults_and_the_provider_lives_on`, unit `hostile_sizes_are_refused_never_a_panic` |
+| R3 HIGH/MED | Deep names: every implicit ancestor stored as a full-path key (4 KB names × 127 parts: 1.2 GB RSS for a 104 KB tar.gz, then cached), and each entry re-joined every ancestor | An index budget, NAMES_MAX = 32 MiB of key and raw-name bytes plus 128 bytes per node and raw entry (over it the archive is refused); raw names shown cut to 4096 bytes; ancestors looked up from the parent up (each present node's ancestors are folders already), so a known path costs one lookup; the cache keeps at most 64 MiB of indexes. The reviewer's archive: refused in 0.09 s, 38 MB peak | unit `deep_names_are_bounded_by_the_name_budget` |
+| R4 MED | tar.gz bomb: up to 4 GiB inflated per call (17 s release, 105 s debug), failures not cached | TGZ_MAX 1 GiB (the reviewer's 4 GiB stream: refused after 23 s debug, ~4 s release); a failed index is cached under the same key (dev, inode, size, times) as a good one, so it costs once ("index PATH" on stderr once) | `ReviewRound.test_a_failed_index_is_kept_not_redone` |
+| R5 MED | Open staging writers unbounded: only the per-writer 64 MiB was checked while writing, STAGED_TOTAL/COUNT only at close (16+ writers × 64 MiB) | Bytes held by open writers count against STAGED_TOTAL on every write (with what is staged under other names); at most 16 writers open; released when a writer closes or is dropped. Also: a close refused for space no longer deletes the archive it was replacing | unit `open_staging_writers_count_against_the_total`, `ReviewRound.test_open_staging_writers_are_capped` |
+| R6 INFO | The inflater accepted incomplete Huffman codes that zlib refuses (the CRC caught it later) | zlib's rule: an incomplete code-length code is refused; an incomplete literal/length or distance code only when it is one code of length 1 (or none) | unit `incomplete_codes_are_refused_like_zlib` (bytes checked against zlib) |
+
+Left open: a tar.gz member open still re-inflates from the start up to the member (bounded by TGZ_MAX: seconds per
+open for a member near the end of a 1 GiB stream); a seek index or a faster table-driven Huffman decoder would cut it.
+No ratio cap (zeros compress ~1000:1 legitimately). A10 (one request at a time) still makes any slow index block
+every other archive call.

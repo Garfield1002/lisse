@@ -10,7 +10,9 @@ pub const ENTRIES_MAX: usize = 200_000; // entries an archive may have
 pub const HEADER_MAX: u64 = 1 << 20; // bytes of tar long-name / pax headers before one entry
 pub const CD_MAX: u64 = 16 << 20; // bytes of a zip's central directory
 pub const MEMBER_MAX: u64 = 1 << 30; // bytes one member may decompress to
-pub const TGZ_MAX: u64 = 4 << 30; // bytes a tar.gz may decompress to in all
+pub const TGZ_MAX: u64 = 1 << 30; // bytes a tar.gz may decompress to in all (each member open re-inflates from 0)
+pub const NAMES_MAX: usize = 32 << 20; // bytes of names an index may hold (its keys, implicit folders and raw names)
+pub const NODE_COST: usize = 128; // what a node costs besides its name (counted against NAMES_MAX too)
 pub const NAME_BYTES: usize = 4096;
 pub const DEPTH_MAX: usize = 128;
 pub const DEFLATE_RATIO: u64 = 1032; // deflate can't expand more than this (258 bytes from 2 bits: ~1032:1)
@@ -86,10 +88,26 @@ impl Fmt {
     }
 }
 
+#[derive(Debug)]
 pub struct Index {
     pub fmt: Fmt,
     pub nodes: BTreeMap<String, Node>,
     pub raw: Vec<Raw>,
+    /// what it holds, about (name bytes + NODE_COST per node and raw entry): at most NAMES_MAX
+    pub cost: usize,
+}
+
+/// A name as shown in `raw`: at most NAME_BYTES bytes (cut at a character boundary, marked).
+fn cut(mut name: String) -> String {
+    if name.len() > NAME_BYTES {
+        let mut i = NAME_BYTES;
+        while !name.is_char_boundary(i) {
+            i -= 1;
+        }
+        name.truncate(i);
+        name.push('…');
+    }
+    name
 }
 
 fn dir_node(mtime: Result<f64, String>) -> Node {
@@ -100,7 +118,28 @@ impl Index {
     fn new(fmt: Fmt) -> Index {
         let mut nodes = BTreeMap::new();
         nodes.insert(String::new(), dir_node(Err("the archive's root".into())));
-        Index { fmt, nodes, raw: vec![] }
+        Index { fmt, nodes, raw: vec![], cost: 0 }
+    }
+
+    /// Count `n` more bytes against NAMES_MAX (deep names make many long implicit folders: refused, not stored).
+    fn spend(&mut self, n: usize) -> Result<(), String> {
+        self.cost = self.cost.saturating_add(n);
+        if self.cost > NAMES_MAX {
+            return Err(format!("more than {} MiB of names and entries", NAMES_MAX >> 20));
+        }
+        Ok(())
+    }
+
+    /// Record an entry that isn't a member (refused before it could be placed). Its name is kept as shown, cut to
+    /// NAME_BYTES.
+    fn refuse(&mut self, name: String, kind: &'static str, size: u64, why: String) -> Result<(), String> {
+        if self.raw.len() >= ENTRIES_MAX {
+            return Err(format!("more than {ENTRIES_MAX} entries"));
+        }
+        let name = cut(name);
+        self.spend(name.len() + NODE_COST)?;
+        self.raw.push(Raw { name, kind, size, refused: Some(why) });
+        Ok(())
     }
 
     /// Add an entry (name as found in the archive). A refused name is only recorded in `raw`.
@@ -108,40 +147,57 @@ impl Index {
         if self.raw.len() >= ENTRIES_MAX {
             return Err(format!("more than {ENTRIES_MAX} entries"));
         }
-        let mut raw = Raw { name: name.to_string(), kind: node.kind, size: node.size.unwrap_or(0),
-                            refused: node.refused.clone() };
-        if let Err(why) = self.place(name, node) {
-            raw.refused = Some(why);
+        let shown = cut(name.to_string());
+        self.spend(shown.len() + NODE_COST)?;
+        let mut raw = Raw { name: shown, kind: node.kind, size: node.size.unwrap_or(0), refused: node.refused.clone() };
+        match self.place(name, node)? {
+            Ok(()) => {}
+            Err(why) => raw.refused = Some(why),
         }
         self.raw.push(raw);
         Ok(())
     }
 
-    fn place(&mut self, name: &str, node: Node) -> Result<(), String> {
-        let path = inner_name(name)?;
+    /// Place an entry: the outer Err refuses the whole archive (over a budget), the inner one only this entry.
+    /// Every node's ancestors are folders already there (made implicitly when the archive doesn't list them), so
+    /// only the missing ones are looked for, from the parent up: no work per ancestor already known.
+    fn place(&mut self, name: &str, node: Node) -> Result<Result<(), String>, String> {
+        let path = match inner_name(name) {
+            Ok(p) => p,
+            Err(why) => return Ok(Err(why)),
+        };
         if path.is_empty() {
-            return if node.kind == "dir" { Ok(()) } else { Err("an empty name".into()) };
+            return Ok(if node.kind == "dir" { Ok(()) } else { Err("an empty name".into()) });
         }
-        // every ancestor is a folder (made implicitly when the archive doesn't list it)
-        let parts: Vec<&str> = path.split('/').collect();
-        for i in 1..parts.len() {
-            let anc = parts[..i].join("/");
-            match self.nodes.get(&anc) {
-                Some(n) if n.kind != "dir" => return Err(format!("below {anc}, which isn't a folder")),
-                Some(_) => {}
-                None => {
-                    self.nodes.insert(anc, dir_node(Err("not recorded in the archive".into())));
+        let cuts: Vec<usize> = path.match_indices('/').map(|(i, _)| i).collect();
+        let mut missing = cuts.len(); // the ancestors path[..cuts[k]] for k >= missing are absent
+        while missing > 0 {
+            match self.nodes.get(&path[..cuts[missing - 1]]) {
+                Some(n) if n.kind != "dir" => {
+                    return Ok(Err(format!("below {}, which isn't a folder", &path[..cuts[missing - 1]])))
                 }
+                Some(_) => break,
+                None => missing -= 1,
             }
         }
         match self.nodes.get(&path) {
-            Some(n) if n.kind == "dir" && node.kind != "dir" => Err("a folder of that name is in the archive".into()),
-            Some(n) if n.kind != "dir" && node.kind == "dir" => Err("a file of that name is in the archive".into()),
-            _ => {
-                self.nodes.insert(path, node); // a later entry of the same name replaces an earlier one (tar's rule)
-                Ok(())
+            Some(n) if n.kind == "dir" && node.kind != "dir" => {
+                return Ok(Err("a folder of that name is in the archive".into()))
             }
+            Some(n) if n.kind != "dir" && node.kind == "dir" => {
+                return Ok(Err("a file of that name is in the archive".into()))
+            }
+            _ => {}
         }
+        for &c in &cuts[missing..] {
+            self.spend(c + NODE_COST)?;
+            self.nodes.insert(path[..c].to_string(), dir_node(Err("not recorded in the archive".into())));
+        }
+        if !self.nodes.contains_key(&path) {
+            self.spend(path.len() + NODE_COST)?;
+        }
+        self.nodes.insert(path, node); // a later entry of the same name replaces an earlier one (tar's rule)
+        Ok(Ok(()))
     }
 
     /// The direct children of a folder, sorted by name.
@@ -318,7 +374,7 @@ fn pax(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     while i < data.len() {
         let sp = data[i..].iter().position(|&b| b == b' ').ok_or("a damaged pax header")? + i;
         let n: usize = std::str::from_utf8(&data[i..sp]).ok().and_then(|s| s.parse().ok()).ok_or("a damaged pax header")?;
-        if n == 0 || i + n > data.len() || data[i + n - 1] != b'\n' || sp + 1 >= i + n {
+        if n == 0 || n > data.len() - i || data[i + n - 1] != b'\n' || sp + 1 >= i + n {
             return Err("a damaged pax header".into());
         }
         let rec = &data[sp + 1..i + n - 1];
@@ -354,7 +410,7 @@ fn tar_scan(r: &mut dyn TarIn, len: Option<u64>, idx: &mut Index) -> Result<(), 
         let mut size = octal(&h[124..136])?;
         let data_off = r.pos();
         if matches!(typ, b'L' | b'K' | b'x' | b'g') {
-            meta_bytes += size;
+            meta_bytes = meta_bytes.saturating_add(size);
             if meta_bytes > HEADER_MAX {
                 return Err("more than 1 MiB of long-name or pax headers for one entry".into());
             }
@@ -409,16 +465,18 @@ fn tar_scan(r: &mut dyn TarIn, len: Option<u64>, idx: &mut Index) -> Result<(), 
             _ => "other",
         };
         let skip = if kind == "dir" || typ == b'1' || typ == b'2' { 0 } else { size };
-        if let Some(l) = len {
-            if data_off + skip > l {
-                return Err("the archive ends inside an entry (truncated)".into());
-            }
+        // sizes are untrusted (base-256 or pax: up to 2^64-1): never more than the archive can hold
+        let cap = len.unwrap_or(TGZ_MAX);
+        let blocks = skip.checked_add(511).map(|n| n / 512 * 512).filter(|&n| n <= cap)
+            .ok_or("an entry larger than the archive (damaged)")?;
+        if data_off.checked_add(skip).map_or(true, |end| end > cap) {
+            return Err("the archive ends inside an entry (truncated)".into());
         }
         let shown_name = shown(&name);
         let node = match utf8(&name) {
             Err(why) => {
-                idx.raw.push(Raw { name: shown_name, kind, size, refused: Some(why) });
-                r.skip((skip + 511) / 512 * 512)?;
+                idx.refuse(shown_name, kind, size, why)?;
+                r.skip(blocks)?;
                 continue;
             }
             Ok(_) => {
@@ -436,7 +494,7 @@ fn tar_scan(r: &mut dyn TarIn, len: Option<u64>, idx: &mut Index) -> Result<(), 
             }
         };
         idx.add(&shown_name, node)?;
-        r.skip((skip + 511) / 512 * 512)?;
+        r.skip(blocks)?;
     }
 }
 
@@ -450,6 +508,9 @@ fn u32le(b: &[u8], i: usize) -> u32 {
 }
 
 fn zip_index(src: &mut dyn Src, len: u64) -> Result<Index, String> {
+    if len < 22 {
+        return Err("no zip end record (damaged, or not a zip)".into());
+    }
     let tail_len = len.min(22 + 65535);
     let mut tail = vec![0u8; tail_len as usize];
     src.seek(SeekFrom::Start(len - tail_len)).map_err(|e| e.to_string())?;
@@ -521,7 +582,7 @@ fn zip_index(src: &mut dyn Src, len: u64) -> Result<Index, String> {
             j += 4 + n;
         }
         if utf8(name_b).is_err() {
-            idx.raw.push(Raw { name: shown_name, kind, size: usize, refused: Some("a name that isn't UTF-8".into()) });
+            idx.refuse(shown_name, kind, usize, "a name that isn't UTF-8".into())?;
             continue;
         }
         let refused = if is_dir {
@@ -654,5 +715,108 @@ pub fn open<S: Src>(idx: &Index, node: &Node, mut src: S) -> Result<Opened<S>, S
         }
         (Data::HardLink(_), _) => Err("a hard link (resolved by the caller)".into()),
         _ => Err("not a file".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A ustar header (checksum filled in).
+    fn hdr(name: &[u8], size: &[u8; 12], typ: u8) -> Vec<u8> {
+        let mut h = vec![0u8; 512];
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(size);
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[156] = typ;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    fn oct(n: usize) -> [u8; 12] {
+        let mut f = [0u8; 12];
+        f[..12].copy_from_slice(format!("{n:011o}\0").as_bytes());
+        f
+    }
+
+    /// A pax extended header (typ x) holding `recs`, padded.
+    fn pax_hdr(recs: &[u8]) -> Vec<u8> {
+        let mut v = hdr(b"pax", &oct(recs.len()), b'x');
+        v.extend_from_slice(recs);
+        v.resize(v.len() + (512 - recs.len() % 512) % 512, 0);
+        v
+    }
+
+    fn idx(data: Vec<u8>) -> Result<Index, String> {
+        index(&mut Cursor::new(data))
+    }
+
+    const MAX: [u8; 12] = [0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]; // base-256 2^64-1
+
+    #[test]
+    fn hostile_sizes_are_refused_never_a_panic() {
+        // a 4-byte zip (its end-record signature only)
+        assert!(idx(b"PK\x05\x06".to_vec()).unwrap_err().contains("no zip end record"));
+        // a file entry of 2^64-1 bytes
+        let mut t = hdr(b"a.txt", &MAX, b'0');
+        t.extend(vec![0u8; 1024]);
+        assert!(idx(t).is_err());
+        // global pax headers adding up past 2^64
+        let mut t = hdr(b"g1", &oct(1), b'g');
+        t.extend(vec![b'x'; 512]);
+        t.extend(hdr(b"g2", &MAX, b'g'));
+        t.extend(vec![0u8; 1024]);
+        assert!(idx(t).unwrap_err().contains("1 MiB"));
+        // a pax size of 2^64-1 for the next entry
+        let mut t = pax_hdr(b"30 size=18446744073709551615\n");
+        t.extend(hdr(b"a.txt", &oct(0), b'0'));
+        t.extend(vec![0u8; 1024]);
+        assert!(idx(t).is_err());
+        // a pax record whose length is usize::MAX
+        let mut t = pax_hdr(b"18446744073709551615 a=b\n");
+        t.extend(hdr(b"a.txt", &oct(0), b'0'));
+        t.extend(vec![0u8; 1024]);
+        assert!(idx(t).unwrap_err().contains("pax"));
+    }
+
+    #[test]
+    fn deep_names_are_bounded_by_the_name_budget() {
+        // entries NNNNNN/aaa…/aaa… (127 parts of 31 bytes, ~4 KB): each makes 127 implicit folders of ~2 KB on
+        // average, so ~150 such entries would hold over 32 MiB of names (the reviewer's 104 KB tar.gz: 1.2 GB)
+        let seg = vec!["a".repeat(31); 127].join("/");
+        let mut t = vec![];
+        for i in 0..400 {
+            let name = format!("{i:06}/{seg}");
+            let mut n = name.clone().into_bytes();
+            n.push(0);
+            t.extend(hdr(b"././@LongLink", &oct(n.len()), b'L'));
+            t.extend(&n);
+            t.resize(t.len() + (512 - n.len() % 512) % 512, 0);
+            t.extend(hdr(b"x", &oct(0), b'0'));
+        }
+        t.extend(vec![0u8; 1024]);
+        let e = idx(t).unwrap_err();
+        assert!(e.contains("MiB of names"), "{e}");
+    }
+
+    #[test]
+    fn ancestors_are_placed_once_and_checked() {
+        let mut t = vec![];
+        for n in [&b"d/e/f.txt"[..], b"d/e/g.txt", b"d/e/f.txt/x", b"d/h"] {
+            t.extend(hdr(n, &oct(0), b'0'));
+        }
+        t.extend(vec![0u8; 1024]);
+        let i = idx(t).unwrap();
+        let names: Vec<&str> = i.nodes.keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, ["", "d", "d/e", "d/e/f.txt", "d/e/g.txt", "d/h"]);
+        assert!(i.raw[2].refused.as_deref().unwrap().contains("isn't a folder"));
     }
 }

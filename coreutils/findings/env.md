@@ -86,3 +86,17 @@ test_write_needs_its_action).
 - Canonicalization is purely syntactic (no `=`, no NUL, not empty), no case folding; whether a variable is set is the
   operation's to say (`not_found`), so a refused name and an unset one are indistinguishable to a refused context.
 - Kind "file" for a variable (it has content) works with every consumer; kind "dir" for Env.
+
+## Review round (adversarial review, 2026-12-11)
+
+No cu-env code changed. The reviewer's PoC (`env.get` of `CU_SECRET_TOKEN` denied, `export` leaves it out, but
+`proc.exec({argv: ["printenv", "CU_SECRET_TOKEN"]})` prints it) is finding 2 above, still open for the same reason:
+cu-proc's children inherit cu-proc's environment, which the host gave it whole. What changed next door (proc.md,
+review round R5): cu-proc now refuses loader variables in `env` (`LD_*`, `BASH_ENV`, `PYTHONPATH`...) unless allowed
+by its `--allow-loader-env`, and resolves a bare program name on its own PATH, never on a PATH the program passes.
+So `export` → `proc.exec({env})` fails with `denied` when the context may read such a variable (e.g. a host whose
+own environment has `LD_LIBRARY_PATH`): filter the record first, or run cu-proc with the flag. The general rule
+stands and is now written in cu-proc's docs: a policy that lets a program pass `env` must police it key by key.
+`test_to_give_a_program_variables_the_program_passes_them` changed with it: it exports under a policy that lets the
+program read only `CU_T_*` (it failed under `auth.allow_all` on a host whose environment has `PYTHONPATH`), and now
+also checks that an exported `LD_PRELOAD` makes the exec `denied`.

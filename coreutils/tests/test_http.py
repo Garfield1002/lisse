@@ -427,8 +427,9 @@ class Policies(HttpCase):
 
 
 class Async(HttpCase):
-    @unittest.expectedFailure     # findings/http.md: a process provider's call blocks the event loop
     def test_timeout_bounds_a_slow_server(self):
+        # findings/http.md F3: a process provider's call blocked the event loop (fixed: exchanges run off the loop,
+        # and a timed-out call is cancelled)
         import asyncio
         m = self.rt.run(f'attempt(async.timeout(http.get({{of: {self.url("/slow")}}}), 0.5))')
         t = time.monotonic()
@@ -561,6 +562,239 @@ class Https(HttpCase):
 
     def test_head_of_endless_https_body(self):
         self.assertEqual(self.go(f'cu.head({self.url("/endless")}, 2)'), ["00000000 endless line"] * 2)
+
+
+def raw_server(handler, host="127.0.0.1", tls=None):
+    """A TCP server answering each connection with handler(conn) (raw bytes: answers no real server would send).
+    Returns (socket, port, hits): hits gets an item per connection accepted."""
+    s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, 0))
+    s.listen(16)
+    hits = []
+    sctx = None
+    if tls:
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(*tls)
+        sctx.set_alpn_protocols(["http/1.1"])
+
+    def one(c):
+        try:
+            if sctx:
+                c = sctx.wrap_socket(c, server_side=True)
+            c.recv(65536)
+            handler(c)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def loop():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            hits.append(1)
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return s, s.getsockname()[1], hits
+
+
+def endless_body(c):
+    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")      # (Range ignored) and no end
+    while True:
+        c.sendall(b"x" * 65536)
+
+
+def dripping_body(c):
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+    while True:
+        c.sendall(b"x")
+        time.sleep(0.2)               # 5 B/s: curl's --speed-limit 1 alone keeps it alive
+
+
+class Hostile(HttpCase):
+    """Servers that answer in ways meant to crash the provider or hold it (it answers one request at a time: a held
+    provider is held for every client). Each must end in a fault, soon, and leave the provider serving."""
+    provider_args = ["--timeout", "2"]
+
+    def serve(self, handler, **kw):
+        s, port, hits = raw_server(handler, **kw)
+        self.addCleanup(s.close)
+        return port, hits
+
+    def bounded(self, src, secs=10, policy="auth.allow_all"):
+        """src's outcome (a value or the Fault), failing if it takes longer than secs."""
+        res = {}
+
+        def run():
+            try:
+                res["v"] = self.go(src, policy)
+            except Exception as e:  # noqa: BLE001
+                res["v"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(secs)
+        if t.is_alive():
+            self.fail(f"still blocked after {secs}s: {src[:80]}")
+        return res["v"]
+
+    def raw_url(self, port, scheme="http"):
+        return f'ref("Url", {lisse_str(f"{scheme}://127.0.0.1:{port}/")})'
+
+    def still_serving(self):
+        self.assertEqual(self.go(f"cu.cat({self.url('/hello.txt')})").encode(), HELLO)
+
+    def test_a_status_line_cut_inside_a_character_is_a_fault_not_a_crash(self):
+        port, _ = self.serve(lambda c: c.sendall(("x" * 59 + "é rest\r\n\r\n").encode()))
+        for _ in range(2):
+            v = self.bounded(f"cu.cat({self.raw_url(port)})")
+            self.assertIsInstance(v, Fault)
+            self.assertEqual(v.code, "failed")
+            self.assertIn("not an HTTP answer", str(v))
+        self.assertIsNone(self.http.proc.poll())
+        self.still_serving()
+
+    def test_endless_interim_answers_share_one_head_budget(self):
+        def flood(c):
+            while True:
+                c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n" * 1000)
+        port, _ = self.serve(flood)
+        v = self.bounded(f"cu.cat({self.raw_url(port)})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("64 KiB", str(v))
+        self.still_serving()
+
+    def test_endless_trailers_are_refused(self):
+        def trailers(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n")
+            while True:
+                c.sendall(b"X-Trailer: v\r\n" * 1000)
+        port, _ = self.serve(trailers)
+        v = self.bounded(f"cu.cat({self.raw_url(port)})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("trailers", str(v))
+        self.still_serving()
+
+    def test_open_at_never_skips_past_skip_max(self):
+        port, _ = self.serve(endless_body)
+        v = self.bounded(f'http.open_at({{of: {self.raw_url(port)}, offset: 1000000000000}})')
+        self.assertIsInstance(v, Fault)
+        self.assertIn("--skip-max", str(v))
+        self.still_serving()
+
+
+class HostileCapped(HttpCase):
+    """--max-time bounds a whole exchange (a server sending a byte at a time passes every per-read --timeout);
+    --digest-max bounds digest."""
+    provider_args = ["--timeout", "2", "--max-time", "3", "--digest-max", "1000000"]
+    serve, bounded, raw_url, still_serving = Hostile.serve, Hostile.bounded, Hostile.raw_url, Hostile.still_serving
+
+    def test_a_dripping_head_is_bounded_by_max_time(self):
+        def drip(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\n")
+            while True:
+                c.sendall(b"X")
+                time.sleep(0.5)
+        port, _ = self.serve(drip)
+        t = time.monotonic()
+        v = self.bounded(f"cu.stat({self.raw_url(port)})")
+        self.assertIsInstance(v, Fault)
+        self.assertLess(time.monotonic() - t, 6)
+        self.still_serving()
+
+    def test_a_dripping_body_is_bounded_by_max_time(self):
+        port, _ = self.serve(dripping_body)
+        v = self.bounded(f"http.get({{of: {self.raw_url(port)}}})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("max-time", str(v))
+        self.still_serving()
+
+    def test_digest_is_capped_and_others_are_served_after(self):
+        port, _ = self.serve(endless_body)
+        v = self.bounded(f'http.digest({{of: {self.raw_url(port)}, algorithm: "sha256"}})')
+        self.assertIsInstance(v, Fault)
+        self.assertEqual(v.code, "too_large")
+        self.still_serving()
+
+
+class HostileHttps(HttpCase):
+    """The same over https://, through curl."""
+    serve, bounded, raw_url = Hostile.serve, Hostile.bounded, Hostile.raw_url
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="cu-https-")
+        self.addCleanup(shutil.rmtree, d)
+        self.tls = make_cert(d)
+        if self.tls is None or shutil.which("curl") is None:
+            self.skipTest("openssl or curl not available")
+        self.provider_args = ["--timeout", "2", "--cacert", self.tls[0]]
+        super().setUp()
+
+    def test_a_refused_head_then_a_big_body_does_not_hang(self):
+        """curl still sending a body after its head was refused: stopped, not waited for with its pipe full."""
+        def many(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\n" + b"".join(b"X-H%d: v\r\n" % i for i in range(250))
+                      + b"Content-Length: 4000000\r\n\r\n")
+            c.sendall(b"y" * 4000000)
+        port, _ = self.serve(many, tls=self.tls)
+        v = self.bounded(f"cu.cat({self.raw_url(port, 'https')})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("200 headers", str(v))
+        left = subprocess.run(["ps", "--ppid", str(self.http.proc.pid), "-o", "pid="],
+                              capture_output=True, text=True).stdout.split()
+        self.assertEqual(left, [], "curl was left behind")
+
+
+class HostileHttpsCapped(HostileHttps):
+    def setUp(self):
+        super().setUp()
+        self.http.close()
+        self.http.proc.stdout.close()
+        self.http = ProcessProvider([BIN, "--timeout", "2", "--max-time", "3", "--cacert", self.tls[0]],
+                                    stderr=self.errlog)
+        self.rt = lisse.Runtime(modules=lisse.DictLoader({"iface": lib("interfaces.lis"), "cu": lib("cu.lis")}))
+        self.rt.register(self.http)
+
+    def test_a_dripping_https_body_is_bounded_by_max_time(self):
+        port, _ = self.serve(dripping_body, tls=self.tls)
+        v = self.bounded(f"http.get({{of: {self.raw_url(port, 'https')}}})", secs=12)
+        self.assertIsInstance(v, Fault)
+        self.assertIn("max-time", str(v))
+
+
+def own_addresses():
+    """This machine's own non-loopback IPv4 addresses (from `ip`), or []."""
+    if shutil.which("ip") is None:
+        return []
+    out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True).stdout
+    addrs = [l.split()[3].split("/")[0] for l in out.splitlines() if len(l.split()) > 3]
+    return [a for a in addrs if not a.startswith("127.")]
+
+
+class OwnAddresses(HttpCase):
+    def test_every_own_address_is_loopback_whatever_its_class(self):
+        """A private (10/8, 192.168/16, 100.64/10...) address of this machine reaches its services as 127.0.0.1
+        does: a policy refusing loopback must refuse it (and its IPv4-mapped form), and nothing is sent there."""
+        addrs = own_addresses()
+        if not addrs:
+            self.skipTest("no non-loopback address on this machine")
+        pol = ('r => if all(r.resources, x => x.type == "Url" || (x.type == "Address" '
+               '&& !(starts_with(x.ref, "loopback/")))) then auth.allow else auth.deny')
+        for a in addrs:
+            s, port, hits = raw_server(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"),
+                                       host=a)
+            self.addCleanup(s.close)
+            for host in (a, f"[::ffff:{a}]"):
+                e = self.fault(f'cu.cat(ref("Url", {lisse_str(f"http://{host}:{port}/")}))', pol)
+                self.assertEqual(e.code, "denied", host)
+            self.assertEqual(hits, [], a)
+            # allowed, it is reached: what refused it was its class, not the address being unreachable
+            self.assertEqual(self.go(f'cu.cat(ref("Url", {lisse_str(f"http://{a}:{port}/")}))'), "hi")
 
 
 if __name__ == "__main__":

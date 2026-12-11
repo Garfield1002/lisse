@@ -717,13 +717,28 @@
     return new Bytes(data.slice(Math.min(s, data.length), Math.max(Math.min(e, data.length), Math.min(s, data.length))));
   }
 
-  // some(index) of needle's first occurrence at or after start, or none (Python's bytes.find)
+  /* some(index) of needle's first occurrence at or after start, or none (Python's bytes.find). Linear (KMP): a
+     native call isn't polled, so it must not do more than a pass over its arguments (a naive search is
+     len(b) * len(needle), seconds for a few hundred KB, out of reach of the embedder's poll). */
   function _p_find(b, needle, start) {
     const h = _bytes(b, "bytes.find").data, n = _bytes(needle, "bytes.find").data;
-    const s = _index(start, "bytes.find");
-    outer: for (let i = s; i + n.length <= h.length; i++) {
-      for (let j = 0; j < n.length; j++) if (h[i + j] !== n[j]) continue outer;
-      return new Tagged("some", i);
+    const s = _index(start, "bytes.find"), m = n.length;
+    if (s + m > h.length) return NONE;
+    if (m === 0) return new Tagged("some", s);
+    const border = new Int32Array(m);       // border[j]: the longest proper border of n[0..j]
+    for (let j = 1, k = 0; j < m; j++) {
+      while (k > 0 && n[j] !== n[k]) k = border[k - 1];
+      if (n[j] === n[k]) k++;
+      border[j] = k;
+    }
+    for (let i = s, k = 0; i < h.length; i++) {
+      if (k === 0) {                        // nothing matched yet: skip to the next first byte natively
+        i = h.indexOf(n[0], i);
+        if (i < 0) return NONE;
+      }
+      while (k > 0 && h[i] !== n[k]) k = border[k - 1];
+      if (h[i] === n[k]) k++;
+      if (k === m) return new Tagged("some", i - m + 1);
     }
     return NONE;
   }

@@ -388,6 +388,56 @@ class Walks(FsCase):
         self.assertIn(("File", self.pub + "/a.txt"), found)
 
 
+class ReviewRound(FsCase):
+    """Regressions from the adversarial review (findings/fs.md, review round)."""
+
+    def test_create_drops_setuid_and_setgid(self):
+        tool = os.path.join(self.pub, "tool")
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(tool, 0o6755)
+        self.go(f'do Extension {{ w <- fs.create({{of: {self.F("pub/tool")}}}); _ <- w.write("payload"); '
+                f'<- w.close() }}')
+        self.assertEqual(stat.S_IMODE(os.stat(tool).st_mode), 0o755)
+
+    def test_grep_in_a_folder_needs_tree_read_on_it(self):
+        # content.read under pub but on its salary file; tree.read nowhere: list is refused, so grep must be too
+        os.makedirs(os.path.join(self.pub, "hr"))
+        with open(os.path.join(self.pub, "hr", "salary-layoffs.txt"), "w") as f:
+            f.write("hi\n")
+        pol = (f'r => if r.action == "content.read" && all(r.resources, x => starts_with(x.ref, {lit(self.pub)}) '
+               f'&& !ends_with(x.ref, "layoffs.txt")) then auth.allow else auth.deny')
+        ctx = self.rt.create_context("reader", pol)
+        self.assertEqual(self.fault(f'fs.list({{of: {self.F("pub/hr")}}})', ctx).code, "denied")
+        f = self.fault(f'fs.grep({{of: {self.F("pub/hr")}, text: "nomatch"}})', ctx)
+        self.assertEqual(f.code, "denied")
+        self.assertNotIn("layoffs", f.message)
+        self.assertEqual(self.touched(), [])
+        self.assertEqual(self.go(f'fs.grep({{of: {self.F("pub/a.txt")}, text: "beta"}})', ctx)["matches"][0]["line"], 2)
+
+    def test_grep_keeps_a_line_bounded(self):
+        # a sparse file: a short text start (not binary), then 256 MiB with no newline
+        big = os.path.join(self.pub, "sparse.txt")
+        with open(big, "wb") as f:
+            f.write(b"x" * 9000 + b" beta\n" + b"y" * 9000)
+            f.truncate(256 << 20)
+        g = self.go(f'fs.grep({{of: {self.F("pub/sparse.txt")}, text: "beta"}})')
+        self.assertEqual([m["line"] for m in g["matches"]], [1])
+        self.assertIn("only their start searched", g["skipped"][0]["why"])
+        with open(f"/proc/{self.fs.proc.pid}/status") as f:
+            hwm = [int(l.split()[1]) for l in f if l.startswith("VmHWM")][0]
+        self.assertLess(hwm, 64 << 10, "kB at most")      # the old code held the whole line: over 256 MB
+
+    def test_search_reads_a_bounded_start_of_each_file(self):
+        with open(os.path.join(self.pub, "late.txt"), "w") as f:
+            f.write(("filler line\n" * 800_000) + "zebrafish\n")      # past the first 8 MiB
+        with open(os.path.join(self.pub, "early.txt"), "w") as f:
+            f.write("zebrafish\n")
+        refs = [r["ref"].ref for r in self.go('fs.search({query: "zebrafish"})')]
+        self.assertIn(os.path.join(self.pub, "early.txt"), refs)
+        self.assertNotIn(os.path.join(self.pub, "late.txt"), refs)
+
+
 class Cost(FsCase):
     """Native against generic (Lisse over the interfaces), on the same tree: printed, for findings/fs.md, and
     checked only loosely (the generic one gives the same answer)."""

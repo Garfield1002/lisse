@@ -7,8 +7,8 @@ Workstream: `coreutils/providers/http` (binary `cu-http`), tests `coreutils/test
 
 * Resource type **`Url`**: an http(s) URL in one canonical form (`url.rs`), refused rather than guessed (rules in F6).
 * Resource type **`Address`**: where a connection actually goes, `CLASS/IP:PORT`, CLASS one of `public`, `loopback`,
-  `private`, `linklocal` (`net.rs`; IPv6 forms of IPv4 addresses take the IPv4 address's class; a public address of
-  this machine is `loopback` when connecting). No operation targets it: the provider asks the host about it
+  `private`, `linklocal` (`net.rs`; IPv6 forms of IPv4 addresses take the IPv4 address's class; any address of this
+  machine, whatever its class, is `loopback` when connecting: see the review round). No operation targets it: the provider asks the host about it
   (`ctx.allows`) after the name lookup and before connecting (F2).
 * Operations, all targeting `of: Ref<Url>`:
 
@@ -25,12 +25,13 @@ Workstream: `coreutils/providers/http` (binary `cu-http`), tests `coreutils/test
   refused: both TE and CL, several different CLs, other transfer codings, folded headers, heads over 64 KiB).
   https:// runs `curl` as an argument array: `-q` (no .curlrc), `--proto =https`, `--max-redirs 0`, `--noproxy *`, an
   emptied environment (only PATH), `--globoff --path-as-is`, `--resolve host:port:ip` (pinned to the authorized
-  address), `--speed-limit 1 --speed-time T`, `--cacert` when the host gives one; stdout is streamed (`--include`,
+  address), `--speed-limit 1 --speed-time T`, `--max-time` (the exchange's deadline), `--cacert` when the host gives one; stdout is streamed (`--include`,
   head parsed by the same code), exit 18 is a cut body, exit 7 tries the next allowed address.
 * Every hop's URL and address is authorized before anything is sent to it; redirects (301/302/303/307/308, at most
   5) are followed only when the policy allows the URL they lead to.
 * Counts: 30 Python tests (26 pass, 4 `expectedFailure` documenting open Lisse gaps, F1/F3; they turn into
   "unexpected success" when fixed), 5 Rust unit tests (canonical forms, joins, address classes, sha256, dates).
+  Review round: +11 Python tests (41), +2 Rust unit tests (7).
   About 1450 lines of Rust (url 340, net 160, fetch 470, main 330, util 150).
 
 ## The question: generic consumers on a URL
@@ -103,7 +104,10 @@ that looks for `127.`; the canonicalizer refuses those numeric forms (F6), but i
 
 What I did (grovy's design, transposed): the provider resolves the name **inside the operation**, after the host
 allowed the URL, and asks `ctx.allows(action, Address "CLASS/IP:PORT")` for each address; it connects only to an
-allowed one, by that address (pinned; curl via `--resolve`). Tested: a policy that allows
+allowed one, by that address (pinned; curl via `--resolve`). The class is the address's own except that any
+address of this machine (a socket can be bound to it: public, but also private, CGNAT, ULA, or the IPv4-mapped form
+of one) is `loopback`: it reaches the services listening here, which is what a policy refusing loopback refuses
+(review round, R4). Tested: a policy that allows
 `http://localhost:PORT/` but only `public/` addresses gets `denied` and the server's log stays empty;
 `auth.ask` on addresses works inside an approved `sudo` (the callback is decided like a call).
 
@@ -139,22 +143,29 @@ What it cost / what Lisse lacks:
 6. DNS lookups (`ToSocketAddrs`) have no timeout in std; a hung resolver hangs the operation and, with F3, the whole
    provider. Open (grovy runs lookups on bounded threads; doable here, not done).
 
-### F3. A process provider's call blocks the event loop: `async.timeout` can't bound a slow server
+### F3. A process provider's call blocked the event loop: `async.timeout` couldn't bound a slow server
 
-**Status: open (Lisse host). Test: `Async.test_timeout_bounds_a_slow_server` (expectedFailure).**
+**Status: fixed in the Lisse host and protocol (2026-12-11); cu-http doesn't watch the cancel yet (below). Test:
+`Async.test_timeout_bounds_a_slow_server` (was expectedFailure, now passes); lisse `tests/test_providers.py`
+`Async` (a Python fixture provider, fails on the old code).**
 
-`async.timeout(http.get({of: slow}), 0.5)` under `execute_async`, with a server that answers after 3 s: returns the
-value after 3 s; no `timeout`. And `async.spawn(http.get(slow))` followed by `async.sleep(0.1)` takes 3 s: the
-spawned task froze the whole execution. Cause: `ProcessProvider._call` is a blocking pipe read on the event loop's
-thread (`lisse/sdk.py`), and the protocol has no cancel (PROTOCOL.md "Limits"). For a network provider this matters
-more than for files: the only bound is the provider's own `--timeout` (socket timeouts; curl `--connect-timeout` and
-`--speed-limit`), which the program can't set. Also, one request at a time per provider process: two downloads in
-`async.all` are serialized, and a slow body read blocks every other http operation.
+`async.timeout(http.get({of: slow}), 0.5)` under `execute_async`, with a server that answers after 3 s: returned the
+value after 3 s; no `timeout`. And `async.spawn(http.get(slow))` followed by `async.sleep(0.1)` took 3 s: the
+spawned task froze the whole execution. Cause: `ProcessProvider._call` was a blocking pipe read on the event loop's
+thread (`lisse/sdk.py`), and the protocol had no cancel.
 
-Fix (host side, precise): under `execute_async`, run `ProcessProvider` exchanges with `await asyncio.to_thread(...)`
-(the per-provider lock already serializes them); on cancellation, mark the connection out of step and kill/restart
-the process, or (better) add a `cancel` message to the protocol that the Rust SDK maps to dropping the stream /
-abandoning the handler. Workaround today: the administrator starts `cu-http --timeout S`.
+Fix: under `execute_async` a `ProcessProvider`'s exchanges (invocations, stream requests, the canonicalization of an
+invocation's targets) run on a worker thread per provider, in order; callbacks are answered by the policies on the
+event loop's thread. A task cancelled while it waits (a timeout, a race) sends the new protocol message
+`{"cancel": n}`; the answer is discarded, a stream it made released, a stream it read abandoned (PROTOCOL.md
+"Asynchronous executions and cancellation"). The timeout now returns at 0.5 s.
+
+What remains: cu-http's handlers don't look at `ctx.cancelled()` / `ctx.cancel_token()` (socket reads block up to
+`--timeout`), so after a timeout the provider still finishes the request (its answer thrown away) and later http
+requests wait behind it; past the host's `cancel_grace` (5 s by default) the host stops the process and every later
+http request fails (`failed`, "was stopped"). To do: check the token between reads (a short socket read timeout in a
+loop) and in curl's wait. And requests are still not multiplexed: two downloads in `async.all` are serialized, a slow
+body read holds every other http operation (bound it with `async.timeout`).
 
 ### F4. Streams couldn't fail: a cut body read as a complete one
 
@@ -255,3 +266,45 @@ stream, as the interface asks.
 * **The SDK helped**: `Out::Reader`/`Out::Writer` + `Sink` (added tonight) mapped one-to-one onto GET bodies and PUT
   uploads; `Json::tagged` for `Known`; the host's own checks (contracts, canonicalization before policy, uniform
   refusals, re-decided reads) meant the provider had no authorization code of its own beyond the two callbacks.
+
+## Review round (adversarial review, 2026-12-11)
+
+Each fixed with a regression test that fails on the old code (checked in a worktree of the previous commit):
+`Hostile`, `HostileCapped`, `HostileHttps`, `HostileHttpsCapped`, `OwnAddresses` in test_http.py (11 tests), and two
+Rust unit tests in fetch.rs. The `*Capped` tests use the new flags, so on the old binary they fail at its "unknown
+argument" refusal; their behaviour (and the uncapped tests') was checked with the reviewer's PoCs too.
+
+* **R1. A panic on a status line (HIGH).** `&l[..60]` on an answer's first line panicked when byte 60 fell inside a
+  character: the provider died, every later call failed. Fixed: `fetch::clip` cuts on a character boundary. Audit of
+  string slicing on untrusted data in the crate: the other slices are on bytes (`[u8]`), after an ASCII prefix
+  (`0x`), or at an ASCII `/` found in a canonical path (`url::join`, made total anyway). Test:
+  `test_a_status_line_cut_inside_a_character_is_a_fault_not_a_crash`.
+* **R2. One client held the provider for everyone (HIGH).** The provider answers one request at a time, and a
+  per-read `--timeout` never fires on a server that sends a byte a second. Fixed:
+  * `--max-time` (default 300 s): a deadline for the whole exchange, connection to last byte. Over http:// every
+    read goes through `Timed` (each socket read waits at most min(--timeout, time left)); `read_head` also checks it
+    before each line; over https:// curl gets `--max-time`. Streamed bodies and PUTs are under it too, so a download
+    slower than 5 minutes needs a larger value: the trade is deliberate (a deadline that only covers the head leaves
+    get/digest holding the provider for as long as a slow body lasts).
+  * the 64 KiB head budget is one budget for the exchange, shared by interim 1xx heads (an endless `100 Continue`
+    flood used to loop forever);
+  * chunked trailers are capped (64 KiB; were read and ignored without end);
+  * `digest` stops at `--digest-max` (1 GiB, `too_large`); `open_at` refuses to read and drop more than
+    `--skip-max` (16 MiB) when the server ignores Range (was: any offset, skipped in one blocking call).
+  What remains: a synchronous operation (get, digest, stat, open_at's skip) still holds every other client for up
+  to `--max-time`; F3's fix lets the program bound it (a timeout cancels the request), but cu-http doesn't watch the
+  cancel yet, so the provider stays held until the request ends. DNS lookups are still
+  unbounded (F2.6).
+* **R3. https hang on a refused head (HIGH).** When `read_head` refused curl's output (over 200 headers, then a big
+  body), `finish` waited for curl while curl waited on a full stdout pipe nobody read: forever. Fixed: the reader is
+  dropped and curl killed before the wait, unless curl itself ended its output (then its exit and message are the
+  news, e.g. exit 7 still tries the next address); curl's stderr is drained on a thread from the start (no deadlock
+  on it, 8 KiB kept). The test also checks no curl is left as the provider's child.
+* **R4. "Deny loopback" bypassed through this host's private addresses (MED).** Only *public* own addresses were
+  upgraded to loopback; `http://10.0.0.1:PORT/` (or 192.168.x, 100.64.x, an fd00::/8 address, or `[::ffff:10.0.0.1]`)
+  reached a server listening on 0.0.0.0 under a policy allowing every class but loopback. Fixed: `class_connect` asks
+  `is_own` for every non-loopback class, and `is_own` tests the IPv4 address of an IPv4-mapped one. The Address
+  canonicalizer stays pure (no upgrade): a policy reasoning on a canonical id the program wrote still sees the
+  address's own class, but the provider only ever asks about the class it computed when connecting. Not covered:
+  link-local own addresses need a scope id to bind or connect (the URL syntax refuses zones), so they can't be
+  reached either; an own address added after the check and before the connection (a race of milliseconds).

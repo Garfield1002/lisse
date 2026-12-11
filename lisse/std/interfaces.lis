@@ -9,9 +9,12 @@ let interface = (id, shape) => {id: id, shape: shape};
 // the fault contract at once, and each operation's arguments and result are checked when it is called, so a
 // provider that implements the interface with the wrong types fails there, naming the interface. (A provider's
 // operation takes one record, so its arity always fits: a missing field fails at the call, against its input.)
+// The world is open: a shape written as a record is checked as an open record, so an implementation with more
+// operations than the shape is accepted, the extra ones kept as they are (a shape given as a type value, such as
+// Record(...), is checked as written).
 let resolve = (i, ref) => match i {
-  {id, shape} => Extension.map(native.resolve({interface: i, ref: ref}), d =>
-    check(d, shape(ref.type), "interfaces.resolve: " + id + " for " + ref.type)),
+  {id, shape} => Extension.map(native.resolve({interface: i, ref: ref}), d => (let s = shape(ref.type);
+    check(d, if conforms(s, Map) then Record(s, {open: true}) else s, "interfaces.resolve: " + id + " for " + ref.type))),
   _ => native.resolve({interface: i, ref: ref})
 };
 

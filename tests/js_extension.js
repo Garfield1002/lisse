@@ -628,7 +628,8 @@ S.sdk_extras = async () => {
     outcome(() => w.ev("pure_bad")), show(w.ev("bytes_ops")), await w.aout("state_ops"),
     show(w.ev("bytes_more")), outcome(() => w.ev("bytes_bad_slice")),
     outcome(() => w.ev("bytes_bad_list")), outcome(() => w.ev("bytes_bad_find")), await w.aout("stream_fold"),
-    w.out("shape_ok"), w.out("shape_bad"), w.out("shape_missing"), outcome(() => w.ev("command_arity")),
+    w.out("shape_ok"), w.out("shape_bad"), w.out("shape_missing"), w.out("shape_extra"),
+    outcome(() => w.ev("command_arity")),
     outcome(() => w.ev("command_arity_bad"))];
 };
 

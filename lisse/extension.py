@@ -9,6 +9,7 @@ remove authority, and requests for elevation, which the host's `approve` hook gr
 """
 
 import asyncio
+import contextvars
 import inspect
 import itertools
 
@@ -435,6 +436,11 @@ class EffectContext:
     @property
     def cancelled(self):
         return self._exec.done
+
+
+# Whether the code running now belongs to an asynchronous execution (execute_async): an operation that would block
+# (a provider process's exchange) then returns an awaitable instead of blocking the event loop. Set by the runtime.
+ASYNC_EXECUTION = contextvars.ContextVar("lisse_async_execution", default=False)
 
 
 # ----------------------------------------------------------------------------------------------- executions

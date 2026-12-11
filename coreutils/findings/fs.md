@@ -188,3 +188,14 @@ replace a link (grovy's `if_absent=false` replaces it); `chmod` refuses setuid/s
 Not ported: grovy's protected folders (home, its own state: here the policy's job), mount-point detection for
 recursive remove (no recursive remove native: the generic `cu.rm` does it through Removable, with no atomicity and
 no mount awareness), watchable listings (O3), paging (`limit/after`).
+
+## Review round (adversarial review, 2026-12-11)
+
+Each fixed with a regression test (class `ReviewRound` in tests/test_fs.py) that fails on the old code (verified on a
+copy of HEAD with the new tests in).
+
+| what was found | fix | test |
+|---|---|---|
+| MED: `fs.grep` on a folder (action content.read) listed it without tree.read, and named refused files in `skipped`: with tree.read denied everywhere, grep still revealed `salary-2027-layoffs.txt` | grep on a folder also needs tree.read on it (else fault `denied`, before anything is listed), as du and find need it (their target's action). The rule, the same for du, find and grep: a refused entry is named in `skipped` only when its folder may be listed (the walk only lists folders the context may list), so `skipped` never shows a name `list` wouldn't | `test_grep_in_a_folder_needs_tree_read_on_it` |
+| MED/LOW: grep/search read each line whole (`read_until`, no cap): a sparse 1 GiB newline-free file held 1 GB | A line is kept up to 64 KiB, the rest read and dropped (a match past that is missed; said in `skipped`: "lines over 64 KiB: only their start searched"); `fs.search` reads at most the first 8 MiB of each file | `test_grep_keeps_a_line_bounded` (peak RSS < 64 MB on a 256 MiB sparse line), `test_search_reads_a_bounded_start_of_each_file` |
+| LOW: `fs.create` kept the replaced file's setuid/setgid bits (`mode & 0o7777`): new content inherited a setuid bit (chmod refuses to set one) | Mode masked with 0o1777 (sticky kept) | `test_create_drops_setuid_and_setgid` |

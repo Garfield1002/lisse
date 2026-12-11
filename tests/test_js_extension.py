@@ -170,6 +170,9 @@ SOURCES = {
                  'T => {get: Fn([], Extension<Int>)}), ref("File", "/public/a.md")); <- d.get() }',
     "shape_missing": 'interfaces.resolve(interfaces.interface("std.content:Readable", '
                      'T => {get: Fn([], Extension<Str>), put: Fn([], Extension<Null>)}), ref("File", "/public/a.md"))',
+    # the interface world is open: an implementation with more operations than the shape is accepted
+    "shape_extra": 'do Extension { d <- interfaces.resolve(interfaces.interface("std.content:Readable", T => {}), '
+                   'ref("File", "/public/a.md")); <- d.get() }',
     "command_arity": f'len([check(files.read @ {{of: {R}}}, Fn([], Any)), '
                      f'check(files.read, Fn<{{of: Ref<File>}}, Any>), '
                      f'check(files.write, Fn<{{of: Ref<File>, text: Str}}, Any>)])',
@@ -795,7 +798,7 @@ def scenarios():
                 show(w.ev("bytes_more")), outcome(lambda: w.ev("bytes_bad_slice")),
                 outcome(lambda: w.ev("bytes_bad_list")), outcome(lambda: w.ev("bytes_bad_find")),
                 w.aout("stream_fold"), w.out("shape_ok"), w.out("shape_bad"), w.out("shape_missing"),
-                outcome(lambda: w.ev("command_arity")), outcome(lambda: w.ev("command_arity_bad"))]
+                w.out("shape_extra"), outcome(lambda: w.ev("command_arity")), outcome(lambda: w.ev("command_arity_bad"))]
 
     @sc
     def review3_scopes():
@@ -1018,6 +1021,38 @@ class JavaScriptExtension(unittest.TestCase):
         for name in py:
             with self.subTest(scenario=name):
                 self.assertEqual(js[name], py[name])
+
+    def test_bytes_find_is_linear_and_matches_python(self):
+        # A native call isn't polled: a naive bytes.find (len(b) * len(needle)) took 14 s on this in one call, out
+        # of reach of the embedder's poll. Plus Python's results on small cases (borders, empty needle, start).
+        import random
+        rnd = random.Random(7)
+        cases = []
+        for _ in range(1500):
+            h = bytes(rnd.choice(b"aab") for _ in range(rnd.randint(0, 16)))
+            n = bytes(rnd.choice(b"ab") for _ in range(rnd.randint(0, 5)))
+            s = rnd.randint(0, 20)
+            cases.append([list(h), list(n), s, h.find(n, s)])
+        big = ('letrec dbl = (b, n) => if n == 0 then b else dbl(bytes.concat([b, b]), n - 1); '
+               'let h = dbl(bytes.from_text("a"), 18); '
+               'let nd = bytes.concat([dbl(bytes.from_text("a"), 17), bytes.from_text("b")]); '
+               '[bytes.find(h, nd, 0), bytes.find(bytes.concat([h, bytes.from_text("b")]), nd, 1)]')
+        js = r'''
+const L = require("./js/lisse.js"), rt = new L.Runtime();
+const { big, cases } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const at = r => r.tag === "some" ? r.value : -1;
+const found = cases.map(([h, n, s]) => at(rt.run(`bytes.find(bytes.from_list(${JSON.stringify(h)}), ` +
+  `bytes.from_list(${JSON.stringify(n)}), ${s})`)));
+const t = Date.now(), r = rt.run(big);
+console.log(JSON.stringify({ found, big: r.map(at), ms: Date.now() - t }));'''
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"big": big, "cases": cases}), capture_output=True,
+                           text=True, timeout=120, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr[-3000:])
+        out = json.loads(p.stdout)
+        self.assertEqual(out["found"], [c[3] for c in cases])
+        self.assertEqual(out["big"], [-1, 2 ** 17])
+        self.assertEqual([x.value if x.tag == "some" else -1 for x in lisse.Runtime().run(big)], out["big"])
+        self.assertLess(out["ms"], 2000)
 
 
 if __name__ == "__main__":
