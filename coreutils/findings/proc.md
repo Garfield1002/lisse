@@ -1,7 +1,7 @@
 # proc: findings
 
 Provider `cu-proc` (coreutils/providers/proc, namespace `proc`), modelled on grovy's taskmgr and exec plugins.
-Tests: coreutils/tests/test_proc.py (35 tests; 6 added by the review round below).
+Tests: coreutils/tests/test_proc.py (40 tests; 6 added by the review round below, 5 by "Jobs as runtime resources").
 
 Resource types:
 
@@ -9,8 +9,8 @@ Resource types:
 |---|---|---|
 | `Process` | `PID@START` (START: /proc start time in clock ticks); a bare `PID` is canonicalized to the process that has it now | Stat, Listable (children), Stoppable, Searchable (pgrep) |
 | `Processes` | `all` only | Listable (the table), Stat |
-| `Exec` | `OWNER/N`, OWNER = the principal that started it | Openable + Readable (its stdout), Writable (its stdin, with `pipe_stdin`), Listable (process while running, stderr, stdout), Stat (kind dir), Stoppable (SIGTERM to its group, also what it left there after exiting), Removable (only once ended and its group is empty) |
-| `Output` | `OWNER/N/stdout`, `OWNER/N/stderr` | Openable (follows until the program closes it), Readable, Stat (size so far), std.stream Seekable, Replayable, Retained |
+| `Exec` | `OWNER/N`, OWNER = the principal that started it; a **runtime** type (spec/composition.md §2: see "Jobs as runtime resources") | Openable + Readable (its stdout), Writable (its stdin, with `pipe_stdin`), Listable (process while running, stderr, stdout), Stat (kind dir), Stoppable (SIGTERM to its group, also what it left there after exiting), Removable (only once ended and its group is empty) |
+| `Output` | `{exec: Ref<Exec>, stream: "stdout" \| "stderr"}`, parent: its Exec (was `OWNER/N/stdout`) | Openable (follows until the program closes it), Readable, Stat (size so far), std.stream Seekable, Replayable, Retained |
 
 Other operations: `ps({})` (domain), `info`, `argv` (own action), `exec`, `status`, `wait`.
 
@@ -108,7 +108,7 @@ What it can't say:
   before the policy answers, but the resource is read. Any provider whose canonical identity comes from the
   resource's state has the same constraint.
 
-### 5. "Jobs this context started" isn't expressible. Worked around (cost: every policy carries an owner rule)
+### 5. "Jobs this context started" isn't expressible. Resolved by runtime resources (see "Jobs as runtime resources"); history kept
 
 grovy's exec records who started a job and shows it to them. In Lisse a canonicalizer receives no principal (protocol
 `canonicalize` has only type and id), nothing marks a resource as created by a context, and a Ref is forgeable data.
@@ -231,3 +231,41 @@ old code (checked in a worktree of the previous commit).
   with an environment the administrator lists. (Later: lsh does give cu-proc only `SAFE_ENV`, and cu-proc, like every
   provider, makes itself not dumpable at start so a program can't read its `/proc/PID/environ`; the programs it
   runs are dumpable again. env.md "Final review".)
+
+## Jobs as runtime resources (2026-12-12, spec/composition.md §2)
+
+Resolves 5. `Exec` is declared `ResourceType::new("Exec").runtime(release)`: the host records a job the first time
+cu-proc returns it (exec's result), owned by the deciding context, lifetime "execution"; every later use (a target,
+the Exec nested in an Output's id, `allows`) by a context without access, or after its lifetime, is refused like an
+invalid reference ("no such Exec here", worded as a denial). At the end of its lifetime the host sends `release`:
+cu-proc sends SIGTERM to the job's process group (as `exec_stop`), forgets the job and its outputs (an open reader
+then reads "removed"), and, off the serving thread, SIGKILLs what of the group remains after 2 s (the leader is
+reaped by its waiter thread, what it left by the reaper). `handle.promote(e.exec)` keeps it until `ctx.close()`;
+`handle.share`/`unshare`/`transfer`/`release` work as for any handle.
+
+`Output` ids are structured, `{exec: Ref<Exec>, stream}`, parent the Exec: no rule of their own, the host's nested-id
+check alone makes an output unusable wherever its job is (a forged `ref("Output", {exec: ref("Exec", "alice/1"),
+stream: "stdout"})` is refused to bob until alice shares the job). Process and Processes stay ordinary.
+
+What changed for programs: a job no longer survives the execution that started it unless promoted (one execution
+per line in lsh: see below); `proc.status` of an unknown or released job is `denied`, no longer `not_found`; the
+owner rule in policies (`starts_with(x.ref, r.principal + "/")`) is defense in depth now, and must read an Output's
+job as `x.ref.exec.ref`. The id grammar `OWNER/N` and the per-owner counters are kept: they don't conflict (cu-proc
+never checked the principal on use; after `handle.transfer` the id still names the starter, which only an owner
+rule in a policy would notice). Jobs are now held in an `Arc<Mutex<..>>` (the SDK runs `release` where requests run,
+but asks it to be `Send + Sync`); `wait` no longer holds the table while it waits.
+
+Tests (class `Lifetimes`): released at the end of its execution (process gone, `release` in the provider's log, a
+later `proc.status` and `cu.cat` of its output denied, its number never reused); promoted: outlives the execution,
+`handle.info` lifetime "context", `ctx.close()` releases it, another context of the same principal can't use it;
+another principal can't use it nor its Outputs (status, out_tail, stat, stop) until shared, and again after unshare;
+only the owner releases; transfer; a job ignoring SIGTERM is killed after the grace. Existing tests that used a job
+across executions promote it explicitly.
+
+lsh runs one execution per line, so `j <- proc.exec(...)` then `proc.status({of: j.exec})` on the next line is
+refused now. Not changed (no auto-promotion). Options: write `j <- do Extension { j <- proc.exec({...});
+_ <- handle.promote(j.exec); <- Extension.pure(j) }` (works today, verbose); a named helper in lib/cu.lis (`cu.spawn(argv)`: exec then
+promote, explicit by its name); an lsh command `:keep NAME` promoting the runtime references a bound value holds.
+Also: lsh's `:policy` makes a new context without closing the old one, so jobs promoted in the old context become
+unreachable and are released only when cu-proc ends: it should close (or transfer from) the old context.
+

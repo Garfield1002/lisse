@@ -63,16 +63,23 @@
   ValueError.prototype.name = "ValueError";
 
   class Fault extends Error {
-    /* A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message}). */
-    constructor(code, message) {
+    /* A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message}). origin is
+     * "program" for a fault a program raised with fail() (spec/composition.md §7.1), null for host and language
+     * faults: attempt() then gives err({code, message, origin: "program"}). */
+    constructor(code, message, origin = null) {
       super();
       this.code = code;
       this.message = message;
+      this.origin = origin === undefined ? null : origin;
     }
 
     get fatal() { return FATAL.has(this.code); }
 
-    as_record() { return new Map([["code", this.code], ["message", this.message]]); }
+    as_record() {
+      const r = new Map([["code", this.code], ["message", this.message]]);
+      if (this.origin !== null && this.origin !== undefined) r.set("origin", this.origin);
+      return r;
+    }
 
     toString() { return this.code + ": " + this.message; }
   }
@@ -247,7 +254,7 @@
 
   // ----------------------------------------------------------------------------------------------------- equality
 
-  const NO_EQUALITY = ["function", "extension"];
+  const NO_EQUALITY = ["function", "extension", "digest"];   // digest: an intrinsic state (intrinsics.js)
   const SHARED = ["list", "record", "tagged", "type", "branded"];
 
   function equal(a, b) {
@@ -3952,6 +3959,24 @@
     return new Tagged("ok", v);
   });
 
+  const RESERVED = new Set(["denied"]);   // with values.FATAL: codes only the host and the interpreter raise
+
+  native("fail", "error")(function b_fail(error) {
+    /* fail({code, message?}): raise a catchable fault with that code, marked origin "program" (attempt gives
+     * err({code, message, origin: "program"})). The host's reserved codes (denied, the fatal ones) are the fault
+     * arg. Other fields (an origin caught by attempt) are ignored. spec/composition.md §7.1. */
+    if (!(error instanceof Map))
+      throw new Fault("type", `fail: expected a record {code: Str, message?: Str}, got ${describe(error)}`);
+    const code = error.has("code") ? error.get("code") : undefined;
+    const message = error.has("message") ? error.get("message") : "";
+    if (typeof code !== "string")
+      throw new Fault("type", `fail: the code is a Str, got ${code === undefined ? "none" : describe(code)}`);
+    if (typeof message !== "string") throw new Fault("type", `fail: the message is a Str, got ${describe(message)}`);
+    if (!code) throw new Fault("arg", "fail: the code is a non-empty Str");
+    if (RESERVED.has(code) || L.values.FATAL.has(code)) throw new Fault("arg", `fail: ${quote(code)} is reserved for the host`);
+    throw new Fault(code, message, "program");
+  });
+
   // ----------------------------------------------------------------------------------- computational dictionaries
 
   const TAG_CONTEXT = new Map([["some", "Option"], ["none", "Option"], ["ok", "Result"], ["err", "Result"],
@@ -4886,14 +4911,25 @@
   /* The part of the execution context a computation itself changes: restrictions (policies pushed by restrict,
      innermost last) and elevation scopes (pushed by approved sudos). Immutable: restrict and sudo make new ones. */
   class State {
-    constructor(restrictions = [], scopes = []) {
+    /* authority: the context deciding (null: the execution's); frames: the provenance, outermost first (objects
+       {provider, operation, principal} and, for composites, a token); mode: "context" | "delegated" | "provider"
+       (spec/composition.md §4) */
+    constructor(restrictions = [], scopes = [], authority = null, frames = [], mode = "context") {
       this.restrictions = Object.freeze(Array.from(restrictions));
       this.scopes = Object.freeze(Array.from(scopes));
+      this.authority = authority === undefined ? null : authority;
+      this.frames = Object.freeze(Array.from(frames));
+      this.mode = mode;
     }
 
-    restrict(policy) { return new State(this.restrictions.concat([policy]), this.scopes); }
+    restrict(policy, mode = null) {
+      return new State(this.restrictions.concat([policy]), this.scopes, this.authority, this.frames, mode || this.mode);
+    }
 
-    elevate(scope) { return new State(this.restrictions, this.scopes.concat([scope])); }
+    elevate(scope) { return new State(this.restrictions, this.scopes.concat([scope]), this.authority, this.frames, this.mode); }
+
+    /* The same authority, one invocation deeper in the provenance. */
+    enter(frame) { return new State(this.restrictions, this.scopes, this.authority, this.frames.concat([frame]), this.mode); }
 
     /* True when an approved elevation scope encloses this point and hasn't ended. */
     elevated() { return this.scopes.some(sc => sc.active); }
@@ -5041,7 +5077,7 @@
         n += 1;
         if (poll !== null && poll !== undefined && n % POLL_EVERY === 0) poll();
         if (x instanceof RefValue) {
-          vals.push(new RefValue(x.type, x.ref));
+          vals.push(new RefValue(x.type, L.refs.to_host(x.ref)));
           continue;
         }
         const kids = _parts(x);
@@ -5346,9 +5382,9 @@
   }
 
   function _ref_from(type_, ref, where) {
-    if (typeof type_ !== "string" || !type_ || typeof ref !== "string")
-      throw new Fault("contract", `${where}: a reference from the host is {type: non-empty Str, ref: Str}`);
-    return new L.host.RefValue(well_formed(type_), well_formed(ref));
+    if (typeof type_ !== "string" || !type_)
+      throw new Fault("contract", `${where}: a reference from the host is {type: non-empty Str, ref: reference data}`);
+    return new L.host.RefValue(well_formed(type_), L.refs.from_host(ref, where));
   }
 
   function _same(a, b) {
@@ -5499,7 +5535,7 @@
         throw new Fault("unencodable", `the type constructor ${x.name} can't be encoded`);
       }
       const k = x !== undefined && x !== null && typeof x === "object" ? x.KIND : undefined;
-      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", well_formed(x.ref)], ["type", well_formed(x.type)]])]]);
+      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", L.refs.encode(x.ref)], ["type", well_formed(x.type)]])]]);
       if (k === "function" && typeof x.field_types === "function") return obj([["$command", x.name]]);
       return NOPARTS;
     }
@@ -6037,7 +6073,7 @@
       this.only(x, ["$ref"], "$ref");
       _need(_plain_json(v) && _same_keys(v, ["type", "ref"]), "$ref has a type and a ref");
       _need(_str(rec_get(v, "type"), "a reference's type") !== "", "a reference's type is a non-empty string");
-      vals.push(new L.host.RefValue(rec_get(v, "type"), _str(rec_get(v, "ref"), "a reference")));
+      vals.push(new L.host.RefValue(rec_get(v, "type"), L.refs.decode(rec_get(v, "ref"), msg => _need(false, msg))));
     }
 
     m_partial(x, v, vals, work) {
@@ -6508,15 +6544,14 @@
 
     equal_parts(other) { return [[this.type, other.type], [this.ref, other.ref]]; }
 
-    toString() { return `ref(${JSON.stringify(this.type)}, ${JSON.stringify(this.ref)})`; }
+    toString() { return L.refs.text(this); }
   }
   RefValue.prototype.KIND = "ref";
   RefValue.prototype.DESCRIBE = "Ref";
 
   function _ref(type, ref) {
-    if (typeof type !== "string" || !type || typeof ref !== "string")
-      throw new Fault("type", "ref(type, id): the resource type is a non-empty Str and the id a Str");
-    return new RefValue(type, ref);
+    if (typeof type !== "string" || !type) throw new Fault("type", "ref(type, id): the resource type is a non-empty Str");
+    return new RefValue(type, L.refs.check_id(ref));
   }
 
   const REF = new Native("ref", [["type", true], ["ref", true]], _ref, false);
@@ -6802,6 +6837,176 @@
   L.host = { KEYWORDS, HostCall, Host, _own, allow_all, _check_name, read_type, RefValue, _ref, REF, ref_ctor,
     fnmatchcase, _py_str, MockHost, _Traced, fixture_host };
 })();
+// ---- js/lisse/refs.js
+/* Reference ids (spec/composition.md §1.1): a reference's id is a *reference datum*: a Str, Num, Bool, Null, Bytes,
+ * a List or record of reference data, or another reference. One module so every boundary (Lisse values, host data,
+ * the value envelope, show) reads and writes ids the same way. Port of lisse/refs.py.
+ *
+ * In JavaScript an id is a Lisse value: records are Maps (keys in code-point order), lists Arrays, Bytes the Bytes
+ * class, references RefValues. Host data may also give plain objects and Uint8Arrays (read by from_host).
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, describe, well_formed, norm, cp_compare, json_str, numstr } = L.values;
+
+  const ID_DEPTH = 64;      // how deep a reference id may nest (records, lists and references inside it)
+
+  const Bytes_ = () => L.extension.Bytes;
+  const Ref_ = () => L.host.RefValue;
+  const is_plain = x => L.values.is_plain_object(x);
+
+  function sorted(keys) { return Array.from(keys).sort(cp_compare); }
+
+  /* A Lisse value as a reference id: a fresh copy (ids are immutable data), or the fault `type`. */
+  function check_id(x, what = "ref(type, id)", depth = 0) {
+    if (depth > ID_DEPTH) throw new Fault("type", `${what}: a reference id nests more than ${ID_DEPTH} levels`);
+    if (x === null || typeof x === "boolean" || typeof x === "string") return x;
+    if (typeof x === "number") return norm(x);
+    if (Array.isArray(x)) return x.map(y => check_id(y, what, depth + 1));
+    if (x instanceof Map) {
+      const out = new Map();
+      for (const k of sorted(x.keys())) out.set(k, check_id(x.get(k), what, depth + 1));
+      return out;
+    }
+    const Bytes = Bytes_(), RefValue = Ref_();
+    if (x instanceof Bytes) return x;
+    if (x instanceof RefValue) return new RefValue(x.type, check_id(x.ref, what, depth + 1));
+    throw new Fault("type", `${what}: an id is reference data (Str, Num, Bool, Null, Bytes, a List or record of them, ` +
+      `or a Ref), got ${describe(x)}`);
+  }
+
+  /* Host data (a handler's, a canonicalizer's) as a reference id: Uint8Arrays become Bytes, RefValues stay references
+     (their ids read the same way), plain objects are records. Anything else is the host's fault (contract). */
+  function from_host(x, where, depth = 0) {
+    if (depth > ID_DEPTH) throw new Fault("contract", `${where}: a reference id nests more than ${ID_DEPTH} levels`);
+    if (x === null || typeof x === "boolean") return x;
+    if (typeof x === "string") return well_formed(x);
+    if (typeof x === "number") {
+      try {
+        return norm(x);
+      } catch (e) {
+        throw new Fault("contract", `${where}: a reference id holds a number Lisse can't represent`);
+      }
+    }
+    if (Array.isArray(x)) return x.map(y => from_host(y, where, depth + 1));
+    const Bytes = Bytes_(), RefValue = Ref_();
+    if (x instanceof Map || is_plain(x)) {
+      const keys = x instanceof Map ? Array.from(x.keys()) : Object.keys(x);
+      const out = new Map();
+      for (const k of keys) {
+        if (typeof k !== "string") throw new Fault("contract", `${where}: a reference id's record keys are strings`);
+        out.set(well_formed(k), from_host(x instanceof Map ? x.get(k) : x[k], where, depth + 1));
+      }
+      return new Map(sorted(out.keys()).map(k => [k, out.get(k)]));
+    }
+    if (x instanceof Uint8Array) return new Bytes(x);
+    if (x instanceof Bytes) return x;
+    if (x instanceof RefValue) {
+      if (typeof x.type !== "string" || !x.type)
+        throw new Fault("contract", `${where}: a nested reference's type is a non-empty Str`);
+      return new RefValue(well_formed(x.type), from_host(x.ref, where, depth + 1));
+    }
+    throw new Fault("contract", `${where}: a reference id is reference data, got a JavaScript ` +
+      `${x === undefined ? "undefined" : (x && x.constructor && x.constructor.name) || typeof x}`);
+  }
+
+  /* A copy of an id for host code (records and lists rebuilt; Bytes as Bytes, references as RefValues). */
+  function to_host(x) {
+    if (Array.isArray(x)) return x.map(to_host);
+    if (x instanceof Map) return new Map(Array.from(x, ([k, v]) => [k, to_host(v)]));
+    const RefValue = Ref_();
+    if (x instanceof RefValue) return new RefValue(x.type, to_host(x.ref));
+    return x;
+  }
+
+  /* A string equal for equal ids (for caches and handle tables). */
+  function key(x) {
+    if (Array.isArray(x)) return "L[" + x.map(key).join(",") + "]";
+    if (x instanceof Map) return "R{" + sorted(x.keys()).map(k => json_str(k) + ":" + key(x.get(k))).join(",") + "}";
+    if (typeof x === "boolean") return x ? "T" : "F";
+    if (typeof x === "number") return "N" + numstr(norm(x));
+    if (typeof x === "string") return "S" + json_str(x);
+    const Bytes = Bytes_(), RefValue = Ref_();
+    if (x instanceof Bytes) return "b" + Array.from(x.data, b => b.toString(16).padStart(2, "0")).join("");
+    if (x instanceof RefValue) return "ref(" + json_str(x.type) + "," + key(x.ref) + ")";
+    return "0";
+  }
+
+  /* The references inside an id (depth first, outermost first). */
+  function nested(x, out = []) {
+    if (Array.isArray(x)) for (const y of x) nested(y, out);
+    else if (x instanceof Map) for (const k of sorted(x.keys())) nested(x.get(k), out);
+    else if (x instanceof Ref_()) out.push(x);
+    return out;
+  }
+
+  /* The id with each reference r directly inside it (not inside another reference) replaced by f(r). */
+  function replace_nested(x, f) {
+    if (Array.isArray(x)) return x.map(y => replace_nested(y, f));
+    if (x instanceof Map) return new Map(Array.from(x, ([k, v]) => [k, replace_nested(v, f)]));
+    if (x instanceof Ref_()) return f(x);
+    return x;
+  }
+
+  // ------------------------------------------------------------------------------------------- the value envelope
+
+  /* An id in the value format (spec/values.md): strings, numbers, booleans and null as themselves, lists as lists,
+     records always as {"$record": {...}} (never read as a marker), references as {"$ref": ...}. Bytes have no value
+     encoding (unencodable). JSON objects are Maps (as encoding.js writes them). */
+  function encode(x) {
+    if (x === null || typeof x === "boolean" || typeof x === "number") return x;
+    if (typeof x === "string") return well_formed(x);
+    if (Array.isArray(x)) return x.map(encode);
+    if (x instanceof Map) {
+      const inner = new Map();
+      for (const k of sorted(x.keys())) inner.set(k, encode(x.get(k)));
+      return new Map([["$record", inner]]);
+    }
+    if (x instanceof Ref_())
+      return new Map([["$ref", new Map([["ref", encode(x.ref)], ["type", well_formed(x.type)]])]]);
+    throw new Fault("unencodable", "a reference whose id holds Bytes can't be encoded (it can cross the provider protocol)");
+  }
+
+  /* encode's inverse (JSON objects as Maps or plain objects); bad(message) throws the decoder's fault. */
+  function decode(j, bad, depth = 0) {
+    const { is_rec, rec_keys, rec_get } = L.plans.H;
+    if (depth > ID_DEPTH) bad("a reference id nests too deeply");
+    if (j === null || typeof j === "boolean" || typeof j === "string") return j;
+    if (typeof j === "number") return norm(j);
+    if (Array.isArray(j)) return j.map(y => decode(y, bad, depth + 1));
+    if (is_rec(j)) {
+      const ks = rec_keys(j);
+      if (ks.length === 1 && ks[0] === "$record" && is_rec(rec_get(j, "$record"))) {
+        const r = rec_get(j, "$record");
+        const out = new Map();
+        for (const k of sorted(rec_keys(r))) out.set(k, decode(rec_get(r, k), bad, depth + 1));
+        return out;
+      }
+      if (ks.length === 1 && ks[0] === "$ref" && is_rec(rec_get(j, "$ref"))) {
+        const v = rec_get(j, "$ref");
+        const vk = sorted(rec_keys(v));
+        if (vk.length === 2 && vk[0] === "ref" && vk[1] === "type" && typeof rec_get(v, "type") === "string" &&
+          rec_get(v, "type"))
+          return new (Ref_())(rec_get(v, "type"), decode(rec_get(v, "ref"), bad, depth + 1));
+      }
+    }
+    bad("a reference id is reference data");
+  }
+
+  /* An id as Lisse source text (show). */
+  function text(x) {
+    if (typeof x === "string" || x === null || typeof x === "boolean" || typeof x === "number") return (typeof L.show === "function" ? L.show : L.show.show)(x);
+    if (Array.isArray(x)) return "[" + x.map(text).join(", ") + "]";
+    if (x instanceof Map) return "{" + sorted(x.keys()).map(k => `${json_str(k)}: ${text(x.get(k))}`).join(", ") + "}";
+    const Bytes = Bytes_(), RefValue = Ref_();
+    if (x instanceof Bytes) return `<bytes ${x.data.length}>`;
+    if (x instanceof RefValue) return `ref(${json_str(x.type)}, ${text(x.ref)})`;
+    return `<${describe(x)}>`;
+  }
+
+  L.refs = { ID_DEPTH, check_id, from_host, to_host, key, nested, replace_nested, encode, decode, text };
+})();
 // ---- js/lisse/extension.js
 /* The extension standard library's trusted side (spec/extension.md): execution contexts and policies, providers and
  * their operations (the JavaScript SDK), interface registration, live handles (promises, watches, streams) and the
@@ -6857,7 +7062,17 @@
       this._runtime = runtime;
       this.principal = principal;
       this.approve = approve === undefined ? null : approve;
+      this.closed = false;
+      this.grant = null;        // [provider id, operation] for a provider's authority (runtime.grant)
       this.set_policy(policy);
+    }
+
+    /* End the context (administrative): its context-lifetime handles are released, later executions refused. */
+    close() {
+      if (!this.closed) {
+        this.closed = true;
+        this._runtime._close_context(this);
+      }
     }
 
     set_policy(policy) {
@@ -6990,6 +7205,15 @@
       this.cell = cell;
       this.auth = auth;
       this.closed = false;
+    }
+
+    release() {
+      const f = this.cell.on_release;
+      if (typeof f === "function") {
+        try {
+          f();
+        } catch (e) { /* released anyway */ }
+      }
     }
   }
   Watch.prototype.DESCRIBE = "Watch";
@@ -7200,6 +7424,7 @@
       this.resource_types = new Map();   // name -> {canonicalize, interfaces}
       this.implementations = [];         // [resource_type, interface_id, Map {op: local name}]
       this.composites = new Map();       // name -> a Lisse function's source text (or its canonical AST)
+      this.conversions = [];             // {to: type, source: interface id or type}
     }
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the
@@ -7233,11 +7458,27 @@
       return handler;
     }
 
-    /* A resource type this provider defines. canonicalize(id) -> the canonical id (throw to refuse it): what
-       policies see and handlers receive, so `a/../b` and `b` can't be told apart by mistake. */
-    resource_type(name, { canonicalize = null, interfaces = [] } = {}) {
+    /* A resource type this provider defines (spec/composition.md §1-§2). canonicalize(id) -> the canonical id
+       (throw to refuse it): what policies see and handlers receive, so `a/../b` and `b` can't be told apart by
+       mistake; ids may be structured (their nested references arrive canonical). parent(canonical id) -> a
+       RefValue or null: the location containing it (pure and cheap, like canonicalize). runtime: true: references
+       of this type exist only while the host's handle table has them (made by this provider's results);
+       release(id) is called when one's lifetime ends. identity: "location" | "object" | "content". */
+    resource_type(name, { canonicalize = null, interfaces = [], parent = null, runtime = false, release = null,
+      identity = "location" } = {}) {
       if (typeof name !== "string" || !name) throw new TypeError("a resource type is a non-empty string");
-      this.resource_types.set(name, { canonicalize, interfaces: Array.from(interfaces) });
+      if (!["location", "object", "content"].includes(identity))
+        throw new RangeError("identity is 'location', 'object' or 'content'");
+      this.resource_types.set(name, { canonicalize, interfaces: Array.from(interfaces), parent, runtime: !!runtime,
+        release, identity });
+    }
+
+    /* Declare that any reference whose type is (or implements the interface) `source` converts to a reference of
+       this provider's type `to`: ref(to, {of: r}) (spec/composition.md §1.5). */
+    conversion(to, source) {
+      if (typeof to !== "string" || !to || typeof source !== "string" || !source)
+        throw new TypeError("conversion(to, source): a resource type and an interface id (or a type)");
+      this.conversions.push({ to, source });
     }
 
     /* Register an implementation of interface (its stable id, "std.content:Readable") for resource_type, which may
@@ -7255,37 +7496,95 @@
   }
 
   /* What a handler receives (trusted, from the runtime, never from the caller): the principal, the operation,
-     `allows(action, ref)` for a domain operation to restrict itself to the authorized domain, and `cancelled`. */
+     `allows(action, ref)` for a domain operation to restrict itself (and for secondary accesses, with `via`),
+     `cancelled`, and the composition API (spec/composition.md §3): `invoke`, `resolve`, `call`, `discover`,
+     `convert`, host streams (`read`, `write`, `close`, `abort`, `pipe`) and watches (`snapshot`, `next`).
+
+     Every call is an invocation of the same execution, decided by the host under `authority`: "caller" (default:
+     the running invocation's own authority), "provider" (the administrator's grant for this operation only:
+     runtime.grant) or {restrict: {actions: [glob], resources: [Ref], under: [Ref]}} (the caller's authority and
+     that grant). Under execute_async any of them may give a Promise (an asynchronous handler awaits it). Arguments
+     are a Map or a plain object; results are Lisse values (records as Maps), a live stream as its StreamHandle. */
   class EffectContext {
     constructor(runtime, execution, op, state) {
       this._rt = runtime;
       this._exec = execution;
       this._op = op;
       this._state = state;
-      this.principal = execution.context instanceof Context ? execution.context.principal : null;
+      const ctx = state !== null && state !== undefined && state.authority !== null ? state.authority : execution.context;
+      this.principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
       this.operation = op.name;
     }
 
-    /* Would the current context allow `action` on resource `ref` (a RefValue or [type, id])? A reference to a
+    // authorization -----------------------------------------------------------------------------------------------
+
+    /* Would the current authority allow `action` on resource `ref` (a RefValue or [type, id])? A reference to a
        resource type of another provider is canonicalized first (anything that can't be validated is refused); a
-       provider's own references are taken as it gives them. */
-    allows(action, ref, args = null) {
-      const RefValue = L.host.RefValue;
-      if (!(ref instanceof RefValue)) ref = new RefValue(ref[0], ref[1]);
-      const rtypes = this._rt.rtypes;
-      try {
-        const own = rtypes.has(ref.type) && rtypes.get(ref.type)[0] === this._op.provider;
-        ref = own ? ref : this._rt._canonical(ref);
-        if (own && !rtypes.has(ref.type)) return false;
-      } catch (f) {
-        if (f instanceof Fault) return false;
-        throw f;
-      }
-      const d = this._rt._decide(this._exec, this._state, this._op, args !== null ? args : new Map(), [ref], action);
-      return d === "allow";
+       provider's own references are taken as it gives them. `via` (references the operation went through) makes
+       it a secondary access (spec/composition.md §4.4). */
+    allows(action, ref, args = null, { via = null, authority = "caller" } = {}) {
+      return this._rt._ctx_allows(this, action, ref, args, via, authority);
+    }
+
+    allows_each(action, rtype, ids, { via = null, authority = "caller" } = {}) {
+      return Array.from(ids, i => this.allows(action, [rtype, i], null, { via, authority }));
     }
 
     get cancelled() { return this._exec.done; }
+
+    // composition -------------------------------------------------------------------------------------------------
+
+    /* Invoke any operation (its full name, "ns.op"), as the program would: decided, with this invocation in its
+       provenance. Gives a Lisse value (host copy), a RefValue, Bytes, a StreamHandle (a live stream) or a Watch. */
+    invoke(operation, args = null, authority = "caller") {
+      return this._rt._nested_invoke(this, operation, _args(args), authority);
+    }
+
+    /* The implementation of `iface` for `ref`: Map {name: Map {operation: full name, bind: Map {arg: ref}}} (invoke
+       one with its bind merged into the arguments, or use `call`). */
+    resolve(iface, ref) { return this._rt._nested_resolve(this, iface, ref); }
+
+    /* resolve + invoke one operation of the implementation, bound to ref. */
+    call(iface, ref, name, args = null, authority = "caller") {
+      const d = this.resolve(iface, ref);
+      if (!d.has(name))
+        throw new Fault("no_implementation", `${iface} for ${ref && ref.type !== undefined ? ref.type : "?"} has no ${name}`);
+      const full = new Map(d.get(name).get("bind"));
+      for (const [k, v] of _args(args)) full.set(k, v);
+      return this.invoke(d.get(name).get("operation"), full, authority);
+    }
+
+    discover(iface, args = null) { return this._rt._nested_discover(this, iface, _args(args)); }
+
+    convert(ref, to) { return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]])); }
+
+    /* The next item of a host stream (a StreamHandle or a stream dictionary), or END. */
+    read(stream) { return this._rt._nested_stream(this, "read", stream); }
+
+    write(stream, item) { return this._rt._nested_stream(this, "write", stream, item); }
+
+    close(stream) { return this._rt._nested_stream(this, "close", stream); }
+
+    abort(stream) { return this._rt._nested_stream(this, "abort", stream); }
+
+    /* Copy a host reader into a host writer on the host side (decided per item; closes both); gives the count. */
+    pipe(source, sink) { return this._rt._nested_stream(this, "pipe", source, sink); }
+
+    snapshot(watch) { return this._rt._nested_watch(this, watch, null); }
+
+    next(watch, after) { return this._rt._nested_watch(this, watch, after); }
+  }
+
+  function _args(a) {
+    if (a === null || a === undefined) return new Map();
+    if (!is_rec(a)) throw new Fault("type", "the arguments are a record (a Map or a plain object)");
+    return new Map(rec_keys(a).map(k => [k, rec_get(a, k)]));
+  }
+
+  /* f(r) now, or after awaiting r. */
+  function _then(r, f) {
+    if (H.is_thenable(r)) return Promise.resolve(r).then(f);
+    return f(r);
   }
 
   // ------------------------------------------------------------------------------------------------ executions
@@ -7300,12 +7599,17 @@
       this.handles = [];
       this.done = false;
       this.is_async = false;
+      this.imported = [];       // live handles of other executions imported here (handle.import)
+      this.rt = null;
     }
 
     own(h) {
       this.handles.push(h);
       return h;
     }
+
+    /* May this execution use live handle h (made here, or imported)? */
+    sees(h) { return this.handles.includes(h) || this.imported.includes(h); }
   }
 
   // -------------------------------------------------------------------------------------------------- registry
@@ -7354,7 +7658,672 @@
 
   L.extension = { ALLOW, ASK, DENY, RANK, NAMES, decision_name, intersect, Context, _check_policy, evaluate_policy,
     Handle, Bytes, is_raw, Promise: TaskPromise, TaskPromise, Cell, Watch, Reader, Writer, END, RetainedLog,
-    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec };
+    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec, _then };
+})();
+// ---- js/lisse/intrinsics.js
+/* Intrinsics (spec/composition.md §7.2): optional, typed, pure functions this executor provides, in the standard
+ * namespace `intrinsic` (names, get, require, signature). Mirrors lisse/intrinsics.py: the same catalogue and the
+ * same regular expression engine (a Pike VM: linear time, leftmost-first, captures as a backtracking engine gives
+ * them). sha256 and sha1 need Node's crypto (createHash with copy); without it digest.new gives the fault
+ * `unsupported` for them (crc32 is always here). Positions are code points, as in Python.
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, Tagged, NONE, Native, describe, quote } = L.values;
+  const { Bytes } = L.extension;
+  const T = L.types;
+  const { LIB } = L.stdlib;
+
+  // ------------------------------------------------------------------------------------------------------- digests
+
+  class Digest {
+    /* A digest state: opaque and immutable (update gives a new one). No equality, not encodable. */
+    constructor(algorithm, state) {
+      this.algorithm = algorithm;
+      this.state = state;          // a crypto Hash (never updated in place) or a crc32
+      Object.freeze(this);
+    }
+
+    toString() { return `<digest ${this.algorithm}>`; }
+  }
+  Digest.prototype.KIND = "digest";
+  Digest.prototype.DESCRIBE = "Digest";
+
+  const ALGORITHMS = ["crc32", "sha1", "sha256"];
+
+  let crypto = null;               // Node's crypto, when it can copy a hash state
+  try {
+    if (typeof require === "function") {
+      const c = require("crypto");
+      if (c && typeof c.createHash === "function" && typeof c.createHash("sha256").copy === "function") crypto = c;
+    }
+  } catch (e) {
+    crypto = null;
+  }
+
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(data, crc) {
+    let c = (crc ^ 0xFFFFFFFF) >>> 0;
+    for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function _new(algorithm) {
+    if (typeof algorithm !== "string")
+      throw new Fault("type", `digest.new: the algorithm is a Str, got ${describe(algorithm)}`);
+    if (!ALGORITHMS.includes(algorithm))
+      throw new Fault("arg", `digest.new: unknown algorithm ${quote(algorithm)} (crc32, sha1, sha256)`);
+    if (algorithm === "crc32") return new Digest("crc32", 0);
+    if (crypto === null) throw new Fault("unsupported", `digest.new: ${algorithm} is not available in this executor`);
+    return new Digest(algorithm, crypto.createHash(algorithm));
+  }
+
+  function _update(d, data) {
+    if (d.algorithm === "crc32") return new Digest("crc32", crc32(data.data, d.state));
+    const h = d.state.copy();
+    h.update(data.data);
+    return new Digest(d.algorithm, h);
+  }
+
+  function _hex(d) {
+    return d.algorithm === "crc32" ? d.state.toString(16).padStart(8, "0") : d.state.copy().digest("hex");
+  }
+
+  function _digest_bytes(algorithm, data) { return _hex(_update(_new(algorithm), data)); }
+
+  // ----------------------------------------------------------------------------------------- regular expressions
+  // The dialect: see lisse/intrinsics.py (the same parser, compiler and machine, line for line).
+
+  const MAX_REPEAT = 1000;
+  const MAX_PROGRAM = 50000;
+  const MAX_NEST = 100;
+  const MAX_CP = 0x10FFFF;
+
+  const _D = [[48, 57]];
+  const _W = [[48, 57], [65, 90], [95, 95], [97, 122]];
+  const _S = [[9, 13], [32, 32]];
+
+  function _complement(rs) {
+    const out = [];
+    let lo = 0;
+    for (const [a, b] of rs) {
+      if (a > lo) out.push([lo, a - 1]);
+      lo = b + 1;
+    }
+    if (lo <= MAX_CP) out.push([lo, MAX_CP]);
+    return out;
+  }
+
+  function _normal(rs) {
+    const sorted = rs.slice().sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const out = [];
+    for (const [a, b] of sorted) {
+      if (out.length && a <= out[out.length - 1][1] + 1) {
+        if (b > out[out.length - 1][1]) out[out.length - 1] = [out[out.length - 1][0], b];
+      } else out.push([a, b]);
+    }
+    return out;
+  }
+
+  const _CLASSES = { d: _D, w: _W, s: _S, D: _complement(_D), W: _complement(_W), S: _complement(_S) };
+  const _SIMPLE = { n: 10, t: 9, r: 13, f: 12, v: 11 };
+  const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  class RegexError extends Error {
+    constructor(message, pos = null) {
+      super(message);
+      this.text = pos === null ? message : `${message} at ${pos}`;
+    }
+  }
+
+  function _ascii_alnum(c) { return (c >= "0" && c <= "9") || (c >= "a" && c <= "z") || (c >= "A" && c <= "Z"); }
+
+  const cp = c => c.codePointAt(0);
+
+  class _Parser {
+    constructor(src) {
+      this.s = Array.from(src);
+      this.i = 0;
+      this.n = this.s.length;
+      this.groups = 0;
+    }
+
+    peek() { return this.i < this.n ? this.s[this.i] : null; }
+
+    alt(depth) {
+      const branches = [this.cat(depth)];
+      while (this.peek() === "|") {
+        this.i += 1;
+        branches.push(this.cat(depth));
+      }
+      return branches.length === 1 ? branches[0] : ["alt", branches];
+    }
+
+    cat(depth) {
+      const items = [];
+      while (this.i < this.n && this.s[this.i] !== "|" && this.s[this.i] !== ")") items.push(this.quant(this.atom(depth)));
+      return items.length === 1 ? items[0] : ["cat", items];
+    }
+
+    atom(depth) {
+      const c = this.s[this.i], at = this.i;
+      if (c === "(") {
+        if (depth >= MAX_NEST) throw new RegexError("groups nested too deeply", at);
+        this.i += 1;
+        let idx = null;
+        if (this.peek() === "?") {
+          if (this.s[this.i + 1] !== ":") throw new RegexError("unknown group syntax", at);
+          this.i += 2;
+        } else {
+          this.groups += 1;
+          idx = this.groups;
+        }
+        const inner = this.alt(depth + 1);
+        if (this.peek() !== ")") throw new RegexError("missing )", at);
+        this.i += 1;
+        return ["group", idx, inner];
+      }
+      if ("*+?{".includes(c)) throw new RegexError("nothing to repeat", at);
+      if (c === "[") return this.cls();
+      this.i += 1;
+      if (c === ".") return ["set", [[10, 10]], true];
+      if (c === "^") return ["bol"];
+      if (c === "$") return ["eol"];
+      if (c === "\\") {
+        this.i -= 1;
+        const [kind, v] = this.escape();
+        return kind === "set" ? ["set", v, false] : ["set", [[v, v]], false];
+      }
+      return ["set", [[cp(c), cp(c)]], false];
+    }
+
+    escape() {
+      /* At a backslash: ["set", ranges] or ["one", code point]. */
+      const at = this.i;
+      if (at + 1 >= this.n) throw new RegexError("trailing \\", at);
+      const e = this.s[at + 1];
+      this.i += 2;
+      if (has(_CLASSES, e)) return ["set", _CLASSES[e]];
+      if (has(_SIMPLE, e)) return ["one", _SIMPLE[e]];
+      if (_ascii_alnum(e)) throw new RegexError("unknown escape \\" + e, at);
+      return ["one", cp(e)];
+    }
+
+    number() {
+      let v = 0;
+      const j = this.i;
+      while (this.i < this.n && this.s[this.i] >= "0" && this.s[this.i] <= "9") {
+        v = Math.min(v * 10 + cp(this.s[this.i]) - 48, 100000);
+        this.i += 1;
+      }
+      return this.i > j ? v : null;
+    }
+
+    quant(atom) {
+      const c = this.peek(), at = this.i;
+      if (c === null || !"*+?{".includes(c)) return atom;
+      if (atom[0] === "bol" || atom[0] === "eol") throw new RegexError("nothing to repeat", at);
+      this.i += 1;
+      let lo, hi;
+      if (c === "*") [lo, hi] = [0, null];
+      else if (c === "+") [lo, hi] = [1, null];
+      else if (c === "?") [lo, hi] = [0, 1];
+      else {
+        lo = this.number();
+        if (lo === null) throw new RegexError("bad repetition", at);
+        hi = lo;
+        if (this.peek() === ",") {
+          this.i += 1;
+          hi = this.number();
+        }
+        if (this.peek() !== "}") throw new RegexError("bad repetition", at);
+        this.i += 1;
+        if (lo > MAX_REPEAT || (hi !== null && hi > MAX_REPEAT))
+          throw new RegexError(`repetition count above ${MAX_REPEAT}`, at);
+        if (hi !== null && hi < lo) throw new RegexError("bad repetition", at);
+      }
+      let greedy = true;
+      if (this.peek() === "?") {
+        this.i += 1;
+        greedy = false;
+      }
+      if (this.i < this.n && "*+?{".includes(this.s[this.i])) throw new RegexError("multiple repeat", this.i);
+      return ["rep", atom, lo, hi, greedy];
+    }
+
+    cls() {
+      const at = this.i;
+      this.i += 1;
+      let neg = false;
+      if (this.peek() === "^") {
+        neg = true;
+        this.i += 1;
+      }
+      const ranges = [];
+      let first = true;
+      for (;;) {
+        if (this.i >= this.n) throw new RegexError("missing ]", at);
+        if (this.s[this.i] === "]" && !first) {
+          this.i += 1;
+          break;
+        }
+        first = false;
+        const item_at = this.i;
+        const lo = this.item();
+        if (lo[0] === "one" && this.peek() === "-" && this.i + 1 < this.n && this.s[this.i + 1] !== "]") {
+          this.i += 1;
+          const hi = this.item();
+          if (hi[0] !== "one" || hi[1] < lo[1]) throw new RegexError("bad range", item_at);
+          ranges.push([lo[1], hi[1]]);
+        } else if (lo[0] === "one") ranges.push([lo[1], lo[1]]);
+        else {
+          if (this.peek() === "-" && this.i + 1 < this.n && this.s[this.i + 1] !== "]")
+            throw new RegexError("bad range", item_at);        // [\\d-z]
+          for (const r of lo[1]) ranges.push(r);
+        }
+      }
+      return ["set", _normal(ranges), neg];
+    }
+
+    item() {
+      if (this.s[this.i] === "\\") return this.escape();
+      this.i += 1;
+      return ["one", cp(this.s[this.i - 1])];
+    }
+  }
+
+  class _Compiler {
+    constructor(base) {
+      this.prog = [];
+      this.encl = [];
+      this.loops = [];
+      this.slots = base;
+    }
+
+    emit(ins) {
+      this.prog.push(ins);
+      this.encl.push(this.loops.slice());    // the slots of the repetitions this instruction is inside
+      if (this.prog.length > MAX_PROGRAM) throw new RegexError("pattern too large");
+      return this.prog.length - 1;
+    }
+
+    node(x) {
+      const k = x[0], prog = this.prog;
+      if (k === "set") this.emit(["set", x[1], x[2]]);
+      else if (k === "bol" || k === "eol") this.emit([k]);
+      else if (k === "cat") for (const y of x[1]) this.node(y);
+      else if (k === "alt") {
+        const jumps = [], last = x[1].length - 1;
+        x[1].forEach((b, i) => {
+          if (i < last) {
+            const split = this.emit(["split", prog.length + 1, null]);
+            this.node(b);
+            jumps.push(this.emit(["jmp", null]));
+            prog[split][2] = prog.length;
+          } else this.node(b);
+        });
+        for (const j of jumps) prog[j][1] = prog.length;
+      } else if (k === "group") {
+        if (x[1] === null) this.node(x[2]);
+        else {
+          this.emit(["save", 2 * x[1]]);
+          this.node(x[2]);
+          this.emit(["save", 2 * x[1] + 1]);
+        }
+      } else {
+        const [, body, lo, hi, greedy] = x;
+        for (let i = 0; i < lo; i++) this.node(body);
+        if (hi === lo) return;
+        const r = this.slots;
+        this.slots += 1;
+        this.loops.push(r);
+        // an optional iteration records where it starts (mark); one that consumed nothing ends the repetition
+        const fix = [];
+        const copies = hi === null ? 1 : hi - lo;
+        for (let i = 0; i < copies; i++) {
+          const split = this.emit(["split", null, null]);
+          const start = this.emit(["mark", r]);
+          this.node(body);
+          fix.push([split, start, this.emit(["check", r, null])]);
+          if (hi === null) this.emit(["jmp", split]);
+        }
+        this.loops.pop();
+        const end = prog.length;
+        for (const [split, start, check] of fix) {
+          prog[split][1] = greedy ? start : end;
+          prog[split][2] = greedy ? end : start;
+          prog[check][2] = end;
+        }
+      }
+    }
+  }
+
+  class Regex {
+    constructor(src) {
+      const p = new _Parser(src);
+      const tree = p.alt(0);
+      if (p.i < p.n) throw new RegexError("unbalanced )", p.i);
+      const c = new _Compiler(2 * (p.groups + 1));
+      c.emit(["save", 0]);
+      c.node(tree);
+      c.emit(["save", 1]);
+      c.emit(["match"]);
+      this.prog = c.prog;
+      this.encl = c.encl;
+      this.groups = p.groups;
+      this.slots = c.slots;
+      const first = tree[0] === "cat" ? (tree[1].length ? tree[1][0] : null) : tree;
+      this.anchored = first !== null && first[0] === "bol";    // only a match at 0: no later start
+    }
+
+    search(text, start) {
+      /* text: an array of code points. The leftmost-first match at or after start: its slots, or null (see
+         lisse/intrinsics.py Regex.search). */
+      const prog = this.prog, encl = this.encl, n = text.length;
+      const init = new Array(this.slots).fill(-1);
+
+      function add(lst, seen, pc0, caps0, pos) {
+        const stack = [[pc0, caps0]];
+        while (stack.length) {
+          let [pc, caps] = stack.pop();
+          const ins = prog[pc], op = ins[0];
+          let key;
+          if (op === "set" || op === "match") key = pc;
+          else {
+            let k = 0;
+            for (const r of encl[pc]) if (caps[r] === pos) k += 1;
+            key = -1 - (pc * 128 + k);       // k <= the nesting of repetitions (< 128)
+          }
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (op === "jmp") stack.push([ins[1], caps]);
+          else if (op === "split") {
+            stack.push([ins[2], caps]);
+            stack.push([ins[1], caps]);
+          } else if (op === "save" || op === "mark") {
+            caps = caps.slice();
+            caps[ins[1]] = pos;
+            stack.push([pc + 1, caps]);
+          } else if (op === "check") stack.push([caps[ins[1]] === pos ? ins[2] : pc + 1, caps]);
+          else if (op === "bol") {
+            if (pos === 0) stack.push([pc + 1, caps]);
+          } else if (op === "eol") {
+            if (pos === n) stack.push([pc + 1, caps]);
+          } else lst.push([pc, caps]);
+        }
+      }
+
+      let matched = null;
+      let pos = start;
+      let clist = [];
+      add(clist, new Set(), 0, init, pos);
+      for (;;) {
+        const nlist = [], seen = new Set();
+        const c = pos < n ? text[pos] : -1;
+        for (const [pc, caps] of clist) {
+          const ins = prog[pc];
+          if (ins[0] === "match") {
+            matched = caps;
+            break;
+          }
+          if (c >= 0) {
+            let inside = false;
+            for (const [a, b] of ins[1]) {
+              if (a <= c && c <= b) {
+                inside = true;
+                break;
+              }
+            }
+            if (inside !== ins[2]) add(nlist, seen, pc + 1, caps, pos + 1);
+          }
+        }
+        if (pos >= n) break;
+        pos += 1;
+        if (matched === null && !this.anchored) add(nlist, seen, 0, init, pos);
+        if (!nlist.length && (matched !== null || this.anchored)) break;
+        clist = nlist;
+      }
+      return matched;
+    }
+  }
+
+  let _CACHE = new Map();
+  const CACHE_MAX = 256;
+
+  function compile_regex(src) {
+    /* -> a Regex, or throws RegexError. */
+    let r = _CACHE.get(src);
+    if (r === undefined) {
+      r = new Regex(src);
+      if (_CACHE.size >= CACHE_MAX) _CACHE = new Map();
+      _CACHE.set(src, r);
+    }
+    return r;
+  }
+
+  function _regex(pattern, what) {
+    try {
+      return compile_regex(pattern);
+    } catch (e) {
+      if (e instanceof RegexError) throw new Fault("arg", `${what}: ${e.text}`);
+      throw e;
+    }
+  }
+
+  function _valid(pattern) {
+    try {
+      compile_regex(pattern);
+    } catch (e) {
+      if (e instanceof RegexError) return new Tagged("err", e.text);
+      throw e;
+    }
+    return new Tagged("ok", null);
+  }
+
+  function _cps(s) { return Array.from(s, cp); }
+
+  function _test(pattern, text) { return _regex(pattern, "regex.test").search(_cps(text), 0) !== null; }
+
+  function _find(pattern, text, start) {
+    const r = _regex(pattern, "regex.find");
+    if (start < 0) throw new Fault("arg", "regex.find: the start is a non-negative Int");
+    const chars = Array.from(text);
+    if (start > chars.length) return NONE;
+    const caps = r.search(chars.map(cp), start);
+    if (caps === null) return NONE;
+    const groups = [];
+    for (let g = 1; g <= r.groups; g++) {
+      const a = caps[2 * g], b = caps[2 * g + 1];
+      groups.push(a >= 0 && b >= 0 ? new Tagged("some", chars.slice(a, b).join("")) : NONE);
+    }
+    return new Tagged("some", new Map([["end", caps[1]], ["groups", groups], ["start", caps[0]]]));
+  }
+
+  // -------------------------------------------------------------------------------------------------------- globs
+
+  function _glob_char(p, j) {
+    if (p[j] === "\\" && j + 1 < p.length) return [p[j + 1], j + 2];
+    return [p[j], j + 1];
+  }
+
+  function _glob_tokens(p) {
+    /* ["lit", c] ["one"] ["star"] ["set", ranges, negated]. An unclosed [ is a literal [; a trailing \ itself. */
+    const toks = [], n = p.length;
+    let i = 0;
+    while (i < n) {
+      const c = p[i];
+      if (c === "\\") {
+        toks.push(["lit", i + 1 < n ? p[i + 1] : "\\"]);
+        i += 2;
+      } else if (c === "*") {
+        if (!toks.length || toks[toks.length - 1][0] !== "star") toks.push(["star"]);
+        i += 1;
+      } else if (c === "?") {
+        toks.push(["one"]);
+        i += 1;
+      } else if (c === "[") {
+        let j = i + 1, neg = false, closed = false;
+        const ranges = [];
+        if (j < n && p[j] === "!") {
+          neg = true;
+          j += 1;
+        }
+        let first = true;
+        while (j < n) {
+          if (p[j] === "]" && !first) {
+            closed = true;
+            j += 1;
+            break;
+          }
+          first = false;
+          let lo, hi;
+          [lo, j] = _glob_char(p, j);
+          if (j + 1 < n && p[j] === "-" && p[j + 1] !== "]") {
+            [hi, j] = _glob_char(p, j + 1);
+            ranges.push([cp(lo), cp(hi)]);
+          } else ranges.push([cp(lo), cp(lo)]);
+        }
+        if (closed) {
+          toks.push(["set", ranges, neg]);
+          i = j;
+        } else {
+          toks.push(["lit", "["]);
+          i += 1;
+        }
+      } else {
+        toks.push(["lit", c]);
+        i += 1;
+      }
+    }
+    return toks;
+  }
+
+  function _glob_one(t, c) {
+    if (t[0] === "one") return true;
+    if (t[0] === "lit") return t[1] === c;
+    const o = cp(c);
+    return t[1].some(([a, b]) => a <= o && o <= b) !== t[2];
+  }
+
+  function _glob(pattern, text) {
+    const toks = _glob_tokens(Array.from(pattern)), s = Array.from(text);
+    let ti = 0, si = 0, star = -1, mark = 0;
+    const nt = toks.length, ns = s.length;
+    while (si < ns) {
+      if (ti < nt && toks[ti][0] === "star") {
+        star = ti;
+        mark = si;
+        ti += 1;
+      } else if (ti < nt && _glob_one(toks[ti], s[si])) {
+        ti += 1;
+        si += 1;
+      } else if (star >= 0) {
+        mark += 1;
+        ti = star + 1;
+        si = mark;
+      } else return false;
+    }
+    while (ti < nt && toks[ti][0] === "star") ti += 1;
+    return ti === nt;
+  }
+
+  // -------------------------------------------------------------------------------------------------------- bytes
+
+  function _split_lines(b) {
+    const d = b.data, lines = [];
+    let from = 0;
+    for (let i = 0; i < d.length; i++) {
+      if (d[i] === 10) {
+        lines.push(new Bytes(d.slice(from, i)));
+        from = i + 1;
+      }
+    }
+    return new Map([["lines", lines], ["rest", new Bytes(d.slice(from))]]);
+  }
+
+  // ----------------------------------------------------------------------------------------------- the catalogue
+
+  function _is(cls, name) { return new Native(name, [["value", true]], v => v instanceof cls, false); }
+
+  const STR = T.PRIM.get("Str"), INT = T.PRIM.get("Int"), BOOL = T.PRIM.get("Bool"), NULL = T.PRIM.get("Null");
+  const BYTES = new T.Type("Refine", [T.ANY, _is(Bytes, "Bytes")]);     // shows as refine(Any) in a contract's message
+  const DIGEST = new T.Type("Refine", [T.ANY, _is(Digest, "Digest")]);
+
+  function _fn_t(params, ret) { return new T.Type("Fn", [Object.freeze(params), ret]); }
+
+  function _rec_t(fields) {
+    const m = new Map();
+    for (const k of Object.keys(fields).sort(L.values.cp_compare)) m.set(k, fields[k]);
+    return new T.Type("Record", [m, new Set(), false]);
+  }
+
+  const MATCH = _rec_t({ start: INT, end: INT, groups: new T.Type("List", [new T.Type("Option", [STR])]) });
+
+  // name -> [parameter names, implementation, declared type, its source text]
+  const CATALOGUE = {
+    "digest.new": ["algorithm", _new, _fn_t([STR], DIGEST), "Fn<Str, Digest>"],
+    "digest.update": ["digest data", _update, _fn_t([DIGEST, BYTES], DIGEST), "Fn<Digest, Bytes, Digest>"],
+    "digest.hex": ["digest", _hex, _fn_t([DIGEST], STR), "Fn<Digest, Str>"],
+    "digest.bytes": ["algorithm data", _digest_bytes, _fn_t([STR, BYTES], STR), "Fn<Str, Bytes, Str>"],
+    "regex.valid": ["pattern", _valid, _fn_t([STR], new T.Type("Result", [NULL, STR])), "Fn<Str, Result<Null, Str>>"],
+    "regex.test": ["pattern text", _test, _fn_t([STR, STR], BOOL), "Fn<Str, Str, Bool>"],
+    "regex.find": ["pattern text start", _find, _fn_t([STR, STR, INT], new T.Type("Option", [MATCH])),
+      "Fn<Str, Str, Int, Option<{start: Int, end: Int, groups: List<Option<Str>>}>>"],
+    "glob.match": ["pattern text", _glob, _fn_t([STR, STR], BOOL), "Fn<Str, Str, Bool>"],
+    "bytes.split_lines": ["data", _split_lines,
+      _fn_t([BYTES], _rec_t({ lines: new T.Type("List", [BYTES]), rest: BYTES })),
+      "Fn<Bytes, {lines: List<Bytes>, rest: Bytes}>"],
+  };
+
+  const INTRINSICS = new Map();    // name -> the contracted function
+  const SIGNATURES = new Map();
+  for (const name of Object.keys(CATALOGUE).sort(L.values.cp_compare)) {
+    const [ps, impl, t, sig] = CATALOGUE[name];
+    const nat = new Native(name, ps.split(" ").map(p => [p, true]), impl, false);
+    INTRINSICS.set(name, new T.Contracted(nat, t, `intrinsic ${name}`));
+    SIGNATURES.set(name, sig);
+  }
+
+  function _name(name, what) {
+    if (typeof name !== "string") throw new Fault("type", `intrinsic.${what}: the name is a Str, got ${describe(name)}`);
+    return name;
+  }
+
+  function _i_get(name) {
+    const f = INTRINSICS.get(_name(name, "get"));
+    return f === undefined ? NONE : new Tagged("some", f);
+  }
+
+  function _i_require(name) {
+    const f = INTRINSICS.get(_name(name, "require"));
+    if (f === undefined) throw new Fault("unsupported", `this executor has no intrinsic ${quote(name)}`);
+    return f;
+  }
+
+  function _i_signature(name) {
+    const s = SIGNATURES.get(_name(name, "signature"));
+    return s === undefined ? NONE : new Tagged("some", s);
+  }
+
+  LIB.set("intrinsic", new Map([
+    ["get", new Native("intrinsic.get", [["name", true]], _i_get, false)],
+    ["names", new Native("intrinsic.names", [], () => Array.from(INTRINSICS.keys()), false)],
+    ["require", new Native("intrinsic.require", [["name", true]], _i_require, false)],
+    ["signature", new Native("intrinsic.signature", [["name", true]], _i_signature, false)],
+  ]));
+
+  L.intrinsics = { Digest, ALGORITHMS, RegexError, Regex, compile_regex, CATALOGUE, INTRINSICS, SIGNATURES,
+    _glob, _split_lines, crc32, has_crypto: () => crypto !== null };
 })();
 // ---- js/lisse/hosting.js
 /* The hosting API for the extension library (spec/extension.md): what `Runtime` does with providers, contexts,
@@ -7385,7 +8354,15 @@
   const { Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader, Writer, END,
     Bytes, Handle, TaskPromise, StreamHandle, evaluate_policy, intersect, is_raw } = X;
 
-  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream"];
+  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle"];
+  const HANDLE_TYPE = "std:Handle";       // references to exported live handles (spec/composition.md §2)
+  const CHAIN_MAX = 64;                   // locations above a resource a host follows (spec/composition.md §1.3)
+
+  /* A state's provenance as Lisse data: [{operation, principal, provider}], outermost first. */
+  function _provenance(state) {
+    return (state !== null && state !== undefined ? Array.from(state.frames) : []).map(f =>
+      new Map([["operation", f.operation], ["principal", f.principal], ["provider", f.provider]]));
+  }
 
   // ------------------------------------------------------------------------------------------- tasks (asyncio)
 
@@ -7613,7 +8590,7 @@
         }
         applicable += 1;
         try {
-          [full, resources] = rt._targets(op, full);
+          [full, resources] = rt._targets(op, full, rt._authority(ex, st));
         } catch (f) {                               // applicable, and its target refused: as refused as by the
           if (!(f instanceof Fault) || f.fatal) throw f;     // policy (no oracle on which references are valid)
           ok = false;
@@ -7658,8 +8635,10 @@
     if (h.closed) throw new Fault("closed", `${what}: the handle ended with its execution`);
     if (h.auth === null) return;
     const au = h.auth;
-    const state = st === null ? au.state : new State(au.state.restrictions.concat(st.restrictions),
-      au.state.scopes.concat(st.scopes));
+    // the use is decided as the opening was: its authority, provenance and mode kept (spec/composition.md §4)
+    const s0 = au.state;
+    const state = st === null ? s0 : new State(s0.restrictions.concat(st.restrictions), s0.scopes.concat(st.scopes),
+      s0.authority, s0.frames, s0.mode);
     const d = rt._decide(au.context, state, au.op, au.args[0], au.args[1]);
     if (d !== "allow")
       throw new Fault("denied", `${what}: no longer allowed (${d === "ask" ? "elevation ended or needed" : "denied"})`);
@@ -8235,6 +9214,7 @@
       env.set(ns, record);
     }
     env.get("extension").set("_bind1", L.init.machine(env).run(prepare(L.STD_AST.bind1)));
+    env.get("extension").set("_framed", L.init.machine(env).run(prepare(L.STD_AST.framed)));
     _STD_CACHE = env;
     return env;
   }
@@ -8248,6 +9228,13 @@
       this.ops = new Map();
       this.registry = new Registry();
       this.rtypes = new Map();
+      this.rinfo = new Map();             // type -> its declaration (and provider)
+      this.conv = new Map();              // target type -> [[provider id, source]]
+      this.grants = new Map();            // JSON [provider id, local operation] -> its Context (runtime.grant)
+      this.table = new L.composition.HandleTable();
+      this._canon_cache = new Map();
+      this._chain_cache = new Map();
+      this.audit = null;
       this._own_host = host === null;
       this._std_env = std_env();
     }
@@ -8311,8 +9298,20 @@
       registry.prefer = this.registry.prefer;
       const pure_env = new Map();
       const by_name = m => Array.from(m.keys()).sort(cp_compare);
+      const rinfo = new Map([[HANDLE_TYPE, { provider: "std", parent: null, runtime: true, release: null,
+        identity: "object", canonicalize: null, interfaces: [] }]]), conv = new Map();
+      rtypes.set(HANDLE_TYPE, ["std", null]);
       for (const p of this._sorted_providers()) {
-        for (const [rt, info] of p.resource_types) rtypes.set(rt, [p.id, info.canonicalize]);
+        for (const [rt, info] of p.resource_types) {
+          rtypes.set(rt, [p.id, info.canonicalize]);
+          rinfo.set(rt, Object.assign({}, info, { provider: p.id }));
+        }
+        for (const c of p.conversions || []) {
+          if (!p.resource_types.has(c.to))
+            throw new Error(`${p.id}: a conversion to ${JSON.stringify(c.to)}, which isn't one of its resource types`);
+          if (!conv.has(c.to)) conv.set(c.to, []);
+          conv.get(c.to).push([p.id, c.source]);
+        }
         for (const n of by_name(p.effects)) {
           const e = p.effects.get(n);
           const full = `${p.namespace}.${n}`;
@@ -8329,6 +9328,10 @@
       this.ops = ops;
       this.rtypes = rtypes;
       this.registry = registry;
+      this.rinfo = rinfo;
+      this.conv = conv;
+      this._canon_cache = new Map();
+      this._chain_cache = new Map();
       this._env = host.values();
       for (const [ns, fns] of pure_env) {
         if (!this._env.has(ns)) this._env.set(ns, new Map());
@@ -8338,6 +9341,7 @@
         if (this._env.has(ns)) throw new Error(`${JSON.stringify(ns)} is a standard namespace`);
         this._env.set(ns, rec);
       }
+      this._env.set("resource", new Map(this._env.get("resource")).set("info", _info_native(this)));
       this.machine = L.init.machine(this._env, this.poll);
       if (this.modules !== null)
         this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),
@@ -8346,7 +9350,7 @@
         for (const n of by_name(p.composites)) {
           const full = `${p.namespace}.${n}`;
           const src = p.composites.get(n);
-          const fn = typeof src === "string" ? this.run(src) : this.evaluate(src);
+          const fn = this._framed(typeof src === "string" ? this.run(src) : this.evaluate(src), p.id, n, full);
           this._env.get(p.namespace).set(n, fn);
           ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
         }
@@ -8366,28 +9370,110 @@
 
     // ------------------------------------------------------------------------------------------------- deciding
 
-    /* A reference's validated identity: its type must be a known resource type, its id what that type's provider
-       says is canonical. Anything else is refused (fault denied: fail closed). */
-    _canonical(ref) {
-      const RefValue = L.host.RefValue;
+    /* Canonicalization and location chains (spec/composition.md §1). Python writes them as generators driven
+       synchronously or asynchronously (a provider process's functions); JavaScript has no provider processes, so
+       they call the providers' functions directly (a function that gives a promise is refused). Both functions are
+       pure, so answers are cached per runtime (cleared on register). */
+    _canon(ref, depth = 0) {
+      const R = L.refs, RefValue = L.host.RefValue;
+      if (depth > R.ID_DEPTH) throw new Fault("denied", "a reference nests too deeply");
       const entry = this.rtypes.get(ref.type);
       if (entry === undefined) throw new Fault("denied", `${quote(ref.type)} is not a resource type of this host`);
+      const k = JSON.stringify([ref.type, R.key(ref.ref)]);
+      const hit = this._canon_cache.get(k);
+      if (hit !== undefined) return hit;
+      const nid = this._nested_canon(ref.ref, depth);
       const canon = entry[1];
-      if (canon === null || canon === undefined) return ref;
       let out;
-      try {
-        out = canon(ref.ref);
-        _refuse(out);                 // a promise is no canonical id (refused below), and never left unhandled
-      } catch (e) {
-        throw new Fault("denied", `the reference ${quote(ref.ref)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
+      if (canon === null || canon === undefined) out = nid;
+      else {
+        try {
+          const raw = canon(typeof nid !== "string" ? R.to_host(nid) : nid);
+          _refuse(raw);               // a promise is no canonical id (refused below), and never left unhandled
+          out = raw === undefined ? null : R.from_host(raw, `the canonical ${ref.type}`);
+        } catch (e) {
+          if (e instanceof Fault && e.fatal) throw e;
+          throw new Fault("denied", `the reference ${R.text(ref.ref).slice(0, 200)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
+        }
+        if (out === null && ref.ref !== null)
+          throw new Fault("denied", `the reference ${R.text(ref.ref).slice(0, 200)} has no canonical ${ref.type}`);
+        const inner = R.nested(out);
+        if (inner.length && R.key(inner) !== R.key(R.nested(nid)))
+          // a canonicalizer may rewrite its own part of an id, never the references inside it
+          throw new Fault("denied", `the canonical ${ref.type} changed the references inside the id`);
       }
-      if (typeof out !== "string") throw new Fault("denied", `the reference ${quote(ref.ref)} has no canonical ${ref.type}`);
-      return new RefValue(ref.type, well_formed(out));
+      const v = new RefValue(ref.type, out);
+      if (this._canon_cache.size > 4096) this._canon_cache.clear();
+      this._canon_cache.set(k, v);
+      return v;
     }
 
+    _nested_canon(x, depth) {
+      if (Array.isArray(x)) return x.map(y => this._nested_canon(y, depth));
+      if (x instanceof Map) {
+        const out = new Map();
+        for (const k of Array.from(x.keys()).sort(cp_compare)) out.set(k, this._nested_canon(x.get(k), depth));
+        return out;
+      }
+      if (x instanceof L.host.RefValue) return this._canon(x, depth + 1);
+      return x;
+    }
+
+    /* [cref, its parent, ...] for a canonical reference (nearest first, at most CHAIN_MAX). */
+    _chain(cref) {
+      const R = L.refs, RefValue = L.host.RefValue;
+      const k = JSON.stringify([cref.type, R.key(cref.ref)]);
+      const hit = this._chain_cache.get(k);
+      if (hit !== undefined) return hit;
+      const chain = [cref], seen = new Set([k]);
+      let cur = cref;
+      while (true) {
+        const info = this.rinfo.get(cur.type) || {};
+        const pf = info.parent;
+        let p;
+        if (pf !== null && pf !== undefined) {
+          try {
+            p = pf(typeof cur.ref !== "string" ? R.to_host(cur.ref) : cur.ref);
+            _refuse(p);
+          } catch (e) {
+            if (e instanceof Fault && e.fatal) throw e;
+            throw new Fault("denied", `the parent of a ${cur.type} couldn't be found: ${_exmsg(e)}`);
+          }
+          if (p === undefined) p = null;
+          if (p !== null) {
+            if (!(p instanceof RefValue)) throw new Fault("denied", `the parent of a ${cur.type} is a reference or nothing`);
+            p = new RefValue(p.type, R.from_host(p.ref, `the parent of a ${cur.type}`));
+          }
+        } else if (this.conv.has(cur.type) && cur.ref instanceof Map && cur.ref.get("of") instanceof RefValue)
+          p = cur.ref.get("of");        // a converted reference's default parent: its source
+        else p = null;
+        if (p === null) break;
+        p = this._canon(p);
+        const pk = JSON.stringify([p.type, R.key(p.ref)]);
+        if (seen.has(pk)) throw new Fault("denied", `the locations above a ${cref.type} form a cycle`);
+        if (chain.length >= CHAIN_MAX) throw new Fault("limit", `a ${cref.type} is more than ${CHAIN_MAX} locations deep`);
+        seen.add(pk);
+        chain.push(p);
+        cur = p;
+      }
+      if (this._chain_cache.size > 4096) this._chain_cache.clear();
+      this._chain_cache.set(k, chain);
+      return chain;
+    }
+
+    _locate(ref) {
+      const c = this._canon(ref);
+      return [c, this._chain(c)];
+    }
+
+    /* A reference's validated identity: its type a known resource type, its id (and every reference nested in it)
+       what the types' providers say is canonical. Anything else is refused (fault denied: fail closed). */
+    _canonical(ref) { return this._canon(ref); }
+
     /* args with the operation's target references replaced by their canonical identities, and those identities
-       (what a policy sees and the handler receives). */
-    _targets(op, args) {
+       (what a policy sees and the handler receives). A runtime resource the deciding context can't use is refused
+       like an invalid reference. */
+    _targets(op, args, actx = null) {
       const RefValue = L.host.RefValue;
       if (!op.targets.length) return [args, []];
       args = new Map(args);
@@ -8398,6 +9484,7 @@
           throw new Fault("type", `${op.name}: ${t} names the resource it acts on: a Ref, got ${describe(v)}`);
         try {
           v = this._canonical(v);
+          this._usable(v, actx);
         } catch (f) {                 // said as a policy's refusal: a refused client can't tell valid from invalid ids
           if (!(f instanceof Fault) || f.fatal || f.code !== "denied") throw f;
           throw new Fault("denied", refusal(op, "deny"));
@@ -8408,23 +9495,67 @@
       return [args, out];
     }
 
-    /* allow | ask | deny for one actual invocation: every policy of the context and every restriction around it,
-       intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope. */
-    _decide(ex, state, op, args, resources, action = null) {
-      const ctx = ex instanceof Execution ? ex.context : ex;
+    /* A runtime resource (and any nested in the id) must be in the handle table, usable by actx. */
+    _usable(cref, actx) {
+      for (const r of [cref].concat(L.refs.nested(cref.ref))) {
+        const info = this.rinfo.get(r.type);
+        if (info !== undefined && info.runtime) {
+          const e = this.table.get(r);
+          if (e === null || !e.accessible(actx)) throw new Fault("denied", `no such ${r.type} here`);
+        }
+      }
+    }
+
+    _authority(ex, state) {
+      if (state !== null && state !== undefined && state.authority !== null && state.authority !== undefined)
+        return state.authority;
+      return ex instanceof Execution ? ex.context : ex;
+    }
+
+    /* allow | ask | deny for one actual invocation: every policy of the deciding context and every restriction
+       around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope.
+       The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode, provenance
+       and, for a secondary access, `via`. */
+    _decide(ex, state, op, args, resources, action = null, secondary = false, via = []) {
+      const ctx = this._authority(ex, state);
       const policies = (ctx instanceof Context ? [ctx.policy] : []).concat(state ? Array.from(state.restrictions) : []);
-      if (!policies.length) return "allow";
       const elevated = !!(state && state.elevated());
       const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
+      const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via);
+      if (ctx instanceof Context && ctx.closed) return audited("deny");
+      if (!policies.length) return audited("allow");
+      let locations;
+      try {
+        locations = resources.map(r => this._chain(r));
+      } catch (f) {
+        if (!(f instanceof Fault) || f.fatal) throw f;
+        return audited("deny");
+      }
       const request = new Map([["action", action !== null && action !== undefined ? action : op.action], ["args", args],
-        ["elevated", elevated], ["operation", op.name], ["principal", principal], ["provider", op.provider],
-        ["resources", Array.from(resources)]]);
+        ["authority", state ? state.mode : "context"], ["elevated", elevated], ["locations", locations],
+        ["operation", op.name], ["principal", principal], ["provenance", _provenance(state)], ["provider", op.provider],
+        ["resources", Array.from(resources)], ["secondary", !!secondary], ["via", Array.from(via)]]);
       let d = "allow";
       for (const p of policies) {   // the context's own policy first: past a refusal, no restriction sees the request
         d = intersect(d, evaluate_policy(this.machine, p, request));
-        if (d === "deny" || (d === "ask" && !elevated)) return d;
+        if (d === "deny" || (d === "ask" && !elevated)) return audited(d);
       }
-      if (d === "ask" && elevated) return "allow";
+      if (d === "ask" && elevated) d = "allow";
+      return audited(d);
+    }
+
+    /* The embedder's audit (Runtime audit option, or rt.audit = f) sees every decision: a Map {principal,
+       operation, action, resources, decision, authority, provenance, secondary, via}. Its failures are ignored. */
+    _audited(d, principal, op, action, resources, state, secondary, via) {
+      if (this.audit !== null && this.audit !== undefined) {
+        try {
+          const r = this.audit(new Map([["action", action !== null && action !== undefined ? action : op.action],
+            ["authority", state ? state.mode : "context"], ["decision", d], ["operation", op.name],
+            ["principal", principal], ["provenance", _provenance(state)], ["resources", Array.from(resources)],
+            ["secondary", !!secondary], ["via", Array.from(via)]]));
+          _refuse(r);
+        } catch (e) { /* the audit's own failure decides nothing */ }
+      }
       return d;
     }
 
@@ -8438,7 +9569,7 @@
       try {
         return to_host(this._drive_sync(steps(this.machine, plan), ex), this.poll);
       } finally {
-        this._end(ex);
+        for (const w of this._end(ex)) _abandon(w);
       }
     }
 
@@ -8463,7 +9594,8 @@
         throw e;
       } finally {
         if (on_abort !== null) signal.removeEventListener("abort", on_abort);
-        this._end(ex);
+        const waits = this._end(ex);
+        if (waits.length) await Promise.allSettled(waits);    // asynchronous releases (handle table) still run
         const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
         if (pending.length) await Promise.allSettled(pending);
       }
@@ -8471,20 +9603,29 @@
 
     _execution(context, max_effects, is_async) {
       if (context instanceof Context && context._runtime !== this) throw new TypeError("this context belongs to another runtime");
+      if (context instanceof Context && context.closed) throw new TypeError("this context was closed");
       const ex = new Execution(context === undefined ? null : context, L.runtime._limit(max_effects));
       ex.is_async = is_async;
+      ex.rt = this;
       return ex;
     }
 
+    /* End an execution: its tasks cancelled, its handles closed, its streams released (a writer left open aborted),
+       its handle-table entries released. Gives the promises of asynchronous releases (execute_async awaits them). */
     _end(ex) {
       ex.done = true;
+      const waits = [];
       for (const p of ex.tasks) {
         if (p.outcome === null) p.settle(["cancelled"]);
         if (p.task !== null && !p.task.finished) p.task.cancel();
       }
+      for (const e of this.table.ending(["execution", ex])) waits.push(...this._release_entry(e));
       for (const h of ex.handles) {
-        if (!(h instanceof StreamHandle)) h.closed = true;      // watches and state end with their execution too
-        else if (!h.closed) {
+        if (h.promoted) continue;                                 // its lifetime is its context's now (handle.promote)
+        if (!(h instanceof StreamHandle)) {
+          if (h instanceof Watch && !h.closed) h.release();
+          h.closed = true;                                        // watches and state end with their execution too
+        } else if (!h.closed) {
           h.closed = true;
           try {
             // a writer the program didn't close wasn't finished (a copy failed half-way): abandon it, never commit
@@ -8495,6 +9636,7 @@
           } catch (e) { /* ending regardless */ }
         }
       }
+      return waits;
     }
 
     _spawn(ex, m, state) {
@@ -8640,8 +9782,9 @@
         }
         return this._finish(cmd, r, req.name, null, ex);
       }
+      if (op.command === null) throw new Fault("no_command", `${req.name} is a composite: call it as a function`);
       let resources;
-      [args, resources] = this._targets(op, args);
+      [args, resources] = this._targets(op, args, this._authority(ex, req.state));
       this._check(ex, req.state, op, args, resources);
       const kwargs = new Map();
       for (const [k, v] of args) kwargs.set(k, v instanceof Bytes ? v.data : to_host(v, this.poll));
@@ -8691,6 +9834,12 @@
     _result(cmd, r, live) {
       if (live !== null) {
         const [ex, auth] = live;
+        if (r instanceof StreamHandle) {
+          // a host stream given to the provider, handed back: the caller gets that stream (no copy)
+          if (!ex.sees(r)) throw new Fault("contract", `${cmd.name}: output (the host's fault): a stream it wasn't given`);
+          return this.machine.call(this._std_env.get("stream").get(r.direction === "reader" ? "reader_of" : "writer_of"), [r]);
+        }
+        if (r instanceof Watch && ex.sees(r)) return r;
         if (r instanceof Reader || r instanceof Writer) {
           const reader = r instanceof Reader;
           const h = ex.own(new StreamHandle(r, auth, reader ? "reader" : "writer"));
@@ -8701,9 +9850,29 @@
         if (is_raw(r)) r = new Bytes(r);
         if (r instanceof Bytes) return this.machine.call(T.CHECK, [r, cmd.output, `${cmd.name}: output (the host's fault)`]);
       }
-      const v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
-      return this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
+      let v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
+      v = this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
+      if (live !== null) this._adopt(live[1].op.provider, v, live[0], live[1].state);
+      return v;
     }
+  }
+
+  /* resource.info(type): what the domain snapshot says of a resource type (spec/composition.md §1.2). */
+  function _info_native(rt) {
+    function info(t) {
+      if (typeof t !== "string") throw new Fault("type", `resource.info: expected a resource type (Str), got ${describe(t)}`);
+      const i = rt.rinfo.get(t);
+      if (i === undefined) return NONE;
+      const ifaces = new Set(i.interfaces || []);
+      for (const k of rt.registry.impls.keys()) {
+        const [iface, rtype] = JSON.parse(k);
+        if (rtype === t) ifaces.add(iface);
+      }
+      return new Tagged("some", new Map([["hierarchical", (i.parent !== null && i.parent !== undefined) || rt.conv.has(t)],
+        ["identity", i.identity || "location"], ["interfaces", Array.from(ifaces).sort(cp_compare)],
+        ["provider", i.provider || ""], ["runtime", !!i.runtime]]));
+    }
+    return new Native("resource.info", [["type", true]], info, false);
   }
 
   /* Close a provider's live result nobody will own (a stream end), whatever its close does. */
@@ -8746,8 +9915,672 @@
     return new Native(name, fields.map(f => [f, !it.args[1].has(f)]), gen, true);
   }
 
-  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, std_env, Hosting, Cancelled, Task, sleep,
-    urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives };
+  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, _std, std_env, Hosting, Cancelled, Task, sleep,
+    urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives, HANDLE_TYPE, CHAIN_MAX, refusal, _iface_id, _State,
+    _abandon, _refuse, _info_native, _provenance, _exmsg };
+})();
+// ---- js/lisse/composition.js
+/* Composition (spec/composition.md): the handle table (§2), nested invocations from providers (§3), authority modes
+ * and grants (§4), and the standard operations of the `resource` and `handle` modules. Mixed into Hosting. Port of
+ * lisse/composition.py.
+ *
+ * Everything here is trusted host code. A provider reaches it through its EffectContext (in process: JavaScript has
+ * no provider processes); Lisse code through the standard modules' `native` records.
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, Tagged, NONE, NOPAY, Extension, describe, well_formed, norm, cp_compare } = L.values;
+  const T = L.types;
+  const R = L.refs;
+  const { Invocation, State, steps, to_host, H } = L.plans;
+  const { is_rec, rec_keys, rec_get, is_thenable } = H;
+  const { Context, Execution, Operation, StreamHandle, Watch, TaskPromise, Handle, Bytes, END, _then } = L.extension;
+  const HS = L.hosting;
+  const { _std, _std_ops, std_env, HANDLE_TYPE, refusal, _iface_id, _State, _abandon } = HS;
+
+  function _principal(ctx) {
+    return ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
+  }
+
+  const _key = ref => JSON.stringify([ref.type, R.key(ref.ref)]);
+  const _gkey = (provider, op) => JSON.stringify([provider, op]);
+
+  // ------------------------------------------------------------------------------------------- the handle table
+
+  /* A handle the host tracks: a provider's runtime resource or an exported live handle. Lifetime, ownership and
+     access are independent (spec/composition.md §2). lifetime: ["execution", ex] | ["context", ctx or null]. */
+  class Entry {
+    constructor(kind, ref, obj, provider, owner, lifetime) {
+      this.kind = kind;
+      this.ref = ref;
+      this.obj = obj;
+      this.provider = provider;
+      this.owner = owner;
+      this.owner_principal = _principal(owner);
+      this.lifetime = lifetime;
+      this.shared = new Set();
+      this.released = false;
+    }
+
+    accessible(ctx) {
+      if (this.released) return false;
+      this._claim(ctx);
+      if (this.owner !== null && this.owner !== undefined && ctx === this.owner) return true;
+      const p = _principal(ctx);
+      return p !== null && this.shared.has(p);
+    }
+
+    /* A transferred handle is owned by the first context of the new owner to use it (C3). */
+    _claim(ctx) {
+      if (this.owner === null && ctx instanceof Context && !ctx.closed && ctx.principal === this.owner_principal) {
+        this.owner = ctx;
+        if (this.lifetime[0] === "context" && this.lifetime[1] === null) this.lifetime = ["context", ctx];
+      }
+    }
+
+    is_owner(ctx) {
+      if (this.released) return false;
+      this._claim(ctx);
+      return this.owner !== null && this.owner !== undefined && this.owner === ctx;
+    }
+
+    info() {
+      return new Map([["kind", this.kind], ["lifetime", this.lifetime[0]], ["owner", this.owner_principal || ""],
+        ["shared", Array.from(this.shared).sort(cp_compare)]]);
+    }
+  }
+
+  class HandleTable {
+    constructor() {
+      this.entries = new Map();
+      this.seq = 0;
+    }
+
+    get(ref) {
+      const e = this.entries.get(_key(ref));
+      return e === undefined || e.released ? null : e;
+    }
+
+    add(e) {
+      this.entries.set(_key(e.ref), e);
+      return e;
+    }
+
+    /* Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity). */
+    ending(lifetime) {
+      const out = Array.from(this.entries.values()).filter(e => e.lifetime[0] === lifetime[0] && e.lifetime[1] === lifetime[1]);
+      for (const e of out) this.entries.delete(_key(e.ref));
+      return out;
+    }
+
+    remove(e) { this.entries.delete(_key(e.ref)); }
+  }
+
+  // ------------------------------------------------------------------------------------------ host data <-> Lisse
+
+  /* A provider's argument (host data, possibly holding live handles it was given) as a Lisse value. */
+  function _host_in(rt, x, ex, depth = 0) {
+    const RefValue = L.host.RefValue;
+    if (depth > 256) throw new Fault("limit", "an argument nests too deeply");
+    if (x === null || typeof x === "boolean") return x;
+    if (typeof x === "string") return well_formed(x);
+    if (typeof x === "number") return norm(x);
+    if (Array.isArray(x)) return x.map(y => _host_in(rt, y, ex, depth + 1));
+    if (x instanceof Uint8Array) return new Bytes(x);
+    if (x instanceof Bytes) return x;
+    if (x instanceof RefValue) return new RefValue(x.type, R.from_host(x.ref, "a reference"));
+    if (x instanceof Tagged) return x.value !== NOPAY ? new Tagged(x.tag, _host_in(rt, x.value, ex, depth + 1)) : x;
+    if (x instanceof Handle) {
+      if (!ex.sees(x)) throw new Fault("closed", "a live handle of another execution");
+      if (x instanceof StreamHandle)
+        return rt.machine.call(std_env().get("stream").get(x.direction === "reader" ? "reader_of" : "writer_of"), [x]);
+      return x;
+    }
+    if (is_rec(x)) {
+      const out = new Map();
+      for (const k of rec_keys(x).sort(cp_compare)) out.set(well_formed(k), _host_in(rt, rec_get(x, k), ex, depth + 1));
+      return out;
+    }
+    throw new Fault("type", `a provider passed a JavaScript ${H.js_type(x)}, not Lisse data`);
+  }
+
+  /* A Lisse value for a provider: a stream dictionary is its handle; the rest is a host copy. */
+  function _out_host(v) {
+    if (v instanceof Map && v.get("handle") instanceof StreamHandle) return v.get("handle");
+    if (Array.isArray(v)) return v.map(_out_host);
+    if (v instanceof Map) return new Map(Array.from(v, ([k, x]) => [k, _out_host(x)]));
+    if (v instanceof Bytes || v instanceof Handle) return v;
+    return to_host(v);
+  }
+
+  function _deny_all(request) { return "deny"; }
+
+  /* Python's fnmatch.fnmatchcase (a whole-string glob: * ? [seq] [!seq]; no escapes), as a RegExp. */
+  function _glob(pat) {
+    let out = "", i = 0;
+    const n = pat.length;
+    const esc = c => c.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+    while (i < n) {
+      const c = pat[i++];
+      if (c === "*") out += "[\\s\\S]*";
+      else if (c === "?") out += "[\\s\\S]";
+      else if (c === "[") {
+        let j = i;
+        if (j < n && pat[j] === "!") j++;
+        if (j < n && pat[j] === "]") j++;
+        while (j < n && pat[j] !== "]") j++;
+        if (j >= n) out += "\\[";
+        else {
+          let stuff = pat.slice(i, j);
+          i = j + 1;
+          let neg = false;
+          if (stuff[0] === "!") {
+            neg = true;
+            stuff = stuff.slice(1);
+          }
+          let cls = "";
+          for (let k = 0; k < stuff.length; k++) {
+            if (k + 2 < stuff.length && stuff[k + 1] === "-") {
+              if (stuff[k] <= stuff[k + 2]) cls += esc(stuff[k]) + "-" + esc(stuff[k + 2]);
+              k += 2;
+            } else cls += esc(stuff[k]);
+          }
+          if (!cls) out += neg ? "[\\s\\S]" : "(?!)";
+          else out += (neg ? "[^" : "[") + cls + "]";
+        }
+      } else out += esc(c);
+    }
+    return new RegExp("^(?:" + out + ")$", "u");
+  }
+
+  // ------------------------------------------------------------------------------------------------- the mixin
+
+  const Composition = {
+
+    // administration -------------------------------------------------------------------------------------------
+
+    /* Give a provider operation authority of its own (spec/composition.md §4.1): used only by invocations that
+       operation makes with authority "provider", decided by `policy` alone (Lisse source, a canonical AST, a Lisse
+       function or a JavaScript function). */
+    grant(provider_id, operation, policy) {
+      if (!this.providers.has(provider_id)) throw new Error(`no provider ${JSON.stringify(provider_id)}`);
+      const p = this.providers.get(provider_id);
+      if (!p.effects.has(operation) && !(p.composites && p.composites.has(operation)))
+        throw new Error(`${provider_id} has no operation ${JSON.stringify(operation)}`);
+      if (typeof policy === "string") policy = this.run(policy);
+      else if (typeof policy !== "function" && !L.stdlib.is_fn(policy) && (Array.isArray(policy) || is_rec(policy)))
+        policy = this.evaluate(policy);
+      const ctx = new Context(this, `provider:${provider_id}`, policy);
+      ctx.grant = [provider_id, operation];
+      const k = _gkey(provider_id, operation);
+      const old = this.grants.get(k);
+      if (old !== undefined) old.set_policy(_deny_all);
+      this.grants.set(k, ctx);
+      return ctx;
+    },
+
+    /* Withdraw a grant: from the next decision, also for invocations in flight and handles obtained with it. */
+    revoke(provider_id, operation) {
+      const k = _gkey(provider_id, operation);
+      const ctx = this.grants.get(k);
+      if (ctx !== undefined) {
+        this.grants.delete(k);
+        ctx.set_policy(_deny_all);
+      }
+    },
+
+    _close_context(ctx) {
+      for (const e of this.table.ending(["context", ctx])) for (const r of this._release_entry(e)) _abandon(r);
+    },
+
+    // the handle table -----------------------------------------------------------------------------------------
+
+    _runtime_types(provider_id) {
+      const out = new Set();
+      for (const [t, i] of this.rinfo) if (i.runtime && i.provider === provider_id) out.add(t);
+      return out;
+    },
+
+    /* Record the runtime resources of provider_id a result holds (made now: owned by the deciding context, for
+       this execution). */
+    _adopt(provider_id, v, ex, state) {
+      const types = this._runtime_types(provider_id);
+      if (!types.size) return;
+      const RefValue = L.host.RefValue;
+      const owner = this._authority(ex, state);
+      const work = [v];
+      while (work.length) {
+        const x = work.pop();
+        if (Array.isArray(x)) work.push(...x);
+        else if (x instanceof Map) work.push(...x.values());
+        else if (x instanceof Tagged && x.value !== NOPAY) work.push(x.value);
+        else if (x instanceof RefValue) {
+          if (types.has(x.type) && this.table.get(x) === null)
+            this.table.add(new Entry("resource", x, null, provider_id, owner, ["execution", ex]));
+          work.push(...R.nested(x.ref));
+        }
+      }
+    },
+
+    /* End a handle: a runtime resource's provider is told; a live handle is closed (a writer aborted). Gives the
+       promises of asynchronous releases. */
+    _release_entry(e) {
+      e.released = true;
+      const out = [];
+      try {
+        let r = null;
+        if (e.kind === "resource") {
+          const info = this.rinfo.get(e.ref.type);
+          const f = info !== undefined ? info.release : null;
+          if (f !== null && f !== undefined) r = f(typeof e.ref.ref !== "string" ? R.to_host(e.ref.ref) : e.ref.ref);
+        } else {
+          const h = e.obj;
+          if (h instanceof StreamHandle && !h.closed) {
+            h.closed = true;
+            r = h.direction === "writer" ? (typeof h.end.abort === "function" ? h.end.abort() : null) : h.end.close();
+          } else if (h instanceof Watch && !h.closed) {
+            h.release();
+            h.closed = true;
+          } else if (h instanceof _State) h.closed = true;
+        }
+        if (is_thenable(r)) {
+          r.then(undefined, () => {});
+          out.push(r);
+        }
+      } catch (ex) { /* released regardless */ }
+      return out;
+    },
+
+    // authority --------------------------------------------------------------------------------------------------
+
+    _nested_state(ectx, authority, enter = true) {
+      const st = ectx._state !== null && ectx._state !== undefined ? ectx._state : new State();
+      const frame = { provider: ectx._op.provider, operation: ectx._op.name, principal: ectx.principal };
+      if (authority === null || authority === undefined || authority === "caller") return enter ? st.enter(frame) : st;
+      const frames = st.frames.concat(enter ? [frame] : []);
+      if (authority === "provider") {
+        const g = this.grants.get(_gkey(ectx._op.provider, ectx._op.local));
+        if (g === undefined)
+          throw new Fault("denied", `${ectx._op.name} has no authority of its own (the administrator grants it with ` +
+            "runtime.grant)");
+        return new State([], [], g, frames, "provider");
+      }
+      if (is_rec(authority) && rec_keys(authority).length === 1 && rec_keys(authority)[0] === "restrict") {
+        const pol = this._grant_policy(rec_get(authority, "restrict"));
+        const base = enter ? st.enter(frame) : st;
+        return base.restrict(pol, "delegated");
+      }
+      throw new Fault("arg", "authority is \"caller\", \"provider\" or {\"restrict\": {actions?, resources?, under?}}");
+    },
+
+    /* A restriction stated as data (spec/composition.md §4.1): a JavaScript policy. */
+    _grant_policy(g) {
+      const RefValue = L.host.RefValue;
+      if (!is_rec(g) || !rec_keys(g).every(k => ["actions", "resources", "under"].includes(k)))
+        throw new Fault("arg", "a restriction is {actions?: [glob], resources?: [Ref], under?: [Ref]}");
+      const get = k => { const v = rec_get(g, k); return v === undefined ? null : v; };
+      const actions = get("actions");
+      if (actions !== null && !(Array.isArray(actions) && actions.every(a => typeof a === "string")))
+        throw new Fault("arg", "a restriction's actions are a list of globs");
+      const globs = actions === null ? null : actions.map(_glob);
+      const refs = k => {
+        const v = get(k);
+        if (v === null) return null;
+        if (!Array.isArray(v) || !v.every(r => r instanceof RefValue))
+          throw new Fault("arg", `a restriction's ${k} is a list of references`);
+        const out = new Set();
+        for (const r of v) {
+          let c;
+          try {
+            c = this._canonical(r);
+          } catch (f) {
+            if (!(f instanceof Fault)) throw f;
+            continue;                 // a reference that isn't valid allows nothing
+          }
+          out.add(_key(c));
+        }
+        return out;
+      };
+      const resources = refs("resources"), under = refs("under");
+      return request => {
+        if (globs !== null && !globs.some(re => re.test(request.get("action")))) return "deny";
+        const rs = request.get("resources"), locs = request.get("locations");
+        for (let i = 0; i < Math.min(rs.length, locs.length); i++) {
+          if (resources !== null && !resources.has(_key(rs[i]))) return "deny";
+          if (under !== null && !locs[i].some(c => under.has(_key(c)))) return "deny";
+        }
+        if ((resources !== null || under !== null) && !rs.length) return "deny";
+        return "allow";
+      };
+    },
+
+    // nested calls -----------------------------------------------------------------------------------------------
+
+    _ctx_allows(ectx, action, ref, args, via, authority) {
+      const RefValue = L.host.RefValue;
+      const ex = ectx._exec, op = ectx._op;
+      let st, vias = [];
+      try {
+        if (!(ref instanceof RefValue)) ref = new RefValue(ref[0], R.from_host(ref[1], "a reference"));
+        st = this._nested_state(ectx, authority, false);
+        const own = this.rtypes.has(ref.type) && this.rtypes.get(ref.type)[0] === op.provider && !R.nested(ref.ref).length;
+        ref = own ? ref : this._canonical(ref);
+        this._usable(ref, this._authority(ex, st));
+        for (let v of via || []) {
+          if (!(v instanceof RefValue)) v = new RefValue(v[0], v[1]);
+          const mine = this.rtypes.has(v.type) && this.rtypes.get(v.type)[0] === op.provider && !R.nested(v.ref).length;
+          vias.push(mine ? v : this._canonical(v));     // its own references as it gives them (E7)
+        }
+      } catch (f) {
+        if (!(f instanceof Fault) || f.fatal) throw f;
+        return false;
+      }
+      const d = this._decide(ex, st, op, args !== null && args !== undefined ? args : new Map(), [ref], action,
+        !!(via && via.length), vias);
+      return d === "allow";
+    },
+
+    _run_ext(ex, m, st) {
+      if (!(m instanceof Extension)) throw new Fault("type", `expected an Extension, got ${describe(m)}`);
+      if (ex.is_async) return this._drive_async(steps(this.machine, m, st), ex);
+      return this._drive_sync(steps(this.machine, m, st), ex);
+    },
+
+    _nested_invoke(ectx, name, args, authority) {
+      const ex = ectx._exec;
+      if (ex.done) throw new Fault("cancelled", "the execution has ended");
+      if (typeof name !== "string") throw new Fault("type", "an operation is named by its full name (\"ns.op\")");
+      const st = this._nested_state(ectx, authority);
+      const vals = _host_in(this, args, ex);
+      const op = this.ops.get(name);
+      let r;
+      if (op !== undefined && op.command === null) {       // a composite: a Lisse function of one argument
+        const dot = name.lastIndexOf(".");
+        const fn = this._env.get(name.slice(0, dot)).get(name.slice(dot + 1));
+        const arg = vals.size === 1 && vals.has("of") ? vals.get("of") : vals;
+        r = this._run_ext(ex, this.machine.call(fn, [arg]), st);
+      } else {
+        if (_std_ops().has(name) || op === undefined) throw new Fault("no_command", `this host has no provider operation ${name}`);
+        r = this._request(new Invocation(name, vals, st), ex);
+      }
+      return _then(r, _out_host);
+    },
+
+    _nested_resolve(ectx, iface, ref) {
+      const RefValue = L.host.RefValue;
+      iface = _iface_id(iface);
+      if (!(ref instanceof RefValue)) throw new Fault("type", `resolve: expected a Ref, got ${describe(ref)}`);
+      const found = this.registry.find(iface, ref.type);
+      if (found === null) throw new Fault("no_implementation", `nothing implements ${iface} for ${ref.type}`);
+      const out = new Map();
+      for (const k of Array.from(found[1].keys()).sort(cp_compare)) {
+        const opname = found[1].get(k);
+        const op = this.ops.get(opname);
+        const bind = op.command === null ? new Map([["of", ref]]) : (op.targets.length ? new Map([[op.targets[0], ref]]) : new Map());
+        out.set(k, new Map([["bind", bind], ["operation", opname]]));
+      }
+      return out;
+    },
+
+    _entered(ectx) {
+      return ectx._state !== null && ectx._state !== undefined
+        ? ectx._state.enter({ provider: ectx._op.provider, operation: ectx._op.name, principal: ectx.principal })
+        : new State();
+    },
+
+    _nested_discover(ectx, iface, args) {
+      const ex = ectx._exec;
+      const st = this._entered(ectx);
+      const r = _std_ops().get("interfaces.discover").handler(this, ex, st,
+        new Map([["args", _host_in(this, args, ex)], ["interface", iface]]));
+      const by_handler = new Map();
+      for (const [n, o] of this.ops) if (o.command === null) by_handler.set(o.handler, n);
+      return _then(r, ds => ds.map(d => new Map(Array.from(d, ([k, v]) =>
+        [k, typeof v.field_types === "function" ? v.name : (by_handler.get(v) || "")]))));
+    },
+
+    _nested_std(ectx, name, args) {
+      const ex = ectx._exec;
+      const st = this._entered(ectx);
+      const std = _std_ops().get(name);
+      const a = this.machine.call(T.CHECK, [_host_in(this, args, ex), std.command.input, `${name}: input`]);
+      return _then(std.handler(this, ex, st, a), _out_host);
+    },
+
+    _stream_of(ex, h) {
+      if (h instanceof Map && h.get("handle") instanceof StreamHandle) h = h.get("handle");
+      if (!(h instanceof StreamHandle) || !ex.sees(h)) throw new Fault("closed", "not a stream of this execution");
+      return h;
+    },
+
+    _nested_stream(ectx, method, h, other = null) {
+      const ex = ectx._exec;
+      h = this._stream_of(ex, h);
+      const st = ectx._state, ops = _std_ops();
+      if (method === "read") {
+        return _then(ops.get("stream.read").handler(this, ex, st, new Map([["stream", h]])), o => {
+          if (o === NONE || (o instanceof Tagged && o.value === NOPAY)) return END;
+          return o.value instanceof Bytes ? o.value : _out_host(o.value);
+        });
+      }
+      if (method === "write")
+        return ops.get("stream.write").handler(this, ex, st, new Map([["item", _host_in(this, other, ex)], ["stream", h]]));
+      if (method === "close") return ops.get("stream.close").handler(this, ex, st, new Map([["stream", h]]));
+      if (method === "abort") {
+        if (h.closed) return null;
+        h.closed = true;
+        const f = h.direction === "writer" ? h.end.abort : h.end.close;
+        return typeof f === "function" ? f.call(h.end) : null;
+      }
+      if (method === "pipe")
+        return ops.get("stream.pipe").handler(this, ex, st, new Map([["sink", this._stream_of(ex, other)], ["source", h]]));
+      throw new Fault("arg", `no stream method ${method}`);
+    },
+
+    _nested_watch(ectx, w, after) {
+      const ex = ectx._exec;
+      if (!(w instanceof Watch) || !ex.sees(w)) throw new Fault("closed", "not a watch of this execution");
+      const ops = _std_ops();
+      if (after === null || after === undefined)
+        return _out_host(ops.get("watch.snapshot").handler(this, ex, ectx._state, new Map([["watch", w]])));
+      return _then(ops.get("watch.next").handler(this, ex, ectx._state, new Map([["after", after], ["watch", w]])),
+        _out_host);
+    },
+
+    // composites and provider authority in Lisse -----------------------------------------------------------------
+
+    /* A composite operation's function, wrapped so what it gives runs one invocation deeper in the provenance (with
+       a token only the host holds: extension.as_provider finds its grant by it). */
+    _framed(fn, provider_id, local, full) {
+      const tok = new _FrameToken(provider_id, local, full);
+      return this.machine.call(std_env().get("extension").get("_framed"), [fn, tok, _std_ops().get("std.frame").command]);
+    },
+
+    _implements(rtype, iface) {
+      const info = this.rinfo.get(rtype);
+      return this.registry.impls.has(JSON.stringify([iface, rtype])) ||
+        (info !== undefined && (info.interfaces || []).includes(iface));
+    },
+  };
+
+  for (const [k, f] of Object.entries(Composition)) {
+    Object.defineProperty(HS.Hosting.prototype, k, { value: f, writable: true, configurable: true });
+  }
+
+  class _FrameToken extends Handle {
+    constructor(provider, local, full) {
+      super();
+      this.provider = provider;
+      this.local = local;
+      this.full = full;
+    }
+  }
+  _FrameToken.prototype.DESCRIBE = "Frame";
+
+  // ---------------------------------------------------------------------------------------- standard operations
+
+  _std("std.frame", (rt, ex, st, a) => {
+    const tok = a.get("token");
+    if (!(tok instanceof _FrameToken)) throw new Fault("type", "a frame needs the host's token");
+    const ctx = rt._authority(ex, st);
+    const frame = { provider: tok.provider, operation: tok.full, principal: _principal(ctx), token: tok };
+    return rt._run_ext(ex, a.get("computation"), (st || new State()).enter(frame));
+  });
+
+  _std("extension.as_provider", (rt, ex, st, a) => {
+    const tok = st !== null && st !== undefined && st.frames.length ? st.frames[st.frames.length - 1].token : undefined;
+    if (tok === undefined || tok === null)
+      throw new Fault("denied", "extension.as_provider: only a provider's composite operation has authority of its own");
+    const g = rt.grants.get(_gkey(tok.provider, tok.local));
+    if (g === undefined)
+      throw new Fault("denied", `${tok.full} has no authority of its own (the administrator grants it with runtime.grant)`);
+    return rt._run_ext(ex, a.get("computation"), new State([], [], g, st.frames, "provider"));
+  });
+
+  function _ref_arg(v, what) {
+    if (!(v instanceof L.host.RefValue)) throw new Fault("type", `${what}: expected a Ref, got ${describe(v)}`);
+    return v;
+  }
+
+  function _std_located(rt, ex, ref, then) {
+    const [c, chain] = rt._locate(ref);
+    rt._usable(c, rt._authority(ex, null));
+    return then(c, chain);
+  }
+
+  _std("resource.parent", (rt, ex, st, a) =>
+    _std_located(rt, ex, _ref_arg(a.get("ref"), "resource.parent"),
+      (c, chain) => (chain.length > 1 ? new Tagged("some", chain[1]) : NONE)));
+
+  _std("resource.ancestors", (rt, ex, st, a) =>
+    _std_located(rt, ex, _ref_arg(a.get("ref"), "resource.ancestors"), (c, chain) => chain.slice(1)));
+
+  _std("resource.within", (rt, ex, st, a) => {
+    const ref = _ref_arg(a.get("ref"), "resource.within"), root = _ref_arg(a.get("root"), "resource.within");
+    const [, chain] = rt._locate(ref);
+    const k = _key(rt._canon(root));
+    return chain.some(x => _key(x) === k);
+  });
+
+  function _conversions_for(rt, c) {
+    const out = [];
+    for (const [to, cands] of rt.conv)
+      if (cands.some(([, src]) => src === c.type || rt._implements(c.type, src))) out.push(to);
+    return out.sort(cp_compare);
+  }
+
+  _std("resource.convert", (rt, ex, st, a) => {
+    const ref = _ref_arg(a.get("ref"), "resource.convert"), to = a.get("to");
+    const c = rt._canon(ref);
+    let cands = (rt.conv.get(to) || []).filter(([, src]) => src === c.type || rt._implements(c.type, src));
+    if (cands.length > 1) {
+      const want = rt.registry.prefer.get(JSON.stringify(["convert:" + to, c.type]));
+      cands = cands.filter(x => x[0] === want);
+      if (cands.length !== 1) throw new Fault("ambiguous", `several conversions of ${c.type} to ${to} and no preference`);
+    }
+    if (!cands.length) throw new Fault("no_implementation", `nothing converts ${c.type} to ${to}`);
+    return rt._canon(new L.host.RefValue(to, new Map([["of", c]])));
+  });
+
+  _std("resource.conversions", (rt, ex, st, a) => _conversions_for(rt, rt._canon(_ref_arg(a.get("ref"), "resource.conversions"))));
+
+  // handles ----------------------------------------------------------------------------------------------------
+
+  /* A decided standard operation on a handle: the entry, after the owner/access rule and the policy. */
+  function _handle_op(rt, ex, st, name, action, ref, args, owner_only = true) {
+    const ctx = rt._authority(ex, st);
+    const op = new Operation(name, "std", action, ["ref"], false, null, null);
+    const info = rt.rinfo.get(ref.type);
+    const e = info !== undefined && info.runtime ? rt.table.get(ref) : null;
+    if (e === null || !(owner_only ? e.is_owner(ctx) : e.accessible(ctx))) throw new Fault("denied", refusal(op, "deny"));
+    const full = new Map(args).set("ref", ref);
+    rt._check(ex, st, op, new Map(Array.from(full.keys()).sort(cp_compare).map(k => [k, full.get(k)])), [e.ref]);
+    return [e, ctx];
+  }
+
+  _std("handle.promote", (rt, ex, st, a) => {
+    const ref = _ref_arg(a.get("ref"), "handle.promote");
+    if (a.get("lifetime") !== "context") throw new Fault("arg", "handle.promote: the lifetime is \"context\"");
+    const [e, ctx] = _handle_op(rt, ex, st, "handle.promote", "handle.promote", ref, new Map([["lifetime", a.get("lifetime")]]));
+    if (!(ctx instanceof Context)) throw new Fault("unsupported", "handle.promote: the execution has no context");
+    rt.table.remove(e);
+    e.lifetime = ["context", ctx];
+    rt.table.add(e);
+    if (e.kind === "live") e.obj.promoted = true;
+    return null;
+  });
+
+  _std("handle.share", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.share", "handle.share", _ref_arg(a.get("ref"), "handle.share"),
+      new Map([["principal", a.get("principal")]]));
+    e.shared.add(a.get("principal"));
+    return null;
+  });
+
+  _std("handle.unshare", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.unshare", "handle.share", _ref_arg(a.get("ref"), "handle.unshare"),
+      new Map([["principal", a.get("principal")]]));
+    e.shared.delete(a.get("principal"));
+    return null;
+  });
+
+  _std("handle.transfer", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.transfer", "handle.transfer", _ref_arg(a.get("ref"), "handle.transfer"),
+      new Map([["principal", a.get("principal")]]));
+    rt.table.remove(e);
+    e.owner = null;
+    e.owner_principal = a.get("principal");
+    e.shared.delete(a.get("principal"));
+    e.lifetime = ["context", null];         // the receiving principal's context that claims it (C3)
+    if (e.kind === "live") e.obj.promoted = true;
+    rt.table.add(e);
+    return null;
+  });
+
+  _std("handle.release", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.release", "handle.release", _ref_arg(a.get("ref"), "handle.release"), new Map());
+    rt.table.remove(e);
+    const waits = rt._release_entry(e);
+    if (waits.length && ex.is_async) return Promise.allSettled(waits).then(() => null);
+    for (const w of waits) _abandon(w);
+    return null;
+  });
+
+  _std("handle.info", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.info", "handle.read", _ref_arg(a.get("ref"), "handle.info"), new Map(), false);
+    return e.info();
+  });
+
+  _std("handle.export", (rt, ex, st, a) => {
+    let h = a.get("handle");
+    if (h instanceof Map && h.get("handle") instanceof StreamHandle) h = h.get("handle");
+    if (h instanceof TaskPromise) throw new Fault("unsupported", "handle.export: a promise belongs to its execution");
+    if (!(h instanceof StreamHandle || h instanceof Watch || h instanceof _State) || !ex.sees(h))
+      throw new Fault("type", `handle.export: expected a live handle of this execution, got ${describe(h)}`);
+    if (h.closed) throw new Fault("closed", "handle.export: the handle is closed");
+    const ctx = rt._authority(ex, st);
+    rt.table.seq += 1;
+    const ref = new L.host.RefValue(HANDLE_TYPE, rt.table.seq);
+    const op = new Operation("handle.export", "std", "handle.export", ["ref"], false, null, null);
+    rt._check(ex, st, op, new Map([["ref", ref]]), [ref]);
+    rt.table.add(new Entry("live", ref, h, null, ctx, ["execution", ex]));
+    return ref;
+  });
+
+  _std("handle.import", (rt, ex, st, a) => {
+    const [e] = _handle_op(rt, ex, st, "handle.import", "handle.import", _ref_arg(a.get("ref"), "handle.import"),
+      new Map(), false);
+    if (e.kind !== "live") throw new Fault("type", "handle.import: not a live handle (use the resource's operations)");
+    const h = e.obj;
+    if (h.closed) throw new Fault("closed", "handle.import: the handle is closed");
+    if (!ex.sees(h)) ex.imported.push(h);
+    if (h instanceof StreamHandle)
+      return rt.machine.call(std_env().get("stream").get(h.direction === "reader" ? "reader_of" : "writer_of"), [h]);
+    return h;
+  });
+
+  L.composition = { Composition, HandleTable, Entry, _host_in, _out_host, _glob, _FrameToken };
 })();
 // ---- js/lisse/runtime.js
 /* The embedding API (spec/embedding.md). Port of lisse/runtime.py.
@@ -8774,11 +10607,11 @@
   const { Host, HostCall } = L.host;
   const { is_rec, rec_keys, rec_has, rec_get, is_thenable, js_type, lib_has, lib_get } = H;
 
-  /* new Runtime(host = null, {poll, modules} = {}). host: a Host (or null: no commands); its environment
+  /* new Runtime(host = null, {poll, modules, audit} = {}). host: a Host (or null: no commands); its environment
      (namespaces, domain) is read once, here. modules: a loader, name -> source | module envelope | null
      (spec/modules.md), e.g. DictLoader({...}) or DirectoryLoader(path). */
   class Runtime extends L.hosting.Hosting {
-    constructor(host = null, { poll = null, modules = null } = {}) {
+    constructor(host = null, { poll = null, modules = null, audit = null } = {}) {
       super();
       if (host !== null && host !== undefined && !(host instanceof Host)) throw new TypeError("host must be a Lisse Host");
       this.host = host === undefined ? null : host;
@@ -8789,6 +10622,8 @@
         if (this._env.has(ns)) throw new Error(`the host's ${JSON.stringify(ns)} is a standard namespace of the extension library`);
         this._env.set(ns, rec);
       }
+      this.audit = audit;       // audit(record): every decision (spec/composition.md §4.3)
+      this._env.set("resource", new Map(this._env.get("resource")).set("info", L.hosting._info_native(this)));
       this.machine = L.init.machine(this._env, poll);
       this.modules = modules === null || modules === undefined ? null
         : new L.modules.Modules(modules, name => this._reserved(name), (e, b) => this._eval_module(e, b), poll);
@@ -8890,7 +10725,8 @@
   /* A fault from host code, rebuilt as a plain Fault of Lisse data: its code a non-empty Str (else `failed`), its
      message a Str. A host may raise `cancelled`; Lisse's own fatal codes become `failed`. */
   function host_fault(f) {
-    if (f.lisse_own && f.constructor === Fault) return f;
+    // (a fault of host code never keeps origin "program": rebuilt below without it, spec/composition.md §7.1)
+    if (f.lisse_own && f.constructor === Fault && (f.origin === null || f.origin === undefined)) return f;
     const code = f.code, msg = f.message;
     if (typeof code !== "string" || !code)
       return new Fault("failed", `the host failed with a malformed fault (${js_type(code)} code)`);
@@ -9291,7 +11127,7 @@
           rec = this.evaluate(this.compiled.get(name), this.bindings(plans));
         } catch (f) {
           if (!(f instanceof Fault) || f.code === "cancelled" || f.code === "internal") throw f;
-          throw new Fault(f.code, `in module ${name}: ${f.message}`);
+          throw new Fault(f.code, `in module ${name}: ${f.message}`, f.origin);
         }
         if (!(rec instanceof Map)) throw module_fault(`module ${name} is not a record of bindings`);
         this.loaded.set(name, rec);
@@ -9311,7 +11147,7 @@
 // ---- js/lisse/std.js
 /* GENERATED by tools/js_std.py from lisse/std/*.lis and lisse/hosting.py: do not edit. Run
  * `python3 tools/js_std.py` after changing them (tests/test_js_extension.py checks this file is current). */
-(function () { (globalThis.Lisse || (globalThis.Lisse = {})).STD_AST = {"bind1":["fn",["f","x"],["fn",[],["f","x"]]],"modules":{"async":["let",{"spawn":["fn",["m"],[["get","native",["quote","spawn"]],{"computation":"m"}]]},["let",{"await":["fn",["p"],[["get","native",["quote","await"]],{"promise":"p"}]]},["let",{"poll":["fn",["p"],[["get","native",["quote","poll"]],{"promise":"p"}]]},["let",{"cancel":["fn",["task"],[["get","task",["quote","cancel"]]]]},["let",{"sleep":["fn",["seconds"],[["get","native",["quote","sleep"]],{"seconds":"seconds"}]]},["let",{"race":["fn",["ms"],["let",{"%C1":["as_dictionary","Extension"]},[["get","%C1",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],[["get","%C1",["quote","flat_map"]],[["get","native",["quote","await_any"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}],["fn",["i"],[["get","%C1",["quote","flat_map"]],["traverse","tasks",["fn",["t"],[["get","t",["quote","cancel"]]]],"Extension"],["fn",["_"],["in_context","%C1",["await",["get",["get","tasks","i"],["quote","promise"]]]]]]]]]]]]},["let",{"all":["fn",["ms"],["let",{"%C2":["as_dictionary","Extension"]},[["get","%C2",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],["in_context","%C2",[["get","native",["quote","join"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}]]]]]]},["let",{"timeout":["fn",["m","seconds"],["race",["list","m",[["get","Extension",["quote","flat_map"]],["sleep","seconds"],["fn",["%x3"],[["get","native",["quote","timeout"]],{"seconds":"seconds"}]]]]]]},{"all":"all","await":"await","cancel":"cancel","poll":"poll","race":"race","sleep":"sleep","spawn":"spawn","timeout":"timeout"}]]]]]]]],"auth":["let",{"allow":["tag",["quote","allow"]]},["let",{"ask":["tag",["quote","ask"]]},["let",{"deny":["tag",["quote","deny"]]},["let",{"rank":["fn",["d"],["if",["eq","d","allow"],0,["if",["eq","d","ask"],1,2]]]},["let",{"intersect":["fn",["a","b"],["if",["gte",["rank","a"],["rank","b"]],["if",["eq",["rank","a"],2],"deny","a"],["if",["eq",["rank","b"],2],"deny","b"]]]},["let",{"allow_all":["fn",["%x1"],"allow"]},["let",{"deny_all":["fn",["%x2"],"deny"]},["let",{"both":["fn",["p","q"],["fn",["r"],["intersect",["p","r"],["q","r"]]]]},["let",{"all_of":["fn",["ps"],["fn",["r"],["reduce","ps","allow",["fn",["d","p"],["intersect","d",["p","r"]]]]]]},["let",{"when":["fn",["pred","d"],["fn",["r"],["if",["pred","r"],"d","deny"]]]},["let",{"rules":["fn",["rs"],["fn",["r"],["match",["find","rs",["fn",["x"],[["get","x",0],"r"]]],[["tag","some","x"],["get","x",1]],[["tag","none"],"deny"]]]]},["let",{"on_resources":["fn",["pred"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","resources"]],"pred"],true,false],false]]]},{"all_of":"all_of","allow":"allow","allow_all":"allow_all","ask":"ask","both":"both","deny":"deny","deny_all":"deny_all","intersect":"intersect","on_resources":"on_resources","rank":"rank","rules":"rules","when":"when"}]]]]]]]]]]]],"extension":["let",{"pure":["fn",["x"],[["get","Extension",["quote","pure"]],"x"]]},["let",{"map":["fn",["m","f"],[["get","Extension",["quote","map"]],"m","f"]]},["let",{"flat_map":["fn",["m","f"],[["get","Extension",["quote","flat_map"]],"m","f"]]},["let",{"sequence":["fn",["ms"],[["get","Extension",["quote","sequence"]],"ms"]]},["let",{"restrict":["fn",["policy","m"],[["get","Extension",["quote","restrict"]],"policy","m"]]},["let",{"sudo":["fn",["m"],[["get","Extension",["quote","sudo"]],"m"]]},["let",{"seq":["fn",["m","k"],[["get","Extension",["quote","flat_map"]],"m",["fn",["%x1"],"k"]]]},{"flat_map":"flat_map","map":"map","pure":"pure","restrict":"restrict","seq":"seq","sequence":"sequence","sudo":"sudo"}]]]]]]],"interfaces":["let",{"interface":["fn",["id","shape"],{"id":"id","shape":"shape"}]},["let",{"resolve":["fn",["i","ref"],["match","i",[{"id":"id","shape":"shape"},[["get","Extension",["quote","map"]],[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}],["fn",["d"],["let",{"s":["shape",["get","ref",["quote","type"]]]},["check","d",["if",["conforms","s","Map"],["Record","s",{"open":true}],"s"],["add",["add",["add",["quote","interfaces.resolve: "],"id"],["quote"," for "]],["get","ref",["quote","type"]]]]]]]],["_",[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}]]]]},["let",{"discover":["fn",["i",{"default":{},"name":"args"}],[["get","native",["quote","discover"]],{"args":"args","interface":"i"}]]},{"discover":"discover","interface":"interface","resolve":"resolve"}]]],"stream":["let",{"reader_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","read":["fn",[],[["get","native",["quote","read"]],{"stream":"h"}]]}]},["let",{"writer_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","write":["fn",["x"],[["get","native",["quote","write"]],{"item":"x","stream":"h"}]]}]},["let",{"of_list":["fn",["xs"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","pure"]],null]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["lt","i",["len","xs"]],[["get","Extension",["quote","map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x1"],["some",["get","xs","i"]]]],[["get","Extension",["quote","pure"]],"none"]]]]]}]]]},["let",{"s_map":["fn",["input","f"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["some",["f","x"]]],[["tag","none"],"none"]]]]]}]},["letrec",{"s_filter":["fn",["input","pred"],{"close":["get","input",["quote","close"]],"read":["fn",[],["letrec",{"go":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["if",["pred","x"],[["get","Extension",["quote","pure"]],"o"],["go"]]],[["tag","none"],[["get","Extension",["quote","pure"]],"none"]]]]]]},["go"]]]}]},["let",{"s_take":["fn",["input","n"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["gte","i","n"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x2"],"none"]],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x3"],[["get","input",["quote","read"]]]]]]]]]}]]]},["let",{"s_concat":["fn",["a","b"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":false}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","close"]]],["fn",["%x5"],[["get","b",["quote","close"]]]]]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["on_b"],["if","on_b",[["get","b",["quote","read"]]],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","_"],[["get","Extension",["quote","pure"]],"o"]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":true}],["fn",["%x4"],[["get","b",["quote","read"]]]]]]]]]]]]]}]]]},["let",{"collect":["fn",["input"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["go",["concat",["list","acc",["list","x"]]]]],[["tag","none"],[["get","Extension",["quote","pure"]],"acc"]]]]]]},["go",["list"]]]]},["let",{"fold":["fn",["input","init","step"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["match",["step","acc","x"],[["tag","more","a"],["go","a"]],[["tag","stop","a"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x6"],"a"]]]]],[["tag","none"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x7"],"acc"]]]]]]]},["go","init"]]]},["let",{"copy":["fn",["input","output"],["if",["if",["has","input",["quote","handle"]],["if",["has","output",["quote","handle"]],true,false],false],[["get","native",["quote","pipe"]],{"sink":["get","output",["quote","handle"]],"source":["get","input",["quote","handle"]]}],["letrec",{"go":["fn",["n"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],[["get","Extension",["quote","flat_map"]],[["get","output",["quote","write"]],"x"],["fn",["%x8"],["go",["add","n",1]]]]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","close"]]],["fn",["%x9"],[["get","Extension",["quote","map"]],[["get","output",["quote","close"]]],["fn",["%x10"],"n"]]]]]]]]]},["go",0]]]]},["let",{"map":"s_map"},["let",{"filter":"s_filter"},["let",{"take":"s_take"},["let",{"concat":"s_concat"},["let",{"Replayable":{"id":["quote","std.stream:Replayable"],"shape":["fn",["T"],{"open":["Fn",["list"],["Extension","Any"]]}]}},["let",{"Seekable":{"id":["quote","std.stream:Seekable"],"shape":["fn",["T"],{"open_at":["Fn",["list",{"offset":"Int"}],["Extension","Any"]]}]}},["let",{"Retained":{"id":["quote","std.stream:Retained"],"shape":["fn",["T"],{"bounds":["Fn",["list"],["Extension",{"end":"Int","start":"Int"}]],"tail":["Fn",["list",{"follow":"Bool","offset":"Int"}],["Extension","Any"]]}]}},{"Replayable":"Replayable","Retained":"Retained","Seekable":"Seekable","collect":"collect","concat":"concat","copy":"copy","filter":"filter","fold":"fold","map":"map","of_list":"of_list","reader_of":"reader_of","s_concat":"s_concat","s_filter":"s_filter","s_map":"s_map","s_take":"s_take","take":"take","writer_of":"writer_of"}]]]]]]]]]]]]]]]]],"watch":["let",{"map":["fn",["w","f"],["tag",["quote","watch_map"],{"f":"f","source":"w"}]]},["let",{"zip":["fn",["a","b"],["tag",["quote","watch_zip"],{"a":"a","b":"b"}]]},["letrec",{"snapshot":["fn",["w"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","source"]]],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot",["get","d",["quote","a"]]],["fn",["x"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","b"]]],["fn",["y"],{"revision":{"a":["get","x",["quote","revision"]],"b":["get","y",["quote","revision"]]},"value":["list",["get","x",["quote","value"]],["get","y",["quote","value"]]]}]]]]],["_",[["get","native",["quote","snapshot"]],{"watch":"w"}]]]]},["letrec",{"next":["fn",["w","after"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["next",["get","d",["quote","source"]],"after"],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot","w"],["fn",["s"],["if",["if",["gt",["get",["get","s",["quote","revision"]],["quote","a"]],["get","after",["quote","a"]]],true,["if",["gt",["get",["get","s",["quote","revision"]],["quote","b"]],["get","after",["quote","b"]]],true,false]],[["get","Extension",["quote","pure"]],"s"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","first_change"]],{"a":["next",["get","d",["quote","a"]],["get","after",["quote","a"]]],"b":["next",["get","d",["quote","b"]],["get","after",["quote","b"]]]}],["fn",["%x1"],["snapshot","w"]]]]]]],["_",[["get","native",["quote","next"]],{"after":"after","watch":"w"}]]]]},{"map":"map","next":"next","snapshot":"snapshot","zip":"zip"}]]]]},"types":{"async.await":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.await_any":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.cancel":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.fail":{"$type":["Record",{"error":"Any"},{"open":false,"optional":[]}]},"async.join":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.poll":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.sleep":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"async.spawn":{"$type":["Record",{"computation":"Any"},{"open":false,"optional":[]}]},"async.timeout":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"interfaces.discover":{"$type":["Record",{"args":"Any","interface":"Any"},{"open":false,"optional":[]}]},"interfaces.resolve":{"$type":["Record",{"interface":"Any","ref":"Any"},{"open":false,"optional":[]}]},"std.get":{"$type":["Record",{"state":"Any"},{"open":false,"optional":[]}]},"std.put":{"$type":["Record",{"state":"Any","value":"Any"},{"open":false,"optional":[]}]},"std.state":{"$type":["Record",{"initial":"Any"},{"open":false,"optional":[]}]},"stream.close":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.pipe":{"$type":["Record",{"sink":"Any","source":"Any"},{"open":false,"optional":[]}]},"stream.read":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.write":{"$type":["Record",{"item":"Any","stream":"Any"},{"open":false,"optional":[]}]},"watch.first_change":{"$type":["Record",{"a":"Any","b":"Any"},{"open":false,"optional":[]}]},"watch.next":{"$type":["Record",{"after":"Int","watch":"Any"},{"open":false,"optional":[]}]},"watch.snapshot":{"$type":["Record",{"watch":"Any"},{"open":false,"optional":[]}]}}}; })();
+(function () { (globalThis.Lisse || (globalThis.Lisse = {})).STD_AST = {"bind1":["fn",["f","x"],["fn",[],["f","x"]]],"framed":["fn",["f","t","frame"],["fn",["x"],["frame",{"computation":["f","x"],"token":"t"}]]],"modules":{"async":["let",{"spawn":["fn",["m"],[["get","native",["quote","spawn"]],{"computation":"m"}]]},["let",{"await":["fn",["p"],[["get","native",["quote","await"]],{"promise":"p"}]]},["let",{"poll":["fn",["p"],[["get","native",["quote","poll"]],{"promise":"p"}]]},["let",{"cancel":["fn",["task"],[["get","task",["quote","cancel"]]]]},["let",{"sleep":["fn",["seconds"],[["get","native",["quote","sleep"]],{"seconds":"seconds"}]]},["let",{"race":["fn",["ms"],["let",{"%C1":["as_dictionary","Extension"]},[["get","%C1",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],[["get","%C1",["quote","flat_map"]],[["get","native",["quote","await_any"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}],["fn",["i"],[["get","%C1",["quote","flat_map"]],["traverse","tasks",["fn",["t"],[["get","t",["quote","cancel"]]]],"Extension"],["fn",["_"],["in_context","%C1",["await",["get",["get","tasks","i"],["quote","promise"]]]]]]]]]]]]},["let",{"all":["fn",["ms"],["let",{"%C2":["as_dictionary","Extension"]},[["get","%C2",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],["in_context","%C2",[["get","native",["quote","join"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}]]]]]]},["let",{"timeout":["fn",["m","seconds"],["race",["list","m",[["get","Extension",["quote","flat_map"]],["sleep","seconds"],["fn",["%x3"],[["get","native",["quote","timeout"]],{"seconds":"seconds"}]]]]]]},{"all":"all","await":"await","cancel":"cancel","poll":"poll","race":"race","sleep":"sleep","spawn":"spawn","timeout":"timeout"}]]]]]]]],"auth":["let",{"allow":["tag",["quote","allow"]]},["let",{"ask":["tag",["quote","ask"]]},["let",{"deny":["tag",["quote","deny"]]},["let",{"rank":["fn",["d"],["if",["eq","d","allow"],0,["if",["eq","d","ask"],1,2]]]},["let",{"intersect":["fn",["a","b"],["if",["gte",["rank","a"],["rank","b"]],["if",["eq",["rank","a"],2],"deny","a"],["if",["eq",["rank","b"],2],"deny","b"]]]},["let",{"allow_all":["fn",["%x1"],"allow"]},["let",{"deny_all":["fn",["%x2"],"deny"]},["let",{"both":["fn",["p","q"],["fn",["r"],["intersect",["p","r"],["q","r"]]]]},["let",{"all_of":["fn",["ps"],["fn",["r"],["reduce","ps","allow",["fn",["d","p"],["intersect","d",["p","r"]]]]]]},["let",{"when":["fn",["pred","d"],["fn",["r"],["if",["pred","r"],"d","deny"]]]},["let",{"rules":["fn",["rs"],["fn",["r"],["match",["find","rs",["fn",["x"],[["get","x",0],"r"]]],[["tag","some","x"],["get","x",1]],[["tag","none"],"deny"]]]]},["let",{"on_resources":["fn",["pred"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","resources"]],"pred"],true,false],false]]]},["let",{"under":["fn",["root"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","locations"]],["fn",["chain"],["any","chain",["fn",["l"],["eq","l","root"]]]]],true,false],false]]]},["let",{"beneath":["fn",["root","d"],["fn",["r"],["if",[["under","root"],"r"],"d","deny"]]]},{"all_of":"all_of","allow":"allow","allow_all":"allow_all","ask":"ask","beneath":"beneath","both":"both","deny":"deny","deny_all":"deny_all","intersect":"intersect","on_resources":"on_resources","rank":"rank","rules":"rules","under":"under","when":"when"}]]]]]]]]]]]]]],"extension":["let",{"pure":["fn",["x"],[["get","Extension",["quote","pure"]],"x"]]},["let",{"map":["fn",["m","f"],[["get","Extension",["quote","map"]],"m","f"]]},["let",{"flat_map":["fn",["m","f"],[["get","Extension",["quote","flat_map"]],"m","f"]]},["let",{"sequence":["fn",["ms"],[["get","Extension",["quote","sequence"]],"ms"]]},["let",{"restrict":["fn",["policy","m"],[["get","Extension",["quote","restrict"]],"policy","m"]]},["let",{"sudo":["fn",["m"],[["get","Extension",["quote","sudo"]],"m"]]},["let",{"seq":["fn",["m","k"],[["get","Extension",["quote","flat_map"]],"m",["fn",["%x1"],"k"]]]},["let",{"as_provider":["fn",["m"],[["get","native",["quote","as_provider"]],{"computation":"m"}]]},{"as_provider":"as_provider","flat_map":"flat_map","map":"map","pure":"pure","restrict":"restrict","seq":"seq","sequence":"sequence","sudo":"sudo"}]]]]]]]],"handle":["let",{"promote":["fn",["r",{"default":["quote","context"],"name":"lifetime"}],[["get","native",["quote","promote"]],{"lifetime":"lifetime","ref":"r"}]]},["let",{"share":["fn",["r","principal"],[["get","native",["quote","share"]],{"principal":"principal","ref":"r"}]]},["let",{"unshare":["fn",["r","principal"],[["get","native",["quote","unshare"]],{"principal":"principal","ref":"r"}]]},["let",{"transfer":["fn",["r","principal"],[["get","native",["quote","transfer"]],{"principal":"principal","ref":"r"}]]},["let",{"release":["fn",["r"],[["get","native",["quote","release"]],{"ref":"r"}]]},["let",{"info":["fn",["r"],[["get","native",["quote","info"]],{"ref":"r"}]]},["let",{"export":["fn",["h"],[["get","native",["quote","export"]],{"handle":"h"}]]},["let",{"import":["fn",["r"],[["get","native",["quote","import"]],{"ref":"r"}]]},{"export":"export","import":"import","info":"info","promote":"promote","release":"release","share":"share","transfer":"transfer","unshare":"unshare"}]]]]]]]],"interfaces":["let",{"interface":["fn",["id","shape",{"default":{},"name":"laws"}],{"id":"id","laws":"laws","shape":"shape"}]},["let",{"resolve":["fn",["i","ref"],["match","i",[{"id":"id","shape":"shape"},[["get","Extension",["quote","map"]],[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}],["fn",["d"],["let",{"s":["shape",["get","ref",["quote","type"]]]},["check","d",["if",["conforms","s","Map"],["Record","s",{"open":true}],"s"],["add",["add",["add",["quote","interfaces.resolve: "],"id"],["quote"," for "]],["get","ref",["quote","type"]]]]]]]],["_",[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}]]]]},["let",{"discover":["fn",["i",{"default":{},"name":"args"}],[["get","native",["quote","discover"]],{"args":"args","interface":"i"}]]},["let",{"laws":["fn",["i","r",{"default":{},"name":"sample"}],[["get","Extension",["quote","flat_map"]],["resolve","i","r"],["fn",["d"],["traverse",["keys",["or_else",["get_opt","i",["quote","laws"]],["fn",[],{}]]],["fn",["k"],[["get","Extension",["quote","map"]],["attempt",[["get",["get","i",["quote","laws"]],"k"],"d","sample"]],["fn",["x"],{"law":"k","result":"x"}]]],"Extension"]]]]},["let",{"law_text":["fn",["s"],["or_else",["get_opt","s",["quote","text"]],["fn",[],["quote","lisse: a law's test text"]]]]},["let",{"stable":["fn",["d","s"],[["get","Extension",["quote","flat_map"]],[["get","d",["quote","get"]]],["fn",["a"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["b"],["eq","a","b"]]]]]]},["let",{"Readable":["interface",["quote","std.content:Readable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]]}],{"stable":"stable"}]},["let",{"Writable":["interface",["quote","std.content:Writable"],["fn",["T"],{"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"accepts":["fn",["d","s"],[["get","Extension",["quote","map"]],[["get","d",["quote","set"]],{"text":["law_text","s"]}],["fn",["%x1"],true]]]}]},["let",{"Editable":["interface",["quote","std.content:Editable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]],"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"read_back":["fn",["d","s"],["let",{"t":["law_text","s"]},[["get","Extension",["quote","flat_map"]],[["get","d",["quote","set"]],{"text":"t"}],["fn",["%x2"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["g"],["eq","g","t"]]]]]]],"stable":"stable"}]},{"Editable":"Editable","Readable":"Readable","Writable":"Writable","discover":"discover","interface":"interface","law_text":"law_text","laws":"laws","resolve":"resolve","stable":"stable"}]]]]]]]]],"resource":["let",{"parent":["fn",["r"],[["get","native",["quote","parent"]],{"ref":"r"}]]},["let",{"ancestors":["fn",["r"],[["get","native",["quote","ancestors"]],{"ref":"r"}]]},["let",{"within":["fn",["r","root"],[["get","native",["quote","within"]],{"ref":"r","root":"root"}]]},["let",{"convert":["fn",["r","to"],[["get","native",["quote","convert"]],{"ref":"r","to":"to"}]]},["let",{"conversions":["fn",["r"],[["get","native",["quote","conversions"]],{"ref":"r"}]]},{"ancestors":"ancestors","conversions":"conversions","convert":"convert","parent":"parent","within":"within"}]]]]],"stream":["let",{"reader_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","read":["fn",[],[["get","native",["quote","read"]],{"stream":"h"}]]}]},["let",{"writer_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","write":["fn",["x"],[["get","native",["quote","write"]],{"item":"x","stream":"h"}]]}]},["let",{"of_list":["fn",["xs"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","pure"]],null]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["lt","i",["len","xs"]],[["get","Extension",["quote","map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x1"],["some",["get","xs","i"]]]],[["get","Extension",["quote","pure"]],"none"]]]]]}]]]},["let",{"s_map":["fn",["input","f"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["some",["f","x"]]],[["tag","none"],"none"]]]]]}]},["letrec",{"s_filter":["fn",["input","pred"],{"close":["get","input",["quote","close"]],"read":["fn",[],["letrec",{"go":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["if",["pred","x"],[["get","Extension",["quote","pure"]],"o"],["go"]]],[["tag","none"],[["get","Extension",["quote","pure"]],"none"]]]]]]},["go"]]]}]},["let",{"s_take":["fn",["input","n"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["gte","i","n"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x2"],"none"]],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x3"],[["get","input",["quote","read"]]]]]]]]]}]]]},["let",{"s_concat":["fn",["a","b"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":false}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","close"]]],["fn",["%x5"],[["get","b",["quote","close"]]]]]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["on_b"],["if","on_b",[["get","b",["quote","read"]]],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","_"],[["get","Extension",["quote","pure"]],"o"]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":true}],["fn",["%x4"],[["get","b",["quote","read"]]]]]]]]]]]]]}]]]},["let",{"collect":["fn",["input"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["go",["concat",["list","acc",["list","x"]]]]],[["tag","none"],[["get","Extension",["quote","pure"]],"acc"]]]]]]},["go",["list"]]]]},["let",{"fold":["fn",["input","init","step"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["match",["step","acc","x"],[["tag","more","a"],["go","a"]],[["tag","stop","a"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x6"],"a"]]]]],[["tag","none"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x7"],"acc"]]]]]]]},["go","init"]]]},["let",{"copy":["fn",["input","output"],["if",["if",["has","input",["quote","handle"]],["if",["has","output",["quote","handle"]],true,false],false],[["get","native",["quote","pipe"]],{"sink":["get","output",["quote","handle"]],"source":["get","input",["quote","handle"]]}],["letrec",{"go":["fn",["n"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],[["get","Extension",["quote","flat_map"]],[["get","output",["quote","write"]],"x"],["fn",["%x8"],["go",["add","n",1]]]]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","close"]]],["fn",["%x9"],[["get","Extension",["quote","map"]],[["get","output",["quote","close"]]],["fn",["%x10"],"n"]]]]]]]]]},["go",0]]]]},["let",{"map":"s_map"},["let",{"filter":"s_filter"},["let",{"take":"s_take"},["let",{"concat":"s_concat"},["let",{"Replayable":{"id":["quote","std.stream:Replayable"],"shape":["fn",["T"],{"open":["Fn",["list"],["Extension","Any"]]}]}},["let",{"Seekable":{"id":["quote","std.stream:Seekable"],"shape":["fn",["T"],{"open_at":["Fn",["list",{"offset":"Int"}],["Extension","Any"]]}]}},["let",{"Retained":{"id":["quote","std.stream:Retained"],"shape":["fn",["T"],{"bounds":["Fn",["list"],["Extension",{"end":"Int","start":"Int"}]],"tail":["Fn",["list",{"follow":"Bool","offset":"Int"}],["Extension","Any"]]}]}},{"Replayable":"Replayable","Retained":"Retained","Seekable":"Seekable","collect":"collect","concat":"concat","copy":"copy","filter":"filter","fold":"fold","map":"map","of_list":"of_list","reader_of":"reader_of","s_concat":"s_concat","s_filter":"s_filter","s_map":"s_map","s_take":"s_take","take":"take","writer_of":"writer_of"}]]]]]]]]]]]]]]]]],"watch":["let",{"map":["fn",["w","f"],["tag",["quote","watch_map"],{"f":"f","source":"w"}]]},["let",{"zip":["fn",["a","b"],["tag",["quote","watch_zip"],{"a":"a","b":"b"}]]},["letrec",{"snapshot":["fn",["w"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","source"]]],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot",["get","d",["quote","a"]]],["fn",["x"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","b"]]],["fn",["y"],{"revision":{"a":["get","x",["quote","revision"]],"b":["get","y",["quote","revision"]]},"value":["list",["get","x",["quote","value"]],["get","y",["quote","value"]]]}]]]]],["_",[["get","native",["quote","snapshot"]],{"watch":"w"}]]]]},["letrec",{"next":["fn",["w","after"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["next",["get","d",["quote","source"]],"after"],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot","w"],["fn",["s"],["if",["if",["gt",["get",["get","s",["quote","revision"]],["quote","a"]],["get","after",["quote","a"]]],true,["if",["gt",["get",["get","s",["quote","revision"]],["quote","b"]],["get","after",["quote","b"]]],true,false]],[["get","Extension",["quote","pure"]],"s"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","first_change"]],{"a":["next",["get","d",["quote","a"]],["get","after",["quote","a"]]],"b":["next",["get","d",["quote","b"]],["get","after",["quote","b"]]]}],["fn",["%x1"],["snapshot","w"]]]]]]],["_",[["get","native",["quote","next"]],{"after":"after","watch":"w"}]]]]},{"map":"map","next":"next","snapshot":"snapshot","zip":"zip"}]]]]},"types":{"async.await":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.await_any":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.cancel":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.fail":{"$type":["Record",{"error":"Any"},{"open":false,"optional":[]}]},"async.join":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.poll":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.sleep":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"async.spawn":{"$type":["Record",{"computation":"Any"},{"open":false,"optional":[]}]},"async.timeout":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"extension.as_provider":{"$type":["Record",{"computation":"Any"},{"open":false,"optional":[]}]},"handle.export":{"$type":["Record",{"handle":"Any"},{"open":false,"optional":[]}]},"handle.import":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.info":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.promote":{"$type":["Record",{"lifetime":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.release":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.share":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.transfer":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.unshare":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"interfaces.discover":{"$type":["Record",{"args":"Any","interface":"Any"},{"open":false,"optional":[]}]},"interfaces.resolve":{"$type":["Record",{"interface":"Any","ref":"Any"},{"open":false,"optional":[]}]},"resource.ancestors":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.conversions":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.convert":{"$type":["Record",{"ref":"Any","to":"Str"},{"open":false,"optional":[]}]},"resource.parent":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.within":{"$type":["Record",{"ref":"Any","root":"Any"},{"open":false,"optional":[]}]},"std.frame":{"$type":["Record",{"computation":"Any","token":"Any"},{"open":false,"optional":[]}]},"std.get":{"$type":["Record",{"state":"Any"},{"open":false,"optional":[]}]},"std.put":{"$type":["Record",{"state":"Any","value":"Any"},{"open":false,"optional":[]}]},"std.state":{"$type":["Record",{"initial":"Any"},{"open":false,"optional":[]}]},"stream.close":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.pipe":{"$type":["Record",{"sink":"Any","source":"Any"},{"open":false,"optional":[]}]},"stream.read":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.write":{"$type":["Record",{"item":"Any","stream":"Any"},{"open":false,"optional":[]}]},"watch.first_change":{"$type":["Record",{"a":"Any","b":"Any"},{"open":false,"optional":[]}]},"watch.next":{"$type":["Record",{"after":"Int","watch":"Any"},{"open":false,"optional":[]}]},"watch.snapshot":{"$type":["Record",{"watch":"Any"},{"open":false,"optional":[]}]}}}; })();
 // ---- js/lisse/show.js
 /* show(v): a value as Lisse source text where it has one, for people (the REPL, the docs, error reports). Mirrors
  * lisse/show.py; `encode` is the faithful, portable form. */
@@ -9355,7 +11191,8 @@
     else if (typeof v === "number") s = Number.isFinite(v) ? numstr(norm(v)) : "<Num>";
     else if (typeof v === "string") s = json_str(v);
     else if (v instanceof Type) s = budget[0] === Infinity ? type_str(v) : type_str(v, Math.max(budget[0], 1));
-    else if (v instanceof RefValue) s = `ref(${json_str(v.type)}, ${json_str(v.ref)})`;
+    else if (v instanceof RefValue) s = L.refs.text(v);
+    else if (v !== undefined && v !== null && v.KIND === "digest") s = `<digest ${v.algorithm}>`;
     else s = `<${describe(v)}>`;
     return _spend(s, budget);
   }

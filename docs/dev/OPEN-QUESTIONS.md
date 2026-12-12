@@ -144,4 +144,32 @@ Taken without the user (overnight); each can be reversed. Details in spec/extens
   elevation"? Currently silent (§9: broad discovery must not request elevation).
 * **Open**: `Stream<T>`, `Watch<T>`, `Promise<T>` type constructors (handles are typed `Any` today).
 * **Decided (2026-12-11)**: protocol cancellation (`{"cancel": n}`; a provider ignoring it is stopped after the host's
-  `cancel_grace`, never restarted). **Open**: concurrency (one request at a time per provider, no multiplexing).
+  `cancel_grace`, never restarted). **Decided (2026-12-11)**: concurrency is protocol version 1 (multiplexed requests,
+opt-in `concurrent` providers; spec/composition.md, docs/PROTOCOL.md).
+
+## Composition (spec/composition.md, 2026-12-11), provisional
+
+Taken without the user while implementing the post-coreutils specification; each can be reversed. Unresolved
+findings (not decided here) are in docs/dev/COMPOSITION-REPORT.md.
+
+* **C1** Reference ids may hold `Bytes`, but such a reference isn't value-encodable (Bytes aren't, today); it crosses
+  the provider protocol, which has byte frames.
+* **C2** The host caches canonical forms and location chains per runtime (bounded, cleared on `register`). This caches
+  the providers' pure answers only, never a policy decision (authorization caching stays open).
+* **C3** `handle.transfer(r, principal)`: the handle belongs to the receiving principal's next context that uses or
+  imports it; until then nobody but the new owner can claim it.
+* **C4** `interfaces.laws` gives a list `[{law, result}]` in the laws' order (a record would lose the order).
+* **C5** Extending E7: references of the calling provider's own types given as `via` in `allows` are taken as given,
+  like its targets.
+* **C6** Protocol v1: `canonicalize` and `parent` are answered at any time, even while the provider waits on a
+  callback (they are pure and cheap; without this a location chain asked mid-callback deadlocks a provider that
+  isn't `concurrent`).
+* **C7** A non-concurrent provider that is re-entered (its own operation reached again through a nested call while it
+  waits) is refused with the fault `failed` (`internal` for a pure function), never queued (queueing deadlocks).
+* **C8** Provider authority exists only by `runtime.grant(provider, operation, policy)`, one policy per operation;
+  `revoke` takes effect at the next decision, including inside running operations. No grant means a nested call with
+  `authority: "provider"` is denied with a message naming `runtime.grant`.
+* **C9** Runtime handles live for the execution that created them unless promoted (`handle.promote`, lifetime
+  `"context"`); a converted resource's default parent is its source.
+* **C10** `fail` can't raise `denied` or a fatal code, and marks its faults `origin: "program"`; the regular
+  expression dialect and its limits are in spec/composition.md §7.2.

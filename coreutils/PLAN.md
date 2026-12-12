@@ -22,6 +22,9 @@ coreutils/
   Cargo.toml              workspace; crates depend on lisse-provider = { path = "../../sdk/rust" }; std only, no crates.io
   providers/<name>/       one binary crate per provider: fs, proc, http, archive, git, env
   lib/*.lis               the interface catalogue (below) and the generic consumers (cu.lis)
+  utils/                  cu-utils: the consumers as a native provider reaching everything through the host
+                          (spec/composition.md §6); lib/cun.lis is cu's API run by it, lsh.MIXED cu.lis over it
+  bench.py                native vs Lisse, per-call cost, copy throughput (findings/bench.md)
   lsh.py                  a host + line REPL: registers every built provider binary, runs Lisse lines
   matrix.py               computes the consumer × resource-type matrix, writes it into FINDINGS.md
   tests/                  Python unittest tests (stdlib only) driving the real binaries through lisse

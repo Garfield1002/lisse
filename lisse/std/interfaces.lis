@@ -2,7 +2,9 @@
 // identity and a shape (a function from a resource type to the dictionary's record type). Registration is the
 // host's; resolve and discover are Extensions.
 
-let interface = (id, shape) => {id: id, shape: shape};
+// laws (spec/composition.md §5): a record of functions (d, sample) => Extension<Bool> over a resolved implementation
+// d and test data: what the interface promises beyond its shape, checked by `laws` below.
+let interface = (id, shape, laws = {}) => {id: id, shape: shape, laws: laws};
 
 // the implementation for a reference's resource type, its operations bound to the reference. Given an interface
 // value, the dictionary is checked against its shape (applied to the resource type's name): an operation missing is
@@ -21,3 +23,27 @@ let resolve = (i, ref) => match i {
 // the implementations whose operations this context allows for args (never asks; an actual invocation is still
 // decided again)
 let discover = (i, args = {}) => native.discover({interface: i, args: args});
+
+// run every law of interface i against r's implementation, with test data `sample`: [{law, result}], result ok(Bool)
+// or err(the fault) (a law runs real operations: run it on test resources, in a context that allows them)
+let laws = (i, r, sample = {}) => Extension.flat_map(resolve(i, r), d =>
+  traverse(keys(i?.laws ?? {}), k => Extension.map(attempt(i.laws[k](d, sample)), x => {law: k, result: x}), Extension));
+
+let law_text = s => s?.text ?? "lisse: a law's test text";
+
+// two reads with no modification between them give the same content
+let stable = (d, s) => Extension.flat_map(d.get(), a => Extension.map(d.get(), b => a == b));
+
+// The standard content interfaces (spec/composition.md §5). Editable is claimed by a provider, never inferred from
+// Readable and Writable: a program's stdin is Writable and its stdout Readable, and reading back what was written
+// gives the program's output, not what was written.
+let Readable = interface("std.content:Readable", T => {get: Fn([], Extension<Str>)}, {stable: stable});
+let Writable = interface("std.content:Writable", T => {set: Fn<{text: Str}, Extension<Null>>}, {
+  accepts: (d, s) => Extension.map(d.set({text: law_text(s)}), _ => true)
+});
+let Editable = interface("std.content:Editable", T => {get: Fn([], Extension<Str>), set: Fn<{text: Str}, Extension<Null>>}, {
+  // after a successful set, get gives what was set (absent intervening modifications)
+  read_back: (d, s) => (let t = law_text(s);
+    Extension.flat_map(d.set({text: t}), _ => Extension.map(d.get(), g => g == t))),
+  stable: stable
+});

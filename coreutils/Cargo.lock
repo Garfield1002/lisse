@@ -45,5 +45,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cu-utils"
+version = "0.1.0"
+dependencies = [
+ "lisse-provider",
+]
+
+[[package]]
 name = "lisse-provider"
 version = "0.1.0"

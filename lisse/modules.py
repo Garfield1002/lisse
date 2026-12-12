@@ -273,7 +273,7 @@ class Modules:
             except Fault as f:
                 if f.code in ("cancelled", "internal"):
                     raise
-                raise Fault(f.code, f"in module {name}: {f.message}")
+                raise Fault(f.code, f"in module {name}: {f.message}", f.origin)
             if type(rec) is not dict:
                 raise module_fault(f"module {name} is not a record of bindings")
             self.loaded[name] = rec

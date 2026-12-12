@@ -33,7 +33,7 @@ function show(v) {
   if (v instanceof Tagged) return v.value !== NOPAY ? { $tag: v.tag, value: show(v.value) } : { $tag: v.tag };
   if (v instanceof Bytes) return { $bytes: Array.from(v.data) };
   if (v instanceof Uint8Array) return { $raw: Array.from(v) };
-  if (v instanceof RefValue) return { $ref: [v.type, v.ref] };
+  if (v instanceof RefValue) return { $ref: [v.type, show(v.ref)] };
   if (v instanceof Handle) return { $handle: v.DESCRIBE };
   if (L.stdlib.is_fn(v)) return "$fn";
   if (v instanceof Extension) return "$extension";
@@ -782,6 +782,306 @@ S.jsfix_abort = async () => {
   }
   await sleep(300);
   return [r, log];
+};
+
+// ------------------------------------------------------------------------------------ composition (CW, as Python's)
+
+function posix_normpath(p) {          // posixpath.normpath("/" + p.lstrip("/"))
+  return normpath(p);
+}
+
+function posix_dirname(p) {           // posixpath.dirname
+  const i = p.lastIndexOf("/") + 1;
+  let head = p.slice(0, i);
+  if (head && head !== "/".repeat(head.length)) head = head.replace(/\/+$/, "");
+  return head;
+}
+
+function cnorm(p) {
+  if (typeof p !== "string") throw new Error("a path is a Str");
+  return posix_normpath(p);
+}
+
+const thenmap = (r, f) => (r !== null && typeof r === "object" && typeof r.then === "function" ? r.then(f) : f(r));
+
+class CW {
+  constructor() {
+    this.audit = [];
+    this.log = [];
+    this.got = [];
+    this.released = [];
+    this.tree = { "/a/x.tar": "tarbytes", "/a/b.txt": "hello", "/secret/s.tar": "secret", "/a/link": null };
+    const rt = this.rt = new Runtime(null, { audit: r => this.audit.push(r) });
+    const tree = this.tree, log = this.log, got = this.got, released = this.released;
+    const A = (action, target) => (target ? { action, target } : { action });
+
+    const fs = new Provider("t.fs", { namespace: "fs" });
+    fs.resource_type("File", { canonicalize: cnorm, parent: p => (p === "/" ? null : new RefValue("File", posix_dirname(p))) });
+    fs.resource_type("Loop", { parent: i => new RefValue("Loop", i) });
+    fs.resource_type("Deep", { parent: i => new RefValue("Deep", i + 1) });
+    fs.effect("read", { input: "{of: Ref<File>}", output: "Str", authorization: A("content.read", "of") }, (ctx, a) => {
+      const of = a.get("of");
+      log.push(["fs.read", of.ref]);
+      if (of.ref === "/a/link") {      // a symlink to /secret/s.tar: a secondary access
+        const target = new RefValue("File", "/secret/s.tar");
+        if (!ctx.allows("content.read", target, null, { via: [of] })) throw new Fault("denied", "the link's target is not readable");
+        return tree[target.ref];
+      }
+      if (!(of.ref in tree)) throw new Fault("not_found", "no such file");
+      return tree[of.ref];
+    });
+    fs.effect("write", { input: "{of: Ref<File>, text: Str}", output: "Null", authorization: A("content.write", "of") },
+      (ctx, a) => {
+        log.push(["fs.write", a.get("of").ref, a.get("text")]);
+        tree[a.get("of").ref] = a.get("text");
+        return null;
+      });
+    fs.effect("open", { input: "{of: Ref<File>}", output: "Any", authorization: A("content.read", "of") },
+      (ctx, a) => new ListReader(Array.from(tree[a.get("of").ref]).map(c => new Bytes(enc(c)))));
+    class Sink extends Writer {
+      constructor() { super(); this.parts = []; }
+
+      write(x) { this.parts.push(Buffer.from(x).toString()); return null; }
+
+      close() { got.push(this.parts.join("")); return null; }
+    }
+    fs.effect("sink", { input: "{}", output: "Any", authorization: A("content.write") }, () => new Sink());
+    fs.implements("File", "std.content:Readable", { get: "read" });
+
+    const ar = new Provider("t.archive", { namespace: "archive" });
+    ar.resource_type("Archive", { canonicalize: i => {
+      if (!(i instanceof Map && i.size === 1 && i.has("of"))) throw new Error("an archive is {of: source}");
+      return i;
+    } });
+    ar.resource_type("Member", { canonicalize: i => i, parent: i => (i.get("path")
+      ? new RefValue("Member", new Map([["archive", i.get("archive")], ["path", posix_dirname(i.get("path"))]]))
+      : i.get("archive")) });
+    ar.resource_type("Zip");
+    ar.conversion("Archive", "std.content:Readable");
+    ar.conversion("Zip", "File");
+    ar.conversion("Zip", "std.content:Readable");
+    ar.effect("ls", { input: "{of: Ref<Archive>}", output: "List<Any>", authorization: A("tree.read", "of") }, (ctx, a) => {
+      const of = a.get("of");
+      return thenmap(ctx.call("std.content:Readable", of.ref.get("of"), "get"),
+        text => [new RefValue("Member", new Map([["archive", of], ["path", "doc/" + text]]))]);
+    });
+    ar.effect("mread", { input: "{of: Ref<Member>}", output: "Str", authorization: A("content.read", "of") },
+      (ctx, a) => "member " + a.get("of").ref.get("path"));
+
+    const ag = new Provider("t.agent", { namespace: "agent" });
+    ag.effect("call", { input: "{operation: Str, args: Any, authority: Any}", output: "Any", authorization: A("agent.call") },
+      (ctx, a) => ctx.invoke(a.get("operation"), a.get("args"), a.get("authority")));
+    ag.effect("allows", { input: "{action: Str, of: Any, via: List<Any>, authority: Any}", output: "Bool",
+      authorization: A("agent.allows") }, (ctx, a) => ctx.allows(a.get("action"), a.get("of"), null,
+      { via: a.get("via").length ? a.get("via") : null, authority: a.get("authority") }));
+    ag.effect("convert", { input: "{of: Any, to: Str}", output: "Any", authorization: A("agent.convert") },
+      (ctx, a) => ctx.convert(a.get("of"), a.get("to")));
+    ag.effect("resolve", { input: "{iface: Str, of: Any}", output: "Any", authorization: A("agent.resolve") },
+      (ctx, a) => ctx.resolve(a.get("iface"), a.get("of")));
+    ag.effect("discover", { input: "{iface: Str, args: Any}", output: "Any", authorization: A("agent.discover") },
+      (ctx, a) => ctx.discover(a.get("iface"), a.get("args")));
+    ag.effect("count", { input: "{src: Any}", output: "Int", authorization: A("agent.count") }, (ctx, a) => {
+      const step = n => thenmap(ctx.read(a.get("src")), x => (x === END ? n : step(n + x.data.length)));
+      return step(0);
+    });
+    ag.effect("pipe", { input: "{src: Any, dst: Any}", output: "Any", authorization: A("agent.pipe") },
+      (ctx, a) => ctx.pipe(a.get("src"), a.get("dst")));
+    ag.effect("relay", { input: "{src: Any}", output: "Any", authorization: A("agent.relay") },
+      (ctx, a) => a.get("src").get("handle"));
+
+    const vault = new Provider("t.vault", { namespace: "vault" });
+    vault.resource_type("Secret");
+    vault.effect("get", { input: "{of: Ref<Secret>}", output: "Str", authorization: A("secret.read", "of") },
+      (ctx, a) => "token-" + a.get("of").ref);
+
+    const git = new Provider("t.git", { namespace: "git" });
+    const secret = () => new Map([["of", new RefValue("Secret", "git")]]);
+    git.effect("clone", { input: "{url: Str, into: Ref<File>}", output: "Str", authorization: A("git.clone") }, (ctx, a) => {
+      const tok = ctx.invoke("vault.get", secret(), "provider");
+      ctx.invoke("fs.write", { of: a.get("into"), text: "cloned " + a.get("url") + " with " + tok });
+      return "ok";
+    });
+    git.effect("steal", { input: "{into: Ref<File>}", output: "Str", authorization: A("git.steal") },
+      ctx => ctx.invoke("vault.get", secret()));
+    git.effect("narrow", { input: "{into: Ref<File>}", output: "Str", authorization: A("git.narrow") }, (ctx, a) => {
+      ctx.invoke("fs.write", { of: a.get("into"), text: "x" }, { restrict: { actions: ["content.read"] } });
+      return "wrote";
+    });
+    git.effect("mix", { input: "{into: Ref<File>}", output: "Str", authorization: A("git.mix") }, (ctx, a) => {
+      ctx.invoke("fs.write", { of: a.get("into"), text: "x" }, "provider");
+      return "wrote";
+    });
+    git.composites.set("lclone", 'x => do Extension { t <- extension.as_provider(vault.get({of: ' +
+      'resource.ref("Secret", "git")})); <- fs.write({of: x.into, text: t}) }');
+
+    const jobs = new Provider("t.jobs", { namespace: "jobs" });
+    jobs.resource_type("Job", { runtime: true, release: i => released.push(i), identity: "object" });
+    jobs.resource_type("Wrap");
+    let n = 0;
+    jobs.effect("start", { input: "{}", output: "Ref<Job>", authorization: A("job.start") }, () => new RefValue("Job", ++n));
+    jobs.effect("status", { input: "{of: Ref<Job>}", output: "Int", authorization: A("job.read", "of") },
+      (ctx, a) => a.get("of").ref);
+    jobs.effect("wstatus", { input: "{of: Ref<Wrap>}", output: "Int", authorization: A("job.read", "of") },
+      (ctx, a) => a.get("of").ref.get("job").ref);
+
+    const kv = new Provider("t.kv", { namespace: "kv" });
+    kv.resource_type("Key");
+    kv.resource_type("Pipe");
+    const db = new Map();
+    kv.effect("kget", { input: "{of: Ref<Key>}", output: "Str", authorization: A("content.read", "of") },
+      (ctx, a) => (db.has(a.get("of").ref) ? db.get(a.get("of").ref) : ""));
+    kv.effect("kset", { input: "{of: Ref<Key>, text: Str}", output: "Null", authorization: A("content.write", "of") },
+      (ctx, a) => { db.set(a.get("of").ref, a.get("text")); return null; });
+    kv.effect("pget", { input: "{of: Ref<Pipe>}", output: "Str", authorization: A("content.read", "of") },
+      () => "output of the program");
+    kv.effect("pset", { input: "{of: Ref<Pipe>, text: Str}", output: "Null", authorization: A("content.write", "of") },
+      () => null);
+    kv.implements("Key", "std.content:Editable", { get: "kget", set: "kset" });
+    kv.implements("Key", "std.content:Writable", { set: "kset" });
+    kv.implements("Pipe", "std.content:Editable", { get: "pget", set: "pset" });     // a false claim
+
+    for (const p of [fs, ar, ag, vault, git, jobs, kv]) rt.register(p);
+    this.alice = rt.create_context("alice", "auth.allow_all");
+    this.bob = rt.create_context("bob", "auth.allow_all");
+  }
+
+  ctx(key, principal = "alice") { return this.rt.create_context(principal, this.ev(key)); }
+
+  ev(key) { return this.rt.evaluate(AST[key]); }
+
+  out(key, ctx = null) { return outcome(() => this.rt.execute(this.ev(key), ctx || this.alice)); }
+
+  outs(keys, ctx = null) { return keys.map(k => this.out(k, ctx)); }
+
+  aout(key, ctx = null) { return aoutcome(() => this.rt.execute_async(this.ev(key), ctx || this.alice)); }
+
+  audits(f = () => true) { return this.audit.filter(f).map(show); }
+}
+
+S.comp_refs = async () => {
+  const w = new CW();
+  const v = w.rt.evaluate(AST.c_refs);
+  let r = [show(v), L.show(v[2])];
+  r = r.concat(w.outs(["c_ref_fn", "c_ref_ext", "c_ref_bytes_eq", "c_ref_encode", "c_ref_encode_bytes", "c_ref_type"]));
+  r.push(L.show(w.rt.evaluate(AST.c_ref_bytes)));
+  const k = w.rt.evaluate(AST.c_ref_k);
+  const d = w.rt.decode(w.rt.encode(k));
+  return r.concat([show(d), w.rt.call(w.ev("c_eq"), [d, k]), L.show(d)]);
+};
+
+S.comp_locations = async () => {
+  const w = new CW();
+  let r = w.outs(["c_anc_file", "c_anc_member", "c_parent_root", "c_parent_member", "c_within1", "c_within2",
+    "c_within3", "c_anc_loop", "c_anc_deep", "c_anc_bad", "c_anc_unknown", "c_anc_notref", "c_info", "c_info_bad"]);
+  const sec = w.ctx("c_secret_denied");
+  r = r.concat(w.outs(["c_read_secret", "c_read_ab", "c_mread_secret", "c_mread_a", "c_mread_bad"], sec));
+  r = r.concat(w.outs(["c_read_secret", "c_read_ab", "c_mread_a"], w.ctx("c_beneath")));
+  r = r.concat(w.outs(["c_read_ab", "c_read_secret", "c_mread_a"], w.ctx("c_locations")));
+  return r.concat([w.audits(a => a.get("principal") === "alice" && ["fs.read", "archive.mread"].includes(a.get("operation")))]);
+};
+
+S.comp_conversions = async () => {
+  const w = new CW();
+  const sec = w.ctx("c_secret_denied");
+  const r = w.outs(["c_conversions", "c_conversions_key", "c_convert", "c_convert_zip", "c_convert_none",
+    "c_convert_key", "c_ls", "c_ls_secret", "c_ls_file", "c_agent_convert"], sec);
+  r.push(w.audits(a => ["fs.read", "archive.ls"].includes(a.get("operation"))));
+  w.rt.prefer("convert:Zip", "File", "t.archive");
+  r.push(w.out("c_convert_zip"));
+  return r.concat([w.log]);
+};
+
+S.comp_secondary = async () => {
+  const w = new CW();
+  let r = [w.out("c_link", w.ctx("c_secret_denied")), w.out("c_link")];
+  const sp = w.ctx("c_secondary_policy");
+  r = r.concat(w.outs(["c_allows_via", "c_allows", "c_allows_bad", "c_allows_prov", "c_allows_restrict"], sp));
+  w.rt.grant("t.agent", "allows", "auth.allow_all");
+  r = r.concat(w.outs(["c_allows_prov"], sp));
+  return r.concat([w.audits(a => a.get("secondary") || (a.get("operation") === "agent.allows" &&
+    a.get("action") === "content.read"))]);
+};
+
+S.comp_authority = async () => {
+  const w = new CW();
+  for (const op of ["clone", "lclone", "mix"]) w.rt.grant("t.git", op, w.ev("c_vault_only"));
+  const alice = w.ctx("c_alice");
+  let r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_call_restrict_ok",
+    "c_call_restrict_no", "c_call_under_ok", "c_call_under_no", "c_call_resources", "c_call_bad_auth",
+    "c_call_bad_restrict", "c_call_provider", "c_call_caller", "c_call_composite", "c_call_nope", "c_call_std",
+    "c_composite_direct"], alice);
+  const files = {};
+  for (const k of ["/w", "/l", "/w/r", "/w/u", "/v/u", "/c", "/d"]) files[k] = k in w.tree ? w.tree[k] : null;
+  r.push(files);
+  w.rt.revoke("t.git", "clone");
+  r.push(w.out("c_clone", alice));
+  w.rt.grant("t.agent", "call", w.ev("c_vault_only"));
+  r = r.concat(w.outs(["c_call_provider", "c_call_caller"], alice));
+  w.rt.grant("t.agent", "call", "auth.deny_all");
+  r.push(w.out("c_call_provider", alice));
+  return r.concat([w.audits()]);
+};
+
+S.comp_nested = async () => {
+  const w = new CW();
+  const r = w.outs(["c_resolve", "c_resolve_none", "c_discover", "c_count", "c_pipe", "c_relay"]);
+  r.push(w.got);
+  r.push(await w.aout("c_count"));
+  r.push(await w.aout("c_call_restrict_ok"));
+  r.push(await w.aout("c_ls"));
+  w.rt.grant("t.git", "lclone", w.ev("c_vault_only"));
+  r.push(await w.aout("c_lclone"), await w.aout("c_job_same"), await w.aout("c_export_promise"), Array.from(w.released),
+    "/l" in w.tree ? w.tree["/l"] : null);
+  return r.concat([w.audits(a => a.get("provenance").length > 0)]);
+};
+
+S.comp_runtime_resources = async () => {
+  const w = new CW();
+  let r = w.outs(["c_job_start", "c_job1", "c_job99", "c_job_same", "c_job_wrap", "c_job_wrap1"]);
+  r.push(Array.from(w.released));
+  r = r.concat(w.outs(["c_job_promote_bad"]));
+  return r.concat([Array.from(w.released), w.audits(a => /^(jobs|handle)\./.test(a.get("operation")))]);
+};
+
+S.comp_handles = async () => {
+  const w = new CW();
+  let r = w.outs(["c_job_promote"]);
+  r.push(Array.from(w.released));
+  r = r.concat(w.outs(["c_job1", "c_info1"]));
+  r = r.concat(w.outs(["c_job1", "c_info1", "c_share_bob", "c_release1"], w.bob));
+  r = r.concat(w.outs(["c_share_bob", "c_info1"]));
+  r = r.concat(w.outs(["c_job1", "c_info1", "c_release1", "c_transfer_bob"], w.bob));
+  r = r.concat(w.outs(["c_unshare_bob"]));
+  r = r.concat(w.outs(["c_job1"], w.bob));
+  r = r.concat(w.outs(["c_share_bob", "c_transfer_bob", "c_job1", "c_info1"]));
+  r = r.concat(w.outs(["c_job1", "c_info1"], w.bob));
+  const bob2 = w.rt.create_context("bob", "auth.allow_all");
+  r = r.concat(w.outs(["c_job1"], bob2));
+  const locked = w.ctx("c_job_read_locked", "carol");
+  r.push(Array.from(w.released));
+  w.bob.close();
+  w.bob.close();
+  r.push(Array.from(w.released));
+  r = r.concat(w.outs(["c_job1"], w.bob));
+  r = r.concat(w.outs(["c_job1"]));
+  return r.concat([w.out("c_job1", bob2), w.out("c_job1", locked)]);
+};
+
+S.comp_live_handles = async () => {
+  const w = new CW();
+  let r = w.outs(["c_export", "c_import", "c_hinfo"]);
+  r = r.concat(w.outs(["c_import", "c_hinfo"], w.bob));
+  r = r.concat(w.outs(["c_export_unpromoted", "c_import2", "c_export_bad", "c_export_state"]));
+  r.push(await w.aout("c_export_promise"));
+  w.alice.close();
+  r.push(w.out("c_hinfo", w.rt.create_context("alice", "auth.allow_all")));
+  return r.concat([w.audits(a => a.get("operation").startsWith("handle."))]);
+};
+
+S.comp_laws = async () => {
+  const w = new CW();
+  return w.outs(["c_laws_key", "c_laws_pipe", "c_laws_readable", "c_laws_writable", "c_laws_none", "c_laws_plain",
+    "c_laws_ids", "c_laws_fail", "c_fail_reserved"]);
 };
 
 (async () => {

@@ -210,15 +210,14 @@
 
     equal_parts(other) { return [[this.type, other.type], [this.ref, other.ref]]; }
 
-    toString() { return `ref(${JSON.stringify(this.type)}, ${JSON.stringify(this.ref)})`; }
+    toString() { return L.refs.text(this); }
   }
   RefValue.prototype.KIND = "ref";
   RefValue.prototype.DESCRIBE = "Ref";
 
   function _ref(type, ref) {
-    if (typeof type !== "string" || !type || typeof ref !== "string")
-      throw new Fault("type", "ref(type, id): the resource type is a non-empty Str and the id a Str");
-    return new RefValue(type, ref);
+    if (typeof type !== "string" || !type) throw new Fault("type", "ref(type, id): the resource type is a non-empty Str");
+    return new RefValue(type, L.refs.check_id(ref));
   }
 
   const REF = new Native("ref", [["type", true], ["ref", true]], _ref, false);

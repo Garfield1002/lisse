@@ -253,11 +253,13 @@ class Consumers(Base):
     def test_symlinks_are_not_followed(self):
         self.assertIn("symbolic link", self.fault(f'cu.cat({E("HEAD:link")})').message)
 
-    def test_a_zip_in_git_through_cp(self):
-        # git + archive composed: cp (written once) stages the blob in the archive provider, then everything works
-        self.go(f'cu.cp({E("HEAD:archives/a.zip")}, ref("Member", "@a!"))')
-        self.assertEqual(self.go('cu.cat(ref("Member", "@a!inside/hello.txt"))'), "hello from a zip in git\n")
-        self.assertEqual(self.go('cu.tree(ref("Member", "@a!"))'), ["inside/", "  hello.txt", "  more.txt"])
+    def test_a_zip_in_git_by_conversion(self):
+        # git + archive composed: the blob (Openable) converted to an Archive, read by cu-archive through the host
+        a = f'ref("Archive", {{of: {E("HEAD:archives/a.zip")}}})'
+        self.assertEqual(self.go(f'cu.cat(ref("Member", {{archive: {a}, path: "inside/hello.txt"}}))'),
+                         "hello from a zip in git\n")
+        self.assertEqual(self.go(f'do Extension {{ x <- resource.convert({E("HEAD:archives/a.zip")}, "Archive"); '
+                                 f'<- cu.tree(x) }}'), ["inside/", "  hello.txt", "  more.txt"])
 
     def test_show_and_log(self):
         s = self.go(f'git.show({{of: {C("HEAD")}}})')

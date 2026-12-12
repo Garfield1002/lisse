@@ -48,7 +48,10 @@ def _show(v, depth, budget):
     elif isinstance(v, Type):
         s = type_str(v) if budget[0] == math.inf else type_str(v, max(budget[0], 1))
     elif isinstance(v, RefValue):
-        s = f"ref({json.dumps(v.type, ensure_ascii=False)}, {json.dumps(v.ref, ensure_ascii=False)})"
+        from .refs import text as _id_text
+        s = _id_text(v)
+    elif getattr(v, "KIND", None) == "digest":
+        s = f"<digest {v.algorithm}>"
     else:
         s = f"<{describe(v)}>"
     return _spend(s, budget)

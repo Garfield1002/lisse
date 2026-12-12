@@ -1,0 +1,18 @@
+// handle: the host's handle table (spec/composition.md §2). A handle is a provider's runtime resource (a reference
+// of a runtime type) or a live stream, watch or state exported as ref("std:Handle", n). Lifetime, ownership and
+// access are separate; each operation here is a decided invocation (its request's resources are [r]).
+
+// make r outlive its execution: it lives until its context is closed (lifetime "context"); the owner only
+let promote = (r, lifetime = "context") => native.promote({ref: r, lifetime: lifetime});
+// let `principal`'s contexts use r (the owner only); unshare takes it back
+let share = (r, principal) => native.share({ref: r, principal: principal});
+let unshare = (r, principal) => native.unshare({ref: r, principal: principal});
+// give r to `principal` (the owner only): the old owner loses it; the first context of `principal` to use it owns it
+let transfer = (r, principal) => native.transfer({ref: r, principal: principal});
+// end r now (the owner only)
+let release = r => native.release({ref: r});
+// {kind, lifetime, owner, shared} (anyone with access)
+let info = r => native.info({ref: r});
+// a reference for a live handle (a stream dictionary, a watch, a state), so it can be shared; import gives it back
+let export = h => native.export({handle: h});
+let import = r => native.import({ref: r});

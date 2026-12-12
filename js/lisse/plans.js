@@ -185,14 +185,25 @@
   /* The part of the execution context a computation itself changes: restrictions (policies pushed by restrict,
      innermost last) and elevation scopes (pushed by approved sudos). Immutable: restrict and sudo make new ones. */
   class State {
-    constructor(restrictions = [], scopes = []) {
+    /* authority: the context deciding (null: the execution's); frames: the provenance, outermost first (objects
+       {provider, operation, principal} and, for composites, a token); mode: "context" | "delegated" | "provider"
+       (spec/composition.md §4) */
+    constructor(restrictions = [], scopes = [], authority = null, frames = [], mode = "context") {
       this.restrictions = Object.freeze(Array.from(restrictions));
       this.scopes = Object.freeze(Array.from(scopes));
+      this.authority = authority === undefined ? null : authority;
+      this.frames = Object.freeze(Array.from(frames));
+      this.mode = mode;
     }
 
-    restrict(policy) { return new State(this.restrictions.concat([policy]), this.scopes); }
+    restrict(policy, mode = null) {
+      return new State(this.restrictions.concat([policy]), this.scopes, this.authority, this.frames, mode || this.mode);
+    }
 
-    elevate(scope) { return new State(this.restrictions, this.scopes.concat([scope])); }
+    elevate(scope) { return new State(this.restrictions, this.scopes.concat([scope]), this.authority, this.frames, this.mode); }
+
+    /* The same authority, one invocation deeper in the provenance. */
+    enter(frame) { return new State(this.restrictions, this.scopes, this.authority, this.frames.concat([frame]), this.mode); }
 
     /* True when an approved elevation scope encloses this point and hasn't ended. */
     elevated() { return this.scopes.some(sc => sc.active); }
@@ -340,7 +351,7 @@
         n += 1;
         if (poll !== null && poll !== undefined && n % POLL_EVERY === 0) poll();
         if (x instanceof RefValue) {
-          vals.push(new RefValue(x.type, x.ref));
+          vals.push(new RefValue(x.type, L.refs.to_host(x.ref)));
           continue;
         }
         const kids = _parts(x);
@@ -645,9 +656,9 @@
   }
 
   function _ref_from(type_, ref, where) {
-    if (typeof type_ !== "string" || !type_ || typeof ref !== "string")
-      throw new Fault("contract", `${where}: a reference from the host is {type: non-empty Str, ref: Str}`);
-    return new L.host.RefValue(well_formed(type_), well_formed(ref));
+    if (typeof type_ !== "string" || !type_)
+      throw new Fault("contract", `${where}: a reference from the host is {type: non-empty Str, ref: reference data}`);
+    return new L.host.RefValue(well_formed(type_), L.refs.from_host(ref, where));
   }
 
   function _same(a, b) {

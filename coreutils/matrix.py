@@ -21,6 +21,9 @@ policies) are left out of the matrix.
     python3 coreutils/matrix.py --write          # and write it into coreutils/FINDINGS.md between the markers
     python3 coreutils/matrix.py --mock           # the in-process mock providers' types too
     python3 coreutils/matrix.py -v               # each cell's outcome
+    python3 coreutils/matrix.py --mode native    # the same cells run by cu-utils (lib/cun.lis), or `mixed`: cu.lis
+                                                 # over native pieces (lsh.MIXED, the module cum)
+    python3 coreutils/matrix.py --compare        # all three modes, and whether they agree (see compare())
 
 Fixtures are built here, in a temporary directory: files and directories, a tar and a zip made with Python, a git
 repository, a local http.server serving the directory, and processes started through the proc provider.
@@ -28,6 +31,7 @@ repository, a local http.server serving the directory, and processes started thr
 
 import argparse
 import contextlib
+import re
 import functools
 import hashlib
 import http.server
@@ -73,6 +77,9 @@ class Fixtures:
         with zipfile.ZipFile(os.path.join(d, "z.zip"), "w") as z:
             z.write(os.path.join(d, "tree", "a.txt"), "a.txt", compress_type=zipfile.ZIP_DEFLATED)
             z.write(os.path.join(d, "tree", "sub", "b.txt"), "sub/b.txt", compress_type=zipfile.ZIP_STORED)
+        with tarfile.open(os.path.join(d, "nest.tar"), "w") as t:      # archives in an archive
+            t.add(os.path.join(d, "t.tar"), arcname="t.tar")
+            t.add(os.path.join(d, "z.zip"), arcname="z.zip")
         self.repo = os.path.join(d, "repo")
         os.makedirs(os.path.join(self.repo, "src"))
         with open(os.path.join(self.repo, "README"), "w") as f:
@@ -85,6 +92,13 @@ class Fixtures:
             subprocess.run(argv, cwd=self.repo, env=env, check=True, capture_output=True)
         self.head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True,
                                    check=True).stdout.strip()
+        # an archive in git, on a side branch (HEAD's tree, which the git cells check, is unchanged)
+        shutil.copy(os.path.join(d, "z.zip"), os.path.join(self.repo, "z.zip"))
+        for argv in (["git", "checkout", "-q", "-b", "archives"], ["git", "add", "z.zip"],
+                     ["git", "commit", "-q", "-m", "an archive"], ["git", "checkout", "-q", "main"]):
+            subprocess.run(argv, cwd=self.repo, env=env, check=True, capture_output=True)
+        self.archives = subprocess.run(["git", "rev-parse", "archives"], cwd=self.repo, capture_output=True,
+                                       text=True, check=True).stdout.strip()
         self.blob = subprocess.run(["git", "rev-parse", "HEAD:README"], cwd=self.repo, capture_output=True,
                                    text=True, check=True).stdout.strip()
         self.tree_hash = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=self.repo, capture_output=True,
@@ -276,12 +290,20 @@ def samples(fx, s):
                   "tree": lambda got: env_kids([x for x in got]),
                   "du": lambda got, cx: _eq(got, du_of(env_truth(cx)[1])),
                   "ctree": lambda got, cx: _eq(got, env_truth(cx)[1]), "q": "HOME"}
-    out["Member"] = {"r": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "e": A_TXT,
-                     "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
-                     "c": ref("Member", fx.path("t.tar") + "!"), "kids": ["tree"],
-                     "tree": tree_lines({"tree": fs_tree}), "du": du_of(fs_tree), "ctree": {"tree": fs_tree},
-                     "w": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "into": ref("Member", fx.path("t.tar") + "!"),
-                     "x": ref("Member", fx.path("t.tar") + "!tree/a.txt"), "q": "alpha"}
+    # archives are reached by explicit conversion only: the samples are what resource.convert and cu.find give
+    # (no Member id is written by hand: its grammar is the archive provider's)
+    if {"File", "Archive", "Member"} <= {t for p in s.rt.providers.values() for t in p.resource_types}:
+        arch = lisse.show(s.run(f'resource.convert({ref("File", fx.path("t.tar"))}, "Archive")'))
+        found = s.run(f'cu.find({arch}, "")')
+        member = {(e["depth"], e["name"]): lisse.show(e["ref"]) for e in found}
+        out["Archive"] = {"c": arch, "st": {"kind": "dir", "name": "t.tar"}, "kids": ["tree"],
+                          "tree": tree_lines({"tree": fs_tree}), "du": du_of(fs_tree), "ctree": {"tree": fs_tree},
+                          "into": arch, "x": arch}
+        out["Member"] = {"r": member[(1, "a.txt")], "e": A_TXT,
+                         "st": {"kind": "file", "size": ("known", 17), "name": "a.txt"},
+                         "c": member[(0, "tree")], "kids": sorted(fs_tree), "tree": tree_lines(fs_tree),
+                         "du": du_of(fs_tree), "ctree": fs_tree,
+                         "w": member[(1, "a.txt")], "into": member[(0, "tree")], "x": member[(1, "a.txt")], "q": "alpha"}
     git_tree = {"README": b"hello from git\nsecond line\n", "src": {"main.c": b"int main() { return 0; }\n"}}
     out["Commit"] = {"c": ref("Commit", fx.head), "st": {"kind": "dir", "name": fx.head},
                      "kids": ["README", "src"], "tree": tree_lines(git_tree), "du": du_of(git_tree), "ctree": git_tree,
@@ -325,7 +347,10 @@ def _mock_tree(t):
 def _proc_samples(fx, s, out):
     def exec_(argv, **kw):
         extra = "".join(f", {k}: {lisse.show(v)}" for k, v in kw.items())
-        return s.run(f"proc.exec({{argv: {json.dumps(argv)}{extra}}})")
+        # a job lives for its execution unless promoted (spec/composition.md §2): every cell is an execution of
+        # its own, so the fixtures' jobs are kept for the session's context (released when it closes)
+        return s.run(f"do Extension {{ e <- proc.exec({{argv: {json.dumps(argv)}{extra}}}); "
+                     f"_ <- handle.promote(e.exec); <- Extension.pure(e) }}")
 
     def wait(e):
         s.run(f"proc.wait({{of: {lisse.show(e['exec'])}, seconds: 5}})")
@@ -335,10 +360,11 @@ def _proc_samples(fx, s, out):
     wait(done)
     bye = exec_(["echo", "bye"])
     wait(bye)
-    running = exec_(["sleep", "30"])
-    sleeper = exec_(["sleep", "30"])
+    # long enough for a whole run (--compare runs three modes back to back); stopped at the end (stop_later)
+    running = exec_(["sleep", "600"])
+    sleeper = exec_(["sleep", "600"])
     cat = exec_(["cat"], pipe_stdin=True)
-    chain = exec_(["sh", "-c", "sh -c 'sleep 30 & wait' & wait"])     # sh -> sh -> sleep: a process tree
+    chain = exec_(["sh", "-c", "sh -c 'sleep 600 & wait' & wait"])     # sh -> sh -> sleep: a process tree
     a = chain["process"].value
     apid = int(a.ref.split("@")[0])
     b = eventually(lambda: children_of(apid))
@@ -371,7 +397,7 @@ def _proc_samples(fx, s, out):
                       "kids": [str(x) for x in b], "tree": [f"{b[0]}/", f"  {c[0]}/"] if b and c else ["?"],
                       "k": show(sp), "stopped": lambda cx: eventually(lambda: pid_state(spid) in (None, "Z")),
                       "x": show(a), "q": "sleep", "hit": ("Process", f"{c[0]}@{start_of(c[0])}") if c else None}
-    fx.stop_later = [chain["exec"], running["exec"], cat["exec"]]
+    fx.stop_later = [chain["exec"], running["exec"], sleeper["exec"], cat["exec"]]
 
 
 def _read(path):
@@ -398,16 +424,36 @@ def setup_extra(s):
 
 # ------------------------------------------------------------------------------------------------- consumers
 
-class Cx:
-    """One cell: the session, the type, its sample, what it implements; run() a Lisse source."""
+# The modes a cell can be run in: the module its `cu.` calls go to. interpreted: lib/cu.lis (the reference);
+# native: lib/cun.lis (cu's functions run by cu-utils); mixed: lsh.MIXED (cu.lis over native pieces).
+MODES = {"interpreted": "cu", "native": "cun", "mixed": "cum"}
 
-    def __init__(self, s, fx, rtype, smp, caps, types=()):
+
+def in_mode(src, mode):
+    m = MODES[mode]
+    return src if m == "cu" else re.sub(r"\bcu\.", m + ".", src)
+
+
+class Cx:
+    """One cell: the session, the type, its sample, what it implements; run() a Lisse source (its `cu.` calls in the
+    cell's mode). log: what each run gave, in order (compare())."""
+
+    def __init__(self, s, fx, rtype, smp, caps, types=(), mode="interpreted"):
         self.s, self.fx, self.type, self.smp, self.caps, self.types = s, fx, rtype, smp, caps, set(types)
         self.outcome = None
         self.kv = s.rt.providers["org.lisse.coreutils.kv"].store
+        self.mode = mode
+        self.log = []
+        self.checked = None             # the log of the cell's own check (not of the reason's)
 
     def run(self, src):
-        return self.s.run(src)
+        try:
+            v = self.s.run(in_mode(src, self.mode))
+        except lisse.Fault as f:
+            self.log.append((src, ("fault", f.code)))
+            raise
+        self.log.append((src, ("ok", v)))
+        return v
 
     def fault_code(self, src):
         try:
@@ -684,7 +730,7 @@ OVERRIDES = {
     **{(c, t): ("n/a", NO_CONTENT + (" (its children are what it holds)" if t != "Process" else
                                      " (its output belongs to whoever started it: an Exec's Outputs)"),
                 both(lacks(*CONTENT, "Hashable"), no_size))
-       for c in _CONTENT_ROWS for t in ("Env", "Processes", "Process")},
+       for c in _CONTENT_ROWS for t in ("Env", "Processes", "Process", "Archive")},
     **{(c, "Commit"): ("missing", "a commit's message is content git could serve (git show -s); the provider "
                                   "doesn't", lacks(*CONTENT, "Hashable")) for c in _CONTENT_ROWS},
     **{("hash", t): ("degraded", "no Hashable where the bytes are, and Lisse can't compute sha256 (no bitwise "
@@ -696,20 +742,19 @@ OVERRIDES = {
                                 "programs get (findings/env.md 1)", None),
     ("cp to", "Exec"): ("free*", "writes the program's stdin; reading the Exec back gives its stdout, which equals "
                                  "the input only because the program is `cat` (findings/proc.md 3)", None),
-    ("cp to", "Member"): ("missing", "only a staged archive's root (@NAME!) is writable; replacing a member "
-                                     "(rewriting the archive) isn't implemented",
-                          faulted("failed", "only a staged archive's root")),
+    ("cp to", "Member"): ("missing", "replacing a member means rewriting the archive (and writing its source "
+                                     "back); the provider is read-only", lacks("Writable")),
     ("cp to", "Entry"): ("missing", "the git provider is read-only (writing would be a commit)", lacks("Writable")),
     ("cp to", "Commit"): ("n/a", "a commit has no content to replace", lacks("Writable")),
     ("cp to", "Output"): ("n/a", "only its program writes its output", lacks("Writable")),
-    **{("cp to", t): ("n/a", NO_CONTENT, lacks("Writable")) for t in ("Env", "Processes", "Process")},
+    **{("cp to", t): ("n/a", NO_CONTENT, lacks("Writable")) for t in ("Env", "Processes", "Process", "Archive")},
     # cp -r
     **{("cp -r from", t): ("n/a", "not a container (cp copies it)", both(lacks("Listable"), not_container))
        for t in ("Var", "Url", "Output", "KvKey")},
     **{("cp -r from", t): ("n/a", "processes have no content: a copy is empty folders (a process's children) or "
                                   "nothing (the flat table)", nothing_under_is_a_file) for t in ("Process", "Processes")},
-    ("cp -r into", "Member"): ("missing", "a staged archive could take new members; the provider can't add any",
-                               lacks("Creatable")),
+    **{("cp -r into", t): ("missing", "adding members means rewriting the archive; the provider is read-only",
+                           lacks("Creatable")) for t in ("Member", "Archive")},
     ("cp -r into", "Url"): ("missing", "files only: http could name children by joining URLs and PUT files (it is "
                                        "Writable), but folders need WebDAV (MKCOL): plain HTTP has no mkdir",
                             both(lacks("Creatable"), lambda cx: None if "Writable" in cx.caps else "it isn't Writable")),
@@ -735,13 +780,15 @@ OVERRIDES = {
     **{("follow", t): ("n/a", "a value is replaced, not appended to", lacks("Retained")) for t in ("Var", "KvKey")},
     **{("follow", t): ("n/a", "immutable content", lacks("Retained")) for t in ("Member", "Entry")},
     ("follow", "MockFile"): ("missing", "the mock has no Retained", lacks("Retained")),
-    **{("follow", t): ("n/a", NO_CONTENT, lacks("Retained")) for t in ("Commit", "Env", "Process", "Processes")},
+    **{("follow", t): ("n/a", NO_CONTENT, lacks("Retained"))
+       for t in ("Commit", "Env", "Process", "Processes", "Archive")},
     # rm
     ("rm", "Var"): ("free*", "unsets cu-env's own copy only (findings/env.md 1)", None),
     ("rm", "Url"): ("missing", "http could DELETE; the provider doesn't", lacks("Removable")),
     ("rm", "Member"): ("missing", "removing a member means rewriting the archive; not implemented",
                        lacks("Removable")),
     ("rm", "Entry"): ("missing", "the git provider is read-only (it would be a commit)", lacks("Removable")),
+    ("rm", "Archive"): ("n/a", "a conversion's view of its source: remove the source", lacks("Removable")),
     ("rm", "Commit"): ("n/a", "history is immutable: a commit becomes unreachable when no branch names it, and "
                               "branches aren't resources here", lacks("Removable")),
     ("rm", "Process"): ("n/a", "a process is stopped, not removed", both(lacks("Removable"), stoppable)),
@@ -751,12 +798,13 @@ OVERRIDES = {
     ("rm", "KvKey"): ("missing", "the mock kv store has no remove", lacks("Removable")),
     # stop
     **{("stop", t): ("n/a", "doesn't run", lacks("Stoppable"))
-       for t in ("File", "Var", "Env", "Url", "Member", "Commit", "Entry", "Processes", "KvKey", "MockFile")},
+       for t in ("File", "Var", "Env", "Url", "Member", "Archive", "Commit", "Entry", "Processes", "KvKey",
+                 "MockFile")},
     ("stop", "Output"): ("n/a", "stop its Exec", lacks("Stoppable")),
     # search (std.search:Searchable is a domain operation: each provider searches its own domain)
     ("search", "Url"): ("n/a", "http has no index to search", no_search_hit),
-    ("search", "Member"): ("n/a", "no domain: an archive search would open every archive (search fs, list the "
-                                  "archive)", no_search_hit),
+    **{("search", t): ("n/a", "no domain: an archive search would open every archive (search the source's "
+                              "provider, convert, then find)", no_search_hit) for t in ("Member", "Archive")},
     **{("search", t): ("missing", "proc could search its jobs' command lines and output; it searches processes",
                        no_search_hit) for t in ("Exec", "Output")},
     ("search", "Env"): ("n/a", "the container: its variables are what is searched", no_search_hit),
@@ -790,6 +838,7 @@ def classify(cx, consumer):
         try:
             bad = check(cx)
             cx.outcome = ("ok", bad)
+            cx.checked = list(cx.log)
         except KeyError as k:
             cx.outcome = ("nosample", str(k))
         except lisse.Fault as f:
@@ -800,6 +849,8 @@ def classify(cx, consumer):
             cx.outcome = ("error", f"{type(ex).__name__}: {ex}")
     else:
         cx.outcome = ("absent", None)
+    if over and cx.mode == "native" and over[0] == "degraded" and consumer == "hash":
+        over = None             # cu-utils computes sha256 itself where the resource has no Hashable: no longer degraded
     if over:
         cls, reason, verify = over
         if cls in ("free*", "glue"):
@@ -849,13 +900,15 @@ SCENARIOS = [
     ("cp fs file -> http (PUT)", ("Url", "File"),
      'do Extension {{ _ <- cu.cp(ref("File", "{d}/tree/a.txt"), ref("Url", "{url}/put.txt")); '
      '<- cu.cat(ref("Url", "{url}/put.txt")) }}', lambda v: v == "alpha\nbeta\ngamma\n", "free", ""),
-    ("diff tar member vs fs file", ("Member", "File"),
-     'cu.diff(ref("Member", "{d}/t.tar!tree/a.txt"), ref("File", "{d}/tree/a.txt"))',
-     lambda v: v["same"] is True, "free", ""),
-    ("diff zip member (deflate) vs an http download", ("Member", "Url", "File"),
+    ("diff tar member vs fs file", ("Archive", "File"),
+     'do Extension {{ a <- resource.convert(ref("File", "{d}/t.tar"), "Archive"); m <- cu.find(a, "a.txt"); '
+     '<- cu.diff(m[0].ref, ref("File", "{d}/tree/a.txt")) }}',
+     lambda v: v["same"] is True, "conversion", ""),
+    ("diff zip member (deflate) vs an http download", ("Archive", "Url", "File"),
      'do Extension {{ _ <- cu.cp(ref("Url", "{url}/tree/a.txt"), ref("File", "{d}/a2.txt")); '
-     '<- cu.diff(ref("Member", "{d}/z.zip!a.txt"), ref("File", "{d}/a2.txt")) }}', lambda v: v["same"] is True,
-     "free", ""),
+     'a <- resource.convert(ref("File", "{d}/z.zip"), "Archive"); m <- cu.find(a, "a.txt"); '
+     '<- cu.diff(m[0].ref, ref("File", "{d}/a2.txt")) }}', lambda v: v["same"] is True,
+     "conversion", ""),
     ("diff exec stdout vs env var", ("Exec", "Var"),
      'do Extension {{ e <- proc.exec({{argv: ["printenv", "HOME"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
      '<- cu.diff(e.stdout, ref("Var", "HOME")) }}',
@@ -870,14 +923,16 @@ SCENARIOS = [
      lambda v: v[0] == {"files": 2, "dirs": 2, "skipped": [], "errors": []} and v[1] == "int main() { return 0; }\n",
      "free",
      "Creatable on the destination: no id grammar in the consumer"),
-    ("cp -r a tar's folder into an fs folder", ("Member", "File"),
-     'cu.cp_r(ref("Member", "{d}/t.tar!tree/sub"), ref("File", "{d}"), "untarred")',
-     lambda v: v == {"files": 2, "dirs": 2, "skipped": [], "errors": []}, "free", ""),
-    ("tree of a fs dir, into its archives", ("File", "Member"),
-     'cu.tree(ref("File", "{d}"), {{max_depth: 4, via: e => if ends_with(e.name, ".tar") || ends_with(e.name, ".zip") '
-     'then some(ref("Member", e.ref.ref + "!")) else none}})', _tree_into_archives, "glue",
-     "via: a mount table (names Member and its id syntax): fs's File is Listable as a directory, and one type has "
-     "one Listable, so an archive file can't also list as a folder by itself"),
+    ("cp -r a tar's folder into an fs folder", ("Archive", "File"),
+     'do Extension {{ a <- resource.convert(ref("File", "{d}/t.tar"), "Archive"); m <- cu.find(a, "sub"); '
+     '<- cu.cp_r(m[0].ref, ref("File", "{d}"), "untarred") }}',
+     lambda v: v == {"files": 2, "dirs": 2, "skipped": [], "errors": []}, "conversion", ""),
+    ("tree of a fs dir, into its archives (nested ones too)", ("File", "Archive"),
+     'cu.tree(ref("File", "{d}"), {{max_depth: 6, via: e => if ends_with(e.name, ".tar") || ends_with(e.name, ".zip") '
+     'then some(ref("Archive", {{of: e.ref}})) else none}})', _tree_into_archives, "conversion",
+     "the consumer chooses which entries to descend into as archives; walk's via is a pure function, so the "
+     "conversion is written as its reference form ref(\"Archive\", {of: r}) (spec §1.5), which the host canonicalizes "
+     "and checks at use like resource.convert's result; no id grammar is named"),
     ("grep_tree over a fs dir with archives in it", ("File",),
      'cu.grep_tree(ref("File", "{d}/g"), "alpha")', _grep_fs_with_archives, "free",
      "the tar, the zip and bin.dat are binary: one {binary: true} entry each, not searched"),
@@ -900,21 +955,29 @@ SCENARIOS = [
      'do Extension {{ e <- proc.exec({{argv: ["sh", "-c", "echo 1; sleep 0.2; echo 2; sleep 0.2; echo 3"]}}); '
      '<- cu.follow(e.stdout, {{from: "start"}}) }}', lambda v: v["lines"] == ["1", "2", "3"] and not v["gaps"],
      "free", "std.stream:Retained, following until the program closes its output"),
-    ("an archive served over http: stage it, then any consumer", ("Url", "Member"),
-     'do Extension {{ _ <- cu.cp(ref("Url", "{url}/t.tar"), ref("Member", "@m!")); '
-     '<- cu.cat(ref("Member", "@m!tree/a.txt")) }}', lambda v: v == "alpha\nbeta\ngamma\n", "glue",
-     "archive's staging convention (a Writable `@NAME!` member): cp + cat are generic, the staging name is not"),
-    ("an archive served over http: in Lisse, through archive.decode_open", ("Url", "Member"),
-     'do Extension {{ data <- cu.content(ref("Url", "{url}/z.zip")); rd <- archive.decode_open({{data: data, '
-     'path: "a.txt"}}); xs <- stream.collect(rd); <- Extension.pure(bytes.text(bytes.concat(xs))) }}',
-     lambda v: v == "alpha\nbeta\ngamma\n", "glue", "names archive's own operation; the archive crosses as one Bytes"),
+    ("an archive served over http", ("Url", "Archive"),
+     'do Extension {{ a <- resource.convert(ref("Url", "{url}/t.tar"), "Archive"); m <- cu.find(a, "a.txt"); '
+     '<- cu.cat(m[0].ref) }}', lambda v: v == "alpha\nbeta\ngamma\n", "conversion",
+     "cu-archive reads the response through Openable: it knows neither http nor Url"),
+    ("an archive in git (a blob on a branch)", ("Entry", "Archive"),
+     'do Extension {{ a <- resource.convert(ref("Entry", "{archives}:z.zip"), "Archive"); '
+     'm <- cu.find(a, "b.txt"); <- cu.cat(m[0].ref) }}', lambda v: v == "café été\nsecond line\n", "conversion", ""),
+    ("an archive a program writes (tar's stdout)", ("Output", "Archive"),
+     'do Extension {{ e <- proc.exec({{argv: ["tar", "cf", "-", "-C", "{d}", "tree"]}}); '
+     'a <- resource.convert(e.stdout, "Archive"); m <- cu.find(a, "c.txt"); <- cu.cat(m[0].ref) }}',
+     lambda v: v == "deep one\n", "conversion", "the job's Output is read until the program closes it"),
+    ("an archive in an archive (nested conversion)", ("File", "Archive"),
+     'do Extension {{ a <- resource.convert(ref("File", "{d}/nest.tar"), "Archive"); i <- cu.find(a, "z.zip"); '
+     'b <- resource.convert(i[0].ref, "Archive"); m <- cu.find(b, "a.txt"); <- cu.cat(m[0].ref) }}',
+     lambda v: v == "alpha\nbeta\ngamma\n", "conversion",
+     "cu-archive reads the inner archive through Openable: a reentrant call into itself"),
     ("tail of a finished exec output (Seekable + Stat)", ("Output",),
      'do Extension {{ e <- proc.exec({{argv: ["seq", "1", "5000"]}}); _ <- proc.wait({{of: e.exec, seconds: 5}}); '
      '<- cu.tail(e.stdout, 2) }}', lambda v: v == ["4999", "5000"], "free", ""),
 ]
 
 
-def scenarios(s, fx):
+def scenarios(s, fx, mode="interpreted"):
     types = {t for p in s.rt.providers.values() for t in p.resource_types}
     os.makedirs(fx.path("g"), exist_ok=True)
     for n in ("t.tar", "z.zip"):
@@ -926,7 +989,7 @@ def scenarios(s, fx):
         if not set(need) <= types:
             out.append((name, "-", "needs " + ", ".join(sorted(set(need) - types))))
             continue
-        code = src.format(d=fx.dir, url=fx.url, head=fx.head)
+        code = in_mode(src.format(d=fx.dir, url=fx.url, head=fx.head, archives=fx.archives), mode)
         try:
             v = s.run(code)
             out.append((name, kind, note) if good(v) else (name, "fail", "unexpected result " + lisse.show(v, limit=160)))
@@ -938,9 +1001,10 @@ def scenarios(s, fx):
 
 # ------------------------------------------------------------------------------------------------- the matrix
 
-def compute(mock=False, verbose=False, bin_dir=None):
+def compute(mock=False, verbose=False, bin_dir=None, mode="interpreted", values=None):
     """Run every cell: (types [(namespace, type)], {(consumer, type): (class, reason)}, skipped providers,
-    scenarios)."""
+    scenarios). mode: MODES. values: a dict to fill with {(consumer, type): {mode: [what each run gave]}} for the
+    consumers in SAME_STATE, each cell run again right after in the other modes (compare())."""
     fx = Fixtures()
     sys.path.insert(0, os.path.join(HERE, "tests"))
     import mock_provider
@@ -966,11 +1030,19 @@ def compute(mock=False, verbose=False, bin_dir=None):
             sm = smp.get(t, {})
             cx_caps = caps_of(s, sm.get("r") or sm.get("c"))
             for c in CONSUMERS:
-                cx = Cx(s, fx, t, sm, cx_caps, all_types)
+                cx = Cx(s, fx, t, sm, cx_caps, all_types, mode)
                 cells[(c, t)] = classify(cx, c)
+                if values is not None and c in SAME_STATE and cx.checked is not None:
+                    values[(c, t)] = {mode: cx.checked}
+                    for other in MODES:
+                        if other != mode:
+                            o = Cx(s, fx, t, sm, cx_caps, all_types, other)
+                            with contextlib.suppress(Exception):
+                                CONSUMERS[c][1](o)
+                            values[(c, t)][other] = o.log
                 if verbose:
                     print(f"{ns}:{t:10} {c:11} {cells[(c, t)][0]:8} {cells[(c, t)][1][:150]}", file=sys.stderr)
-        cross = scenarios(s, fx)
+        cross = scenarios(s, fx, mode)
         if verbose:
             for row in cross:
                 print("across:", *row, file=sys.stderr)
@@ -1010,6 +1082,10 @@ def table(types, cells, skipped, cross=()):
              f"({tot.get('free', 0)} free, {tot.get('free*', 0)} with a caveat); "
              f"{tot.get('degraded', 0)} degraded, {tot.get('missing', 0)} missing in a provider, "
              f"{tot.get('gap', 0)} gaps, {tot.get('fail', 0)} failures."]
+    if any(t == "Archive" for _, t in types):
+        notes += ["", "The Archive and Member columns are reached by explicit conversion (`resource.convert(ref(\"File\", "
+                  "...t.tar), \"Archive\")`, and the members `cu.find` gives in it): their cells are the consumers, "
+                  "unchanged, on converted references. Conversions from other providers are in the scenarios below."]
     groups = {}
     for (c, t), (k, why) in cells.items():
         if k not in ("free",):
@@ -1044,17 +1120,118 @@ def write(text):
         f.write(new)
 
 
+# ------------------------------------------------------------------------------------------------- modes compared
+# The consumers whose cells leave the fixtures as they found them, so the same cell can be run again at once in
+# another mode on the same resources and the results compared value for value (the others change their sample: a
+# removed file, a stopped process, a tree copied in place; for them only the classes are compared, each mode on
+# fresh fixtures).
+SAME_STATE = ("cat", "head", "tail", "wc", "grep", "hash", "cp from", "diff", "stat", "ls", "tree", "find", "du",
+              "search")
+# Cells whose truth changes from one run to the next whatever runs them (the host's process table): their values
+# are not compared. Searches are compared without the processes they find, for the same reason.
+VOLATILE = {(c, "Processes") for c in ("ls", "tree", "find")}
+# Where native and interpreted results differ by design (cu-utils' main.rs): cu-utils computes digests itself.
+EXPECTED = {"hash": "cu-utils computes sha256 where the resource has no Hashable (cu.lis can't: no_implementation), "
+                    "and adler32 natively (where: \"native\", not \"lisse\")"}
+
+
+def _norm(log):
+    def shown(src, v):
+        if src.startswith("cu.search(") and isinstance(v, list):
+            v = [x for x in v if not (isinstance(x, dict) and getattr(x.get("ref"), "type", None) == "Process")]
+        return lisse.show(v)
+    return [(src, r[0], shown(src, r[1]) if r[0] == "ok" else r[1]) for src, r in log]
+
+
+def compare(mock=False, verbose=False, bin_dir=None):
+    """The three modes side by side: {"classes": {mode: cells}, "values": {(consumer, type): verdict}} where a
+    verdict is "agree", "expected" (EXPECTED) or "differ: ..." (a native or mixed run gave another value, or another
+    fault, than the interpreted one on the same resources). Classes come from a full run per mode."""
+    values = {}
+    runs = {"interpreted": compute(mock, verbose, bin_dir, "interpreted", values)}
+    for m in ("native", "mixed"):
+        runs[m] = compute(mock, verbose, bin_dir, m)
+    verdicts = {}
+    for key, by_mode in values.items():
+        ref = _norm(by_mode["interpreted"])
+        bad = [m for m in ("native", "mixed") if _norm(by_mode.get(m, [])) != ref]
+        if key in VOLATILE:
+            verdicts[key] = "volatile"
+        elif not bad:
+            verdicts[key] = "agree"
+        elif key[0] in EXPECTED:
+            verdicts[key] = "expected"
+        else:
+            m = bad[0]
+            got = _norm(by_mode.get(m, []))
+            diff = next(((a, b) for a, b in zip(ref, got) if a != b), (ref[len(got):len(got) + 1], got[len(ref):]))
+            verdicts[key] = f"differ ({', '.join(bad)}): {str(diff)[:300]}"
+    return runs, verdicts
+
+
+def compare_table(runs, verdicts):
+    types = runs["interpreted"][0]
+    lines = ["| consumer | " + " | ".join(t for _, t in types) + " |", "|---" * (len(types) + 1) + "|"]
+    disagree = []
+    for c in CONSUMERS:
+        row = []
+        for _, t in types:
+            ks = {m: runs[m][1][(c, t)][0] for m in MODES}
+            mark = "=" if len(set(ks.values())) == 1 else "/".join(ks[m] for m in MODES)
+            v = verdicts.get((c, t))
+            mark += {"agree": " v", "expected": " e", "volatile": " ~", None: ""}.get(v, " x")
+            row.append(mark)
+            if len(set(ks.values())) > 1:
+                disagree.append(f"{c} × {t}: classes " + ", ".join(f"{m} {ks[m]} ({runs[m][1][(c, t)][1][:120]})"
+                                                                   for m in MODES))
+            if v and v.startswith("differ"):
+                disagree.append(f"{c} × {t}: values {v}")
+        lines.append(f"| {c} | " + " | ".join(row) + " |")
+    n = len(verdicts)
+    tally = {k: sum(1 for v in verdicts.values() if v.split(" ")[0] == k)
+             for k in ("agree", "expected", "volatile", "differ")}
+    same_class = sum(1 for k in runs["interpreted"][1] if len({runs[m][1][k][0] for m in MODES}) == 1)
+    lines += ["", "`=`: the same class in the three modes (else interpreted/native/mixed); `v`: the same values in "
+              "the three modes on the same resources, `e`: different by design, `~`: not compared (VOLATILE), `x`: "
+              "different.",
+              f"Classes: {same_class} of {len(runs['interpreted'][1])} cells the same in the three modes. "
+              f"Values compared on {n} cells: {tally['agree']} agree, {tally['expected']} differ by design "
+              f"({'; '.join(f'{k}: {v}' for k, v in EXPECTED.items())}), {tally['volatile']} not compared (the "
+              f"process table), {tally['differ']} differ."]
+    for m in MODES:
+        cross = runs[m][3]
+        lines.append(f"Scenarios across providers, {m}: " + ", ".join(
+            f"{sum(1 for x in cross if x[1] == k)} {k}" for k in ("free", "conversion", "glue", "fail", "-")
+            if any(x[1] == k for x in cross)))
+    if disagree:
+        lines += ["", "Disagreements:", ""] + [f"- {d}" for d in disagree]
+    for m in MODES:
+        bad = [f"{name}: {note}" for name, kind, note in runs[m][3] if kind == "fail"]
+        if bad:
+            lines += ["", f"Scenarios failing in {m} mode:", ""] + [f"- {b}" for b in bad]
+    return "\n".join(lines)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--mock", action="store_true")
     ap.add_argument("-v", action="store_true")
     ap.add_argument("--bin", default=None)
+    ap.add_argument("--mode", default="interpreted", choices=sorted(MODES),
+                    help="run the consumers as cu.lis (interpreted), cu-utils (native) or cu.lis over native pieces")
+    ap.add_argument("--compare", action="store_true", help="run the three modes and report whether they agree")
     a = ap.parse_args(argv)
-    types, cells, skipped, cross = compute(a.mock, a.v, a.bin)
+    if a.compare:
+        runs, verdicts = compare(a.mock, a.v, a.bin)
+        print(compare_table(runs, verdicts))
+        return 0
+    types, cells, skipped, cross = compute(a.mock, a.v, a.bin, a.mode)
     text = table(types, cells, skipped, cross)
     print(text)
     if a.write:
+        if a.mode != "interpreted":
+            ap.error("--write writes the interpreted matrix only")
         write(text)
     return 0
 

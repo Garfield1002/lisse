@@ -156,7 +156,7 @@ class RealMatrix(unittest.TestCase):
         self.assertNotIn("Address", [t for _, t in self.types])
 
     def test_scenarios_across_providers(self):
-        bad = [x for x in self.cross if x[1] not in ("free", "glue", "-")]
+        bad = [x for x in self.cross if x[1] not in ("free", "conversion", "glue", "-")]
         self.assertEqual(bad, [])
 
     def test_content_consumers_where_there_is_content(self):

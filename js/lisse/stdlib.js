@@ -353,6 +353,24 @@
     return new Tagged("ok", v);
   });
 
+  const RESERVED = new Set(["denied"]);   // with values.FATAL: codes only the host and the interpreter raise
+
+  native("fail", "error")(function b_fail(error) {
+    /* fail({code, message?}): raise a catchable fault with that code, marked origin "program" (attempt gives
+     * err({code, message, origin: "program"})). The host's reserved codes (denied, the fatal ones) are the fault
+     * arg. Other fields (an origin caught by attempt) are ignored. spec/composition.md §7.1. */
+    if (!(error instanceof Map))
+      throw new Fault("type", `fail: expected a record {code: Str, message?: Str}, got ${describe(error)}`);
+    const code = error.has("code") ? error.get("code") : undefined;
+    const message = error.has("message") ? error.get("message") : "";
+    if (typeof code !== "string")
+      throw new Fault("type", `fail: the code is a Str, got ${code === undefined ? "none" : describe(code)}`);
+    if (typeof message !== "string") throw new Fault("type", `fail: the message is a Str, got ${describe(message)}`);
+    if (!code) throw new Fault("arg", "fail: the code is a non-empty Str");
+    if (RESERVED.has(code) || L.values.FATAL.has(code)) throw new Fault("arg", `fail: ${quote(code)} is reserved for the host`);
+    throw new Fault(code, message, "program");
+  });
+
   // ----------------------------------------------------------------------------------- computational dictionaries
 
   const TAG_CONTEXT = new Map([["some", "Option"], ["none", "Option"], ["ok", "Result"], ["err", "Result"],

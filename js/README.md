@@ -21,8 +21,10 @@ easy to carry to the other:
 | `lisse/plans.js` | `lisse/plans.py` | Command, effects, the executor, `to_host` / `from_host` |
 | `lisse/encoding.js` | `lisse/encoding.py` | value encoding and decoding |
 | `lisse/host.js` | `lisse/host.py` | Host, MockHost, RefValue, `fixture_host` |
+| `lisse/refs.js` | `lisse/refs.py` | reference ids (structured: records, lists, Bytes, nested references): checking, host data, keys, the value envelope, show |
 | `lisse/extension.js` | `lisse/extension.py` | decisions, Context, Provider (the SDK), EffectContext, live handles (Cell, Watch, Reader, Writer, END, RetainedLog, StreamHandle, Promise), Bytes, Registry |
-| `lisse/hosting.js` | `lisse/hosting.py` | the standard operations, `std_env`, the `Hosting` class Runtime extends (register, create_context, prefer, decisions, execute, execute_async, tasks) |
+| `lisse/hosting.js` | `lisse/hosting.py` | the standard operations, `std_env`, the `Hosting` class Runtime extends (register, create_context, prefer, canonicalization and locations, decisions and audit, execute, execute_async, tasks) |
+| `lisse/composition.js` | `lisse/composition.py` | the handle table, nested invocations from providers (`EffectContext.invoke`, ...), authority modes and grants (`grant`, `revoke`), the `resource` and `handle` standard operations (mixed into `Hosting`) |
 | `lisse/runtime.js` | `lisse/runtime.py` | Runtime |
 | `lisse/modules.js` | `lisse/modules.py` | module resolution (`DictLoader`, `DirectoryLoader` in Node; loaders return source text or canonical module envelopes) |
 | `lisse/show.js` | `lisse/show.py` | `show(value)`: a value as Lisse source text (the REPL's output); `L.show` is the function after init |

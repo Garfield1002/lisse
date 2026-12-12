@@ -1,0 +1,15 @@
+// resource: references, locations and conversions (spec/extension.md §5, spec/composition.md §1). `ref` and `uri` are
+// natives; `info(type)` is the host's domain snapshot. The rest are Extensions: they run providers' pure functions
+// (canonicalizers, parents) and decide nothing (naming isn't access).
+
+// the location containing r (canonical), or none
+let parent = r => native.parent({ref: r});
+// r's ancestors, nearest first
+let ancestors = r => native.ancestors({ref: r});
+// r is root or lies under it
+let within = (r, root) => native.within({ref: r, root: root});
+// r as a reference of type `to` (ref(to, {of: r})), by a conversion a provider declares for r's type or an interface
+// it implements; explicit: nothing converts implicitly
+let convert = (r, to) => native.convert({ref: r, to: to});
+// the types r converts to
+let conversions = r => native.conversions({ref: r});

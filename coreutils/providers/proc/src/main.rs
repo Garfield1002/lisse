@@ -6,10 +6,16 @@
 //!   boot), so a pid the system has given to another process since is never mistaken for it. A bare `PID` is
 //!   accepted and canonicalized to the process that has it now (one read of /proc/PID/stat).
 //! * `Processes`: the table of every process (only id `all`): Listable, like `ps`.
-//! * `Exec`: a program this provider started (`exec`), named `OWNER/N`, OWNER the principal that started it.
-//!   Listable (its outputs and, while it runs, its Process), Openable (its stdout), Stat, Stoppable, Removable.
-//! * `Output`: one of an Exec's output streams, `OWNER/N/stdout` or `OWNER/N/stderr`: Openable (follows the stream
-//!   until the program closes it), Readable, Stat, Seekable, Replayable.
+//! * `Exec`: a program this provider started (`exec`), named `OWNER/N`, OWNER the principal that started it. A
+//!   **runtime** resource type (spec/composition.md §2): the host records a job when `exec` returns it, owned by the
+//!   context that started it, for that execution (unless `handle.promote`d, shared or transferred), and refuses any
+//!   other use of it ("no such Exec here"). When its lifetime ends the host releases it: its process group is
+//!   stopped (SIGTERM, as `exec_stop`; SIGKILL after RELEASE_GRACE if anything of it remains; the leader is reaped by
+//!   its waiter) and the job and its outputs are forgotten. Listable (its outputs and, while it runs, its Process),
+//!   Openable (its stdout), Stat, Stoppable, Removable.
+//! * `Output`: one of an Exec's output streams, `{exec: Ref<Exec>, stream: "stdout" | "stderr"}`, whose parent is
+//!   its Exec: the Exec nested in its id makes it usable exactly where its job is (the host checks nested runtime
+//!   references). Openable (follows the stream until the program closes it), Readable, Stat, Seekable, Replayable.
 //!
 //! Programs run with an argument array, never a shell, in their own process group, stdin from nothing (or `stdin`
 //! text). Their output is read as it comes (the program never blocks on a full pipe) and kept in memory, the first
@@ -31,7 +37,7 @@
 //! Every resource an operation reveals beyond its targets (a list's children, the domain operation `ps`) is asked
 //! of the host first (`ctx.allows`), before anything about it but its identity is read.
 
-use lisse_provider::{Cancel, Ctx, Effect, EffectError, Item, Json, Out, Provider};
+use lisse_provider::{Cancel, Ctx, Effect, EffectError, Item, Json, Out, Provider, Ref, ResourceType};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -46,6 +52,7 @@ const OUTPUT_MAX: usize = 16 << 20; // bytes of each output stream kept
 const ARGV_MAX: usize = 4096;
 const WAIT_MAX: f64 = 300.0;
 const CMDLINE_MAX: usize = 64 * 1024;
+const RELEASE_GRACE: Duration = Duration::from_secs(2); // a released job's group: SIGTERM, then SIGKILL after this
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -123,8 +130,8 @@ fn opt<'a>(args: &'a Json, key: &str) -> Option<&'a Json> {
 fn stat_record(kind: &str, size: Json, modified: Json, name: &str) -> Json {
     Json::obj(&[("kind", Json::str(kind)), ("size", size), ("modified", modified), ("name", Json::str(name))])
 }
-fn entry(rtype: &str, id: &str, name: &str, kind: &str) -> Json {
-    Json::obj(&[("ref", Json::reference(rtype, id)), ("name", Json::str(name)), ("kind", Json::str(kind))])
+fn output_entry(exec: &str, which: &str) -> Json {
+    Json::obj(&[("ref", output_ref(exec, which)), ("name", Json::str(which)), ("kind", Json::str("file"))])
 }
 /// A process as a list entry: kind other (no content of its own); container (the catalogue's field, so a walk
 /// descends into its children) when listed as a child, so a tree of a process is a process tree; not in the flat
@@ -664,16 +671,42 @@ fn canon_exec(id: &str) -> Option<String> {
     if valid_owner(o) && digits(n, 12) && n != "0" { Some(id.to_string()) } else { None }
 }
 
-/// `OWNER/N/stdout` or `OWNER/N/stderr`.
-fn canon_output(id: &str) -> Option<String> {
-    let (job, which) = id.rsplit_once('/')?;
-    if which != "stdout" && which != "stderr" {
+/// An Output's id: `{exec: Ref<Exec>, stream: "stdout" | "stderr"}` (the nested Exec reference is canonical: the
+/// host canonicalized it first). Gives (the Exec id, the stream).
+fn output_parts(id: &Json) -> Option<(String, &'static str)> {
+    let f = id.fields().ok()?;
+    if f.len() != 2 {
         return None;
     }
-    canon_exec(job).map(|j| format!("{j}/{which}"))
+    let exec = Ref::from_json(f.get("exec")?).ok()?;
+    if exec.rtype != "Exec" {
+        return None;
+    }
+    let which = match f.get("stream")? {
+        Json::Str(s) if s == "stdout" => "stdout",
+        Json::Str(s) if s == "stderr" => "stderr",
+        _ => return None,
+    };
+    Some((canon_exec(exec.id_str().ok()?)?, which))
 }
 
-type Jobs = Rc<RefCell<BTreeMap<String, Job>>>;
+/// The id of the Output `which` of job `exec`.
+fn output_id(exec: &str, which: &str) -> Json {
+    Json::obj(&[("exec", Json::reference("Exec", exec)), ("stream", Json::str(which))])
+}
+
+fn output_ref(exec: &str, which: &str) -> Json {
+    Json::reference_to("Output", output_id(exec, which))
+}
+
+/// The Output an argument names: (its Exec id, its stream).
+fn output_arg(args: &Json) -> Result<(String, &'static str), EffectError> {
+    output_parts(args.get("of")?.ref_wire_id()?).ok_or_else(|| err("arg", "not an Output id"))
+}
+
+/// The jobs: shared with the host's `release`, which a provider runs where requests run (never during one here: a
+/// provider that isn't concurrent serves one request or release at a time), so the lock is never held long.
+type Jobs = Arc<Mutex<BTreeMap<String, Job>>>;
 
 /// What exec needs beyond its arguments: the provider's own PATH (taken at start), the job counters (one per owner:
 /// a principal's job numbers say nothing about another's activity), the leaders the reaper must leave alone.
@@ -685,18 +718,47 @@ struct Spawner {
 }
 
 fn with_job<T>(jobs: &Jobs, id: &str, f: impl FnOnce(&mut Job) -> Result<T, EffectError>) -> Result<T, EffectError> {
-    let mut j = jobs.borrow_mut();
+    let mut j = jobs.lock().unwrap();
     let job = j.get_mut(id).ok_or_else(|| err("not_found", &format!("no job {id}")))?;
     f(job)
 }
 
-fn output_pipe(jobs: &Jobs, id: &str) -> Result<(Arc<Pipe>, String), EffectError> {
-    let (job, which) = id.rsplit_once('/').ok_or_else(|| err("not_found", "not an output"))?;
+fn output_pipe(jobs: &Jobs, job: &str, which: &str) -> Result<Arc<Pipe>, EffectError> {
     let pipe = with_job(jobs, job, |j| Ok(if which == "stderr" { j.err.clone() } else { j.out.clone() }))?;
     if pipe.buf.lock().unwrap().removed {
-        return Err(err("not_found", &format!("no output {id} (removed)")));
+        return Err(err("not_found", &format!("no output {which} of job {job} (removed)")));
     }
-    Ok((pipe, which.to_string()))
+    Ok(pipe)
+}
+
+/// The host ended job `id`'s lifetime (spec/composition.md §2): stop its process group as `exec_stop` does, forget
+/// it and its outputs (a reader still open reads "removed"), and, off this thread, SIGKILL what of its group is
+/// still there after RELEASE_GRACE (its leader is reaped by its waiter, what it left by the reaper). An unknown id
+/// (removed already, never made) is nothing to do.
+fn release_job(jobs: &Jobs, id: &str) {
+    let job = match jobs.lock().unwrap().remove(id) {
+        Some(j) => j,
+        None => return,
+    };
+    signal_group(&job, SIGTERM);
+    for pipe in [&job.out, &job.err] {
+        let mut b = pipe.buf.lock().unwrap();
+        b.removed = true;
+        b.data = vec![];
+        pipe.cv.notify_all();
+    }
+    eprintln!("release Exec {id} (pid {})", job.pid);
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        wait_exit(&job.exit, RELEASE_GRACE.as_secs_f64(), &Cancel::never());
+        let deadline = Instant::now() + RELEASE_GRACE;
+        while Instant::now() < deadline && !group_members(job.pid).is_empty() {
+            std::thread::sleep(CANCEL_POLL);
+        }
+        if signal_group(&job, SIGKILL) {
+            eprintln!("release Exec {id}: killed what remained of its group");
+        }
+    });
 }
 
 fn read_all(pipe: &Arc<Pipe>) -> Result<String, EffectError> {
@@ -815,25 +877,26 @@ fn spawn(jobs: &Jobs, sp: &Spawner, owner: &str, args: &Json) -> Result<Json, Ef
         Some(p) => known(Json::reference("Process", &p)),
         None => unknown("it exited before its start time could be read"),
     };
-    jobs.borrow_mut().insert(id.clone(), job);
+    jobs.lock().unwrap().insert(id.clone(), job);
     Ok(Json::obj(&[
         ("exec", Json::reference("Exec", &id)),
         ("process", process),
-        ("stdout", Json::reference("Output", &format!("{id}/stdout"))),
-        ("stderr", Json::reference("Output", &format!("{id}/stderr"))),
+        ("stdout", output_ref(&id, "stdout")),
+        ("stderr", output_ref(&id, "stderr")),
         ("program", Json::Str(program)),
     ]))
 }
 
-fn wait_exit(job: &Job, seconds: f64, cancel: &Cancel) {
+/// Wait for a job's exit (its `exit` cell: no lock on the jobs is held meanwhile), at most `seconds`.
+fn wait_exit(exit: &Arc<(Mutex<Exit>, Condvar)>, seconds: f64, cancel: &Cancel) {
     let deadline = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, WAIT_MAX));
-    let mut x = job.exit.0.lock().unwrap();
+    let mut x = exit.0.lock().unwrap();
     while !x.done {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || cancel.is_cancelled() {
             break;
         }
-        x = job.exit.1.wait_timeout(x, left.min(CANCEL_POLL)).unwrap().0;
+        x = exit.1.wait_timeout(x, left.min(CANCEL_POLL)).unwrap().0;
     }
 }
 
@@ -882,10 +945,19 @@ fn main() {
     let mut p = Provider::new("org.lisse.coreutils.proc", "proc", "0.1");
     p.resource_type("Process", Some(canon_process));
     p.resource_type("Processes", Some(|id: &str| if id == "all" { Some(id.to_string()) } else { None }));
-    p.resource_type("Exec", Some(canon_exec));
-    p.resource_type("Output", Some(canon_output));
+    let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::new()));
+    let released = jobs.clone();
+    p.resource(ResourceType::new("Exec")
+        .canonicalize(|id: &Json| canon_exec(id.as_str().ok()?).map(Json::Str))
+        .runtime(move |id: &Json| {
+            if let Ok(id) = id.as_str() {
+                release_job(&released, id)
+            }
+        }));
+    p.resource(ResourceType::new("Output")
+        .canonicalize(|id: &Json| output_parts(id).map(|(e, w)| output_id(&e, w)))
+        .parent(|id: &Json| output_parts(id).map(|(e, _)| Ref::str("Exec", &e))));
     let h = Rc::new(host());
-    let jobs: Jobs = Rc::new(RefCell::new(BTreeMap::new()));
     let mut allow_loader_env = false;
     for a in std::env::args().skip(1) {
         match a.as_str() {
@@ -1052,10 +1124,10 @@ fn main() {
                 Json::Num(s) => *s,
                 _ => return Err(err("arg", "seconds is a number")),
             };
-            with_job(&j, args.get("of")?.ref_id()?, |job| {
-                wait_exit(job, secs, &ctx.cancel_token());
-                Ok(Out::Value(job.status()))
-            })
+            let id = args.get("of")?.ref_id()?;
+            let exit = with_job(&j, id, |job| Ok(job.exit.clone()))?;
+            wait_exit(&exit, secs, &ctx.cancel_token());
+            with_job(&j, id, |job| Ok(Out::Value(job.status())))
         },
     );
     let j = jobs.clone();
@@ -1087,10 +1159,10 @@ fn main() {
             }
             let (o, e) = with_job(&j, &id, |job| Ok((job.out.clone(), job.err.clone())))?;
             if !e.buf.lock().unwrap().removed {
-                out.push(entry("Output", &format!("{id}/stderr"), "stderr", "file"));
+                out.push(output_entry(&id, "stderr"));
             }
             if !o.buf.lock().unwrap().removed {
-                out.push(entry("Output", &format!("{id}/stdout"), "stdout", "file"));
+                out.push(output_entry(&id, "stdout"));
             }
             Ok(Out::Value(Json::Arr(out)))
         },
@@ -1098,7 +1170,7 @@ fn main() {
     let j = jobs.clone();
     p.effect(
         Effect::new("exec_open", "{of: Ref<Exec>}", "Any").action("proc.content.read").target("of")
-            .doc("Its stdout, as a byte stream (the same as opening OWNER/N/stdout)."),
+            .doc("Its stdout, as a byte stream (the same as opening its stdout Output)."),
         move |ctx, args| {
             let pipe = with_job(&j, args.get("of")?.ref_id()?, |job| Ok(job.out.clone()))?;
             Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0, cancel: ctx.cancel_token() })))
@@ -1143,7 +1215,7 @@ fn main() {
                     Ok(())
                 }
             })?;
-            j.borrow_mut().remove(&id);
+            j.lock().unwrap().remove(&id);
             Ok(Out::Value(Json::Null))
         },
     );
@@ -1154,7 +1226,8 @@ fn main() {
         Effect::new("out_open", "{of: Ref<Output>}", "Any").action("proc.content.read").target("of")
             .doc("The stream from its start, following it until the program closes it."),
         move |ctx, args| {
-            let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             Ok(Out::Reader(Box::new(PipeReader { pipe, off: 0, cancel: ctx.cancel_token() })))
         },
     );
@@ -1163,7 +1236,8 @@ fn main() {
         Effect::new("out_open_at", "{of: Ref<Output>, offset: Int}", "Any").action("proc.content.read").target("of")
             .doc("The stream from byte `offset`."),
         move |ctx, args| {
-            let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             let off = match args.get("offset")? {
                 Json::Num(o) if *o >= 0.0 => *o as usize,
                 _ => return Err(err("arg", "offset is a non-negative Int")),
@@ -1176,7 +1250,8 @@ fn main() {
         Effect::new("out_get", "{of: Ref<Output>}", "Str").action("proc.content.read").target("of")
             .doc("The whole stream as text, once the program has closed it."),
         move |_, args| {
-            let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             Ok(Out::Value(Json::Str(read_all(&pipe)?)))
         },
     );
@@ -1185,10 +1260,11 @@ fn main() {
         Effect::new("out_stat", "{of: Ref<Output>}", STAT).action("proc.entry.read").target("of")
             .doc("kind file; size: the bytes so far (it grows while the program runs); modified: the last output."),
         move |_, args| {
-            let (pipe, which) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             let b = pipe.buf.lock().unwrap();
             let size = if b.dropped > 0 { unknown("longer than what is kept") } else { known(num(b.data.len() as f64)) };
-            Ok(Out::Value(stat_record("file", size, known(num(b.modified)), &which)))
+            Ok(Out::Value(stat_record("file", size, known(num(b.modified)), which)))
         },
     );
 
@@ -1209,10 +1285,10 @@ fn main() {
             .doc("Forget an output of a job that has ended (cu.entry:Removable: its bytes are freed; reading it is \
                   not_found after). So `rm -r` of an ended job removes its outputs, then the job."),
         move |_, args| {
-            let id = args.get("of")?.ref_id()?.to_string();
-            let (pipe, _) = output_pipe(&j, &id)?;
-            let job = id.rsplit_once('/').map(|x| x.0).unwrap_or("");
-            if !with_job(&j, job, |jb| Ok(jb.exit().done))? {
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
+            let id = format!("the {which} of job {job}");
+            if !with_job(&j, &job, |jb| Ok(jb.exit().done))? {
                 return Err(err("failed", &format!("job {job} is still running: stop it first")));
             }
             let mut b = pipe.buf.lock().unwrap();
@@ -1230,7 +1306,8 @@ fn main() {
         Effect::new("out_bounds", "{of: Ref<Output>}", "{start: Int, end: Int}").action("proc.content.read")
             .target("of").doc("Retained: start 0 (nothing before is dropped), end: the bytes output so far."),
         move |_, args| {
-            let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             let b = pipe.buf.lock().unwrap();
             Ok(Out::Value(Json::obj(&[("start", num(0.0)), ("end", num(b.data.len() as f64))])))
         },
@@ -1241,7 +1318,8 @@ fn main() {
             .target("of")
             .doc("Retained: {offset, data} items from offset; without follow, up to what is there now (no wait)."),
         move |ctx, args| {
-            let (pipe, _) = output_pipe(&j, args.get("of")?.ref_id()?)?;
+            let (job, which) = output_arg(args)?;
+            let pipe = output_pipe(&j, &job, which)?;
             let off = args.get("offset")?.as_i64()?.max(0) as usize;
             let follow = args.get("follow")?.as_bool()?;
             Ok(Out::Reader(Box::new(TailReader { pipe, off, follow, cancel: ctx.cancel_token() })))
@@ -1275,7 +1353,7 @@ fn main() {
     p.serve();
     // the host is gone (stdin closed): what it started here, still running (or left behind in a job's group), goes
     // with it
-    for job in jobs.borrow().values() {
+    for job in jobs.lock().unwrap().values() {
         signal_group(job, SIGTERM);
     }
 }

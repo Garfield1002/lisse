@@ -369,15 +369,15 @@ class Transport(unittest.TestCase):
             rt = lisse.Runtime()
             rt.register(rw)
             ctx = rt.create_context("agent", "auth.allow_all")
-            for arg in ("y => y", "rw.source({})"):
-                with self.assertRaises(Fault) as cm:
-                    rt.execute(rt.run(f'do Extension {{ s <- extension.pure({arg}); <- rw.echo({{x: s}}) }}'),
-                               context=ctx)
-                self.assertEqual(cm.exception.code, "type")
+            with self.assertRaises(Fault) as cm:
+                rt.execute(rt.run('do Extension { s <- extension.pure(y => y); <- rw.echo({x: s}) }'), context=ctx)
+            self.assertEqual(cm.exception.code, "type")
+            # a stream is no longer unsendable to a version-1 provider: it crosses as a host handle
+            # (spec/composition.md §3), and the provider handing it back gives the caller that same stream
             v = rt.execute(rt.run('do Extension { r <- rw.source({}); a <- attempt(rw.echo({x: r})); '
                        'n <- rw.count({}); <- Extension.pure([match a { ok(_) => "ok", err(e) => e.code }, n]) }'),
                        context=ctx)
-            self.assertEqual(v, ["type", 0])                     # caught, and the next call works
+            self.assertEqual(v, ["ok", 0])                       # and the next call works
             self.assertEqual(rt.execute(rt.run('rw.echo({x: [1, "a"]})'), context=ctx), [1, "a"])
         finally:
             rw.close()
@@ -659,7 +659,8 @@ class Review3(unittest.TestCase):
         self.assertEqual(got, ["abort"])
         # allows_each from a Python provider
         from lisse.sdk import _WireContext
-        conn = types.SimpleNamespace(ask=lambda m: [True, False] if m["method"] == "allows_each" else None)
+        conn = types.SimpleNamespace(ask=lambda m, raw=None: ({"result": [True, False]}, None)
+                                     if m["method"] == "allows_each" else (None, None))
         self.assertEqual(_WireContext(conn, None).allows_each("read", "Doc", ["a", "b"]), [True, False])
 
 
@@ -736,7 +737,9 @@ class AsyncReview(unittest.TestCase):
         self.assertLess(ta, 1.5)
         v, _ = asyncio.run(self.timed('do Extension { t <- async.spawn(attempt(async.timeout(slow.wait({seconds: 3}), '
                                       '0.5))); _ <- async.sleep(0.1); <- loc.check({}) }'))
-        self.assertIs(v, False)                     # a canonicalization that can't be done is a refusal
+        # protocol version 1: a provider answers canonicalize at any time, even busy (docs/PROTOCOL.md), so the
+        # canonicalization is done (version 0 refused it, failing closed, since it couldn't be done)
+        self.assertIs(v, True)
         v, _ = asyncio.run(self.timed('do Extension { _ <- slow.wait({seconds: 0}); '
                                       '<- Extension.pure(slow.shout("b")) }'))
         self.assertEqual(v, "B")                    # free again (and right after an answer): it runs

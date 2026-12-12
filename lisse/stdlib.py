@@ -352,6 +352,28 @@ def b_attempt(action):
 
 ATTEMPT_HOOKS = {}
 
+RESERVED = {"denied"}       # with values.FATAL: codes only the host and the interpreter raise (fail can't)
+
+
+@native("fail", "error")
+def b_fail(error):
+    """fail({code, message?}): raise a catchable fault with that code, marked origin "program" (attempt gives
+    err({code, message, origin: "program"})). The host's reserved codes (denied, the fatal ones) are the fault arg.
+    Other fields (an origin caught by attempt) are ignored. spec/composition.md §7.1."""
+    from .values import FATAL
+    if type(error) is not dict:
+        raise Fault("type", f"fail: expected a record {{code: Str, message?: Str}}, got {describe(error)}")
+    code, message = error.get("code"), error.get("message", "")
+    if type(code) is not str:
+        raise Fault("type", f"fail: the code is a Str, got {describe(code) if 'code' in error else 'none'}")
+    if type(message) is not str:
+        raise Fault("type", f"fail: the message is a Str, got {describe(message)}")
+    if not code:
+        raise Fault("arg", "fail: the code is a non-empty Str")
+    if code in RESERVED or code in FATAL:
+        raise Fault("arg", f"fail: {quote(code)} is reserved for the host")
+    raise Fault(code, message, "program")
+
 
 # ----------------------------------------------------------------------------------- computational dictionaries
 

@@ -40,7 +40,8 @@
     else if (typeof v === "number") s = Number.isFinite(v) ? numstr(norm(v)) : "<Num>";
     else if (typeof v === "string") s = json_str(v);
     else if (v instanceof Type) s = budget[0] === Infinity ? type_str(v) : type_str(v, Math.max(budget[0], 1));
-    else if (v instanceof RefValue) s = `ref(${json_str(v.type)}, ${json_str(v.ref)})`;
+    else if (v instanceof RefValue) s = L.refs.text(v);
+    else if (v !== undefined && v !== null && v.KIND === "digest") s = `<digest ${v.algorithm}>`;
     else s = `<${describe(v)}>`;
     return _spend(s, budget);
   }

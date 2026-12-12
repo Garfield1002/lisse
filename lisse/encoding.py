@@ -102,7 +102,8 @@ class _Enc:
             raise Fault("unencodable", f"the type constructor {x.name} can't be encoded")
         k = getattr(x, "KIND", None)
         if k == "ref" and hasattr(x, "ref"):
-            return {"$ref": {"ref": well_formed(x.ref), "type": well_formed(x.type)}}
+            from .refs import encode as _id_encode
+            return {"$ref": {"ref": _id_encode(x.ref), "type": well_formed(x.type)}}
         if k == "function" and hasattr(x, "field_types"):
             return {"$command": x.name}
         return None
@@ -653,7 +654,11 @@ class _Dec:
         self.only(x, ["$ref"], "$ref")
         _need(type(v) is dict and set(v) == {"type", "ref"}, "$ref has a type and a ref")
         _need(_str(v["type"], "a reference's type") != "", "a reference's type is a non-empty string")
-        vals.append(RefValue(v["type"], _str(v["ref"], "a reference")))
+        from .refs import decode as _id_decode
+
+        def bad(msg):
+            _need(False, msg)
+        vals.append(RefValue(v["type"], _id_decode(v["ref"], bad)))
 
     def m_partial(self, x, v, vals, work):
         from .stdlib import is_fn, params_of

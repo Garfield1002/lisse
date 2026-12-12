@@ -10,3 +10,7 @@ let sudo = m => Extension.sudo(m);
 
 // m, then k (when m's result doesn't matter)
 let seq = (m, k) => Extension.flat_map(m, _ => k);
+
+// m under the running composite operation's own authority (runtime.grant), never the caller's
+// (spec/composition.md §4.1): refused outside a provider's composite that holds a grant
+let as_provider = m => native.as_provider({computation: m});

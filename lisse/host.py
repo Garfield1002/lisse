@@ -189,9 +189,10 @@ class RefValue:
 
 
 def _ref(type, ref):
-    if not isinstance(type, str) or not type or not isinstance(ref, str):
-        raise Fault("type", "ref(type, id): the resource type is a non-empty Str and the id a Str")
-    return RefValue(type, ref)
+    from .refs import check_id
+    if not isinstance(type, str) or not type:
+        raise Fault("type", "ref(type, id): the resource type is a non-empty Str")
+    return RefValue(type, check_id(ref))
 
 
 from .values import Native  # noqa: E402

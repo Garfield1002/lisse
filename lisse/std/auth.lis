@@ -24,3 +24,9 @@ let rules = rs => r => match find(rs, x => x[0](r)) { some(x) => x[1], none => d
 
 // requests: the operation's resources all satisfy pred (and there is at least one)
 let on_resources = pred => r => len(r.resources) > 0 && all(r.resources, pred);
+
+// locations (spec/composition.md §1.3): every resource of the request lies under root (is root or has it as an
+// ancestor), and there is at least one
+let under = root => r => len(r.resources) > 0 && all(r.locations, chain => any(chain, l => l == root));
+// d for requests under root, deny otherwise
+let beneath = (root, d) => r => if under(root)(r) then d else deny;

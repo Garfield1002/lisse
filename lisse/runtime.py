@@ -34,7 +34,7 @@ from .hosting import Hosting
 class Runtime(Hosting):
     """host: a Host (or None: no commands). Its environment (namespaces, domain) is read once, here."""
 
-    def __init__(self, host=None, poll=None, modules=None):
+    def __init__(self, host=None, poll=None, modules=None, audit=None):
         """modules: a loader, name -> module source (str), module envelope or None (spec/modules.md); e.g.
         lisse.DirectoryLoader(path) or lisse.DictLoader({...}). Without one, there are no modules."""
         import lisse
@@ -44,11 +44,14 @@ class Runtime(Hosting):
         self.host = host
         self.poll = poll
         self._hosting_init(host)
+        self.audit = audit
         self._env = host.values() if host is not None else {}
         for ns, rec in self._std_env.items():
             if ns in self._env:
                 raise ValueError(f"the host's {ns!r} is a standard namespace of the extension library")
             self._env[ns] = rec
+        from .hosting import _info_native
+        self._env["resource"] = dict(self._env["resource"], info=_info_native(self))
         self.machine = lisse.machine(self._env, poll)
         self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module, poll)
 
@@ -144,10 +147,11 @@ HOST_FATAL_OK = {"cancelled"}     # the only fatal code a host may raise (it sto
 def host_fault(f):
     """A fault from host code, rebuilt as a plain Fault of Lisse data: its code a non-empty Str (else `failed`), its
     message a Str. A host may raise `cancelled`; Lisse's own fatal codes (internal, effects, bad_core) become
-    `failed`."""
+    `failed`. The rebuilt fault has no origin: only a program's own fail() marks a fault "program"
+    (spec/composition.md §7.1), never host code, even one re-raising a program's fault."""
     from .values import well_formed, FATAL
-    if getattr(f, "lisse_own", False) and type(f) is Fault:
-        return f
+    if getattr(f, "lisse_own", False) and type(f) is Fault and f.origin is None:
+        return f        # (a fault of host code never keeps origin "program": rebuilt below without it)
     code, msg = getattr(f, "code", None), getattr(f, "message", None)
     if type(code) is not str or not code:
         return Fault("failed", f"the host failed with a malformed fault ({type(code).__name__} code)")

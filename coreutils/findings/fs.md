@@ -1,7 +1,7 @@
 # Findings: the `fs` provider (cu-fs) and the provider SDK/protocol
 
 Workstream: `coreutils/providers/fs` (binary `cu-fs`), `sdk/rust/**`, `lisse/sdk.py`, `docs/PROTOCOL.md`.
-Tests: `coreutils/tests/test_fs.py` (26 tests: the real binary, driven from Lisse under real policies),
+Tests: `coreutils/tests/test_fs.py` (36 tests, 10 of them for links: the real binary, driven from Lisse under real policies),
 `tests/test_providers.py` (+9 tests for the SDK/protocol), `cargo test` in `sdk/rust` (8, run by the suite) and in
 `cu-fs` (4: canonical paths, globs, SHA-256 vectors).
 
@@ -15,7 +15,8 @@ refused, no I/O). Every operation opens its path one component at a time from `/
 (`/proc/self/fd/N/name`), so what it touches is exactly the path the policy decided on, whatever is renamed or
 swapped for a link meanwhile (tested: a folder replaced by a link to a denied folder between two calls is a
 `conflict`, never followed). A symlink is an entry of its own: `stat`/`info`/`readlink`/`remove`/`rename` act on it;
-reading, writing, listing or chmod-ing through it is refused. Regular files only are opened for reading (a fifo
+reading, writing, listing or chmod-ing through it was refused until 2026-12-12; it is now followed as a decided
+secondary access (see "Symbolic links as secondary accesses"). Regular files only are opened for reading (a fifo
 or device is `invalid`, never opened: a fifo would block forever). No shell, no subprocess.
 
 | interface | op | action |
@@ -134,7 +135,8 @@ batch), see open item O4.
 
 ## What got in the way, or is missing (open)
 
-- **O1. Paths with links can't be named.** Canonicalizers must be pure (no I/O), so `File` can't resolve symlinks;
+- **O1. Paths with links can't be named.** *Resolved 2026-12-12 (see "Symbolic links as secondary accesses"
+  below); the original finding is kept:* Canonicalizers must be pure (no I/O), so `File` can't resolve symlinks;
   to keep the policy's view equal to what is opened, cu-fs refuses any link on the way. Consequence: a path through
   a symlinked folder (macOS `/tmp`, `/var`, a `~/proj → /data/proj` link) is unusable, where grovy (`realpath`
   before the grants) follows it. Worked around in tests with `realpath`. A `fs.resolve({path: Str}) -> Ref<File>`
@@ -201,3 +203,47 @@ copy of HEAD with the new tests in).
 | MED: `fs.grep` on a folder (action content.read) listed it without tree.read, and named refused files in `skipped`: with tree.read denied everywhere, grep still revealed `salary-2027-layoffs.txt` | grep on a folder also needs tree.read on it (else fault `denied`, before anything is listed), as du and find need it (their target's action). The rule, the same for du, find and grep: a refused entry is named in `skipped` only when its folder may be listed (the walk only lists folders the context may list), so `skipped` never shows a name `list` wouldn't | `test_grep_in_a_folder_needs_tree_read_on_it` |
 | MED/LOW: grep/search read each line whole (`read_until`, no cap): a sparse 1 GiB newline-free file held 1 GB | A line is kept up to 64 KiB, the rest read and dropped (a match past that is missed; said in `skipped`: "lines over 64 KiB: only their start searched"); `fs.search` reads at most the first 8 MiB of each file | `test_grep_keeps_a_line_bounded` (peak RSS < 64 MB on a 256 MiB sparse line), `test_search_reads_a_bounded_start_of_each_file` |
 | LOW: `fs.create` kept the replaced file's setuid/setgid bits (`mode & 0o7777`): new content inherited a setuid bit (chmod refuses to set one) | Mode masked with 0o1777 (sticky kept) | `test_create_drops_setuid_and_setgid` |
+
+## Symbolic links as secondary accesses (2026-12-12, spec/composition.md §1.4, §4.4)
+
+Resolves O1. When an operation's path meets a symbolic link (an intermediate component; the last one too for the
+operations on content or children: get, open, open_at, create, list, hash, head, tail, du, find, grep, mkdir_in's
+folder), cu-fs reads it, rewrites the path lexically (a relative target from the link's folder; `.`/empty dropped,
+`..` drops the part before it, never above `/`), and asks `allows(<the operation's action>, File(new path), via:
+[the named target, each link followed so far])` before touching anything there. Refused: fault `denied` ("a symbolic
+link on it leads outside what is allowed"), nothing about the target. More than 40 links: fault `limit`. Entry
+operations (stat, info, readlink, remove, rename, chmod, ln, mkdir) act on a last component that is a link. The
+decided path is then opened one component at a time with O_NOFOLLOW as before: a link swapped in after the decisions
+is a `conflict`. Walks (list, du, find, grep, search) list links as entries, never followed. `list`/`find`/`grep`
+through a link name the entries where they are (the resolved path), so later uses are decided on the real location.
+
+`File` now declares a parent (its folder: pure, lexical), so policies can use `auth.under(ref("File", "/x"))`, which
+covers a link's target like any path (the tests' policy).
+
+Choices to review:
+- **Each hop is asked, not only the final path.** A chain `pub/a -> /secret/b -> /pub/c` is refused at the hop into
+  /secret: reading the link /secret/b is touching /secret, and resolving the chain before asking would let a program
+  probe what exists there (`not_found` vs `denied`). The final hop's request is the one the task describes (resolved
+  path, via = named target + every link). Cost: one `allows` per link.
+- **A link swapped in while links are being followed is one more hop.** Resolution re-walks after each decision; a
+  link appearing there is followed only after its own decision (test_a_link_swapped_in_while_links_are_followed_is_
+  asked_about: denied). One swapped in after resolution ends is a `conflict` (test_a_link_swapped_in_after_the_check_
+  is_never_followed). Never followed unchecked either way.
+- **Lexical `..`** differs from the kernel when the target is `a/../b` with `a` itself a link (the kernel follows `a`
+  first). The path decided is the path opened, so this is a fidelity difference, never an unchecked access.
+- `fs.search`'s roots (the provider's command line) are not followed (an administrator's configuration).
+- Paths deeper than 64 components can no longer be decided under any policy (the host's location chain stops at 64:
+  fault `limit` → deny). Not reachable before only because File had no parent.
+
+Cost (test_native_and_generic_agree, CU_FS_TIMES=1, 300 files): native `du` 34 ms without the parent function, 178 ms
+with it. The host computes each decision's location chain by calling the provider's `parent` once per ancestor and
+caches whole chains by their first element only, so every entry of a folder walks all its ancestors again over the
+pipe. Reusing a cached parent chain in `_chain_g` (lisse/hosting.py) would make it one call per entry; not changed
+here (host). Generic consumers barely move (grep 1.8 s → 1.9 s).
+
+Bug fixed on the way (lisse/sdk.py, regression test `test_a_parent_asked_during_a_callback_keeps_the_request_being_served`
+in tests/test_protocol_v1.py): with a protocol-1 provider that isn't concurrent, a `parent`/`canonicalize` exchange made
+while answering the provider's callback (a policy reading `locations`) took the request slot and cleared it, so the
+provider's next callback in the same request was answered "no such request" and read as a refusal. A pure exchange
+no longer takes the slot.
+

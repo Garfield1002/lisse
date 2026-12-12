@@ -26,7 +26,15 @@
   const { Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader, Writer, END,
     Bytes, Handle, TaskPromise, StreamHandle, evaluate_policy, intersect, is_raw } = X;
 
-  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream"];
+  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle"];
+  const HANDLE_TYPE = "std:Handle";       // references to exported live handles (spec/composition.md §2)
+  const CHAIN_MAX = 64;                   // locations above a resource a host follows (spec/composition.md §1.3)
+
+  /* A state's provenance as Lisse data: [{operation, principal, provider}], outermost first. */
+  function _provenance(state) {
+    return (state !== null && state !== undefined ? Array.from(state.frames) : []).map(f =>
+      new Map([["operation", f.operation], ["principal", f.principal], ["provider", f.provider]]));
+  }
 
   // ------------------------------------------------------------------------------------------- tasks (asyncio)
 
@@ -254,7 +262,7 @@
         }
         applicable += 1;
         try {
-          [full, resources] = rt._targets(op, full);
+          [full, resources] = rt._targets(op, full, rt._authority(ex, st));
         } catch (f) {                               // applicable, and its target refused: as refused as by the
           if (!(f instanceof Fault) || f.fatal) throw f;     // policy (no oracle on which references are valid)
           ok = false;
@@ -299,8 +307,10 @@
     if (h.closed) throw new Fault("closed", `${what}: the handle ended with its execution`);
     if (h.auth === null) return;
     const au = h.auth;
-    const state = st === null ? au.state : new State(au.state.restrictions.concat(st.restrictions),
-      au.state.scopes.concat(st.scopes));
+    // the use is decided as the opening was: its authority, provenance and mode kept (spec/composition.md §4)
+    const s0 = au.state;
+    const state = st === null ? s0 : new State(s0.restrictions.concat(st.restrictions), s0.scopes.concat(st.scopes),
+      s0.authority, s0.frames, s0.mode);
     const d = rt._decide(au.context, state, au.op, au.args[0], au.args[1]);
     if (d !== "allow")
       throw new Fault("denied", `${what}: no longer allowed (${d === "ask" ? "elevation ended or needed" : "denied"})`);
@@ -876,6 +886,7 @@
       env.set(ns, record);
     }
     env.get("extension").set("_bind1", L.init.machine(env).run(prepare(L.STD_AST.bind1)));
+    env.get("extension").set("_framed", L.init.machine(env).run(prepare(L.STD_AST.framed)));
     _STD_CACHE = env;
     return env;
   }
@@ -889,6 +900,13 @@
       this.ops = new Map();
       this.registry = new Registry();
       this.rtypes = new Map();
+      this.rinfo = new Map();             // type -> its declaration (and provider)
+      this.conv = new Map();              // target type -> [[provider id, source]]
+      this.grants = new Map();            // JSON [provider id, local operation] -> its Context (runtime.grant)
+      this.table = new L.composition.HandleTable();
+      this._canon_cache = new Map();
+      this._chain_cache = new Map();
+      this.audit = null;
       this._own_host = host === null;
       this._std_env = std_env();
     }
@@ -952,8 +970,20 @@
       registry.prefer = this.registry.prefer;
       const pure_env = new Map();
       const by_name = m => Array.from(m.keys()).sort(cp_compare);
+      const rinfo = new Map([[HANDLE_TYPE, { provider: "std", parent: null, runtime: true, release: null,
+        identity: "object", canonicalize: null, interfaces: [] }]]), conv = new Map();
+      rtypes.set(HANDLE_TYPE, ["std", null]);
       for (const p of this._sorted_providers()) {
-        for (const [rt, info] of p.resource_types) rtypes.set(rt, [p.id, info.canonicalize]);
+        for (const [rt, info] of p.resource_types) {
+          rtypes.set(rt, [p.id, info.canonicalize]);
+          rinfo.set(rt, Object.assign({}, info, { provider: p.id }));
+        }
+        for (const c of p.conversions || []) {
+          if (!p.resource_types.has(c.to))
+            throw new Error(`${p.id}: a conversion to ${JSON.stringify(c.to)}, which isn't one of its resource types`);
+          if (!conv.has(c.to)) conv.set(c.to, []);
+          conv.get(c.to).push([p.id, c.source]);
+        }
         for (const n of by_name(p.effects)) {
           const e = p.effects.get(n);
           const full = `${p.namespace}.${n}`;
@@ -970,6 +1000,10 @@
       this.ops = ops;
       this.rtypes = rtypes;
       this.registry = registry;
+      this.rinfo = rinfo;
+      this.conv = conv;
+      this._canon_cache = new Map();
+      this._chain_cache = new Map();
       this._env = host.values();
       for (const [ns, fns] of pure_env) {
         if (!this._env.has(ns)) this._env.set(ns, new Map());
@@ -979,6 +1013,7 @@
         if (this._env.has(ns)) throw new Error(`${JSON.stringify(ns)} is a standard namespace`);
         this._env.set(ns, rec);
       }
+      this._env.set("resource", new Map(this._env.get("resource")).set("info", _info_native(this)));
       this.machine = L.init.machine(this._env, this.poll);
       if (this.modules !== null)
         this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),
@@ -987,7 +1022,7 @@
         for (const n of by_name(p.composites)) {
           const full = `${p.namespace}.${n}`;
           const src = p.composites.get(n);
-          const fn = typeof src === "string" ? this.run(src) : this.evaluate(src);
+          const fn = this._framed(typeof src === "string" ? this.run(src) : this.evaluate(src), p.id, n, full);
           this._env.get(p.namespace).set(n, fn);
           ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
         }
@@ -1007,28 +1042,110 @@
 
     // ------------------------------------------------------------------------------------------------- deciding
 
-    /* A reference's validated identity: its type must be a known resource type, its id what that type's provider
-       says is canonical. Anything else is refused (fault denied: fail closed). */
-    _canonical(ref) {
-      const RefValue = L.host.RefValue;
+    /* Canonicalization and location chains (spec/composition.md §1). Python writes them as generators driven
+       synchronously or asynchronously (a provider process's functions); JavaScript has no provider processes, so
+       they call the providers' functions directly (a function that gives a promise is refused). Both functions are
+       pure, so answers are cached per runtime (cleared on register). */
+    _canon(ref, depth = 0) {
+      const R = L.refs, RefValue = L.host.RefValue;
+      if (depth > R.ID_DEPTH) throw new Fault("denied", "a reference nests too deeply");
       const entry = this.rtypes.get(ref.type);
       if (entry === undefined) throw new Fault("denied", `${quote(ref.type)} is not a resource type of this host`);
+      const k = JSON.stringify([ref.type, R.key(ref.ref)]);
+      const hit = this._canon_cache.get(k);
+      if (hit !== undefined) return hit;
+      const nid = this._nested_canon(ref.ref, depth);
       const canon = entry[1];
-      if (canon === null || canon === undefined) return ref;
       let out;
-      try {
-        out = canon(ref.ref);
-        _refuse(out);                 // a promise is no canonical id (refused below), and never left unhandled
-      } catch (e) {
-        throw new Fault("denied", `the reference ${quote(ref.ref)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
+      if (canon === null || canon === undefined) out = nid;
+      else {
+        try {
+          const raw = canon(typeof nid !== "string" ? R.to_host(nid) : nid);
+          _refuse(raw);               // a promise is no canonical id (refused below), and never left unhandled
+          out = raw === undefined ? null : R.from_host(raw, `the canonical ${ref.type}`);
+        } catch (e) {
+          if (e instanceof Fault && e.fatal) throw e;
+          throw new Fault("denied", `the reference ${R.text(ref.ref).slice(0, 200)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
+        }
+        if (out === null && ref.ref !== null)
+          throw new Fault("denied", `the reference ${R.text(ref.ref).slice(0, 200)} has no canonical ${ref.type}`);
+        const inner = R.nested(out);
+        if (inner.length && R.key(inner) !== R.key(R.nested(nid)))
+          // a canonicalizer may rewrite its own part of an id, never the references inside it
+          throw new Fault("denied", `the canonical ${ref.type} changed the references inside the id`);
       }
-      if (typeof out !== "string") throw new Fault("denied", `the reference ${quote(ref.ref)} has no canonical ${ref.type}`);
-      return new RefValue(ref.type, well_formed(out));
+      const v = new RefValue(ref.type, out);
+      if (this._canon_cache.size > 4096) this._canon_cache.clear();
+      this._canon_cache.set(k, v);
+      return v;
     }
 
+    _nested_canon(x, depth) {
+      if (Array.isArray(x)) return x.map(y => this._nested_canon(y, depth));
+      if (x instanceof Map) {
+        const out = new Map();
+        for (const k of Array.from(x.keys()).sort(cp_compare)) out.set(k, this._nested_canon(x.get(k), depth));
+        return out;
+      }
+      if (x instanceof L.host.RefValue) return this._canon(x, depth + 1);
+      return x;
+    }
+
+    /* [cref, its parent, ...] for a canonical reference (nearest first, at most CHAIN_MAX). */
+    _chain(cref) {
+      const R = L.refs, RefValue = L.host.RefValue;
+      const k = JSON.stringify([cref.type, R.key(cref.ref)]);
+      const hit = this._chain_cache.get(k);
+      if (hit !== undefined) return hit;
+      const chain = [cref], seen = new Set([k]);
+      let cur = cref;
+      while (true) {
+        const info = this.rinfo.get(cur.type) || {};
+        const pf = info.parent;
+        let p;
+        if (pf !== null && pf !== undefined) {
+          try {
+            p = pf(typeof cur.ref !== "string" ? R.to_host(cur.ref) : cur.ref);
+            _refuse(p);
+          } catch (e) {
+            if (e instanceof Fault && e.fatal) throw e;
+            throw new Fault("denied", `the parent of a ${cur.type} couldn't be found: ${_exmsg(e)}`);
+          }
+          if (p === undefined) p = null;
+          if (p !== null) {
+            if (!(p instanceof RefValue)) throw new Fault("denied", `the parent of a ${cur.type} is a reference or nothing`);
+            p = new RefValue(p.type, R.from_host(p.ref, `the parent of a ${cur.type}`));
+          }
+        } else if (this.conv.has(cur.type) && cur.ref instanceof Map && cur.ref.get("of") instanceof RefValue)
+          p = cur.ref.get("of");        // a converted reference's default parent: its source
+        else p = null;
+        if (p === null) break;
+        p = this._canon(p);
+        const pk = JSON.stringify([p.type, R.key(p.ref)]);
+        if (seen.has(pk)) throw new Fault("denied", `the locations above a ${cref.type} form a cycle`);
+        if (chain.length >= CHAIN_MAX) throw new Fault("limit", `a ${cref.type} is more than ${CHAIN_MAX} locations deep`);
+        seen.add(pk);
+        chain.push(p);
+        cur = p;
+      }
+      if (this._chain_cache.size > 4096) this._chain_cache.clear();
+      this._chain_cache.set(k, chain);
+      return chain;
+    }
+
+    _locate(ref) {
+      const c = this._canon(ref);
+      return [c, this._chain(c)];
+    }
+
+    /* A reference's validated identity: its type a known resource type, its id (and every reference nested in it)
+       what the types' providers say is canonical. Anything else is refused (fault denied: fail closed). */
+    _canonical(ref) { return this._canon(ref); }
+
     /* args with the operation's target references replaced by their canonical identities, and those identities
-       (what a policy sees and the handler receives). */
-    _targets(op, args) {
+       (what a policy sees and the handler receives). A runtime resource the deciding context can't use is refused
+       like an invalid reference. */
+    _targets(op, args, actx = null) {
       const RefValue = L.host.RefValue;
       if (!op.targets.length) return [args, []];
       args = new Map(args);
@@ -1039,6 +1156,7 @@
           throw new Fault("type", `${op.name}: ${t} names the resource it acts on: a Ref, got ${describe(v)}`);
         try {
           v = this._canonical(v);
+          this._usable(v, actx);
         } catch (f) {                 // said as a policy's refusal: a refused client can't tell valid from invalid ids
           if (!(f instanceof Fault) || f.fatal || f.code !== "denied") throw f;
           throw new Fault("denied", refusal(op, "deny"));
@@ -1049,23 +1167,67 @@
       return [args, out];
     }
 
-    /* allow | ask | deny for one actual invocation: every policy of the context and every restriction around it,
-       intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope. */
-    _decide(ex, state, op, args, resources, action = null) {
-      const ctx = ex instanceof Execution ? ex.context : ex;
+    /* A runtime resource (and any nested in the id) must be in the handle table, usable by actx. */
+    _usable(cref, actx) {
+      for (const r of [cref].concat(L.refs.nested(cref.ref))) {
+        const info = this.rinfo.get(r.type);
+        if (info !== undefined && info.runtime) {
+          const e = this.table.get(r);
+          if (e === null || !e.accessible(actx)) throw new Fault("denied", `no such ${r.type} here`);
+        }
+      }
+    }
+
+    _authority(ex, state) {
+      if (state !== null && state !== undefined && state.authority !== null && state.authority !== undefined)
+        return state.authority;
+      return ex instanceof Execution ? ex.context : ex;
+    }
+
+    /* allow | ask | deny for one actual invocation: every policy of the deciding context and every restriction
+       around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope.
+       The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode, provenance
+       and, for a secondary access, `via`. */
+    _decide(ex, state, op, args, resources, action = null, secondary = false, via = []) {
+      const ctx = this._authority(ex, state);
       const policies = (ctx instanceof Context ? [ctx.policy] : []).concat(state ? Array.from(state.restrictions) : []);
-      if (!policies.length) return "allow";
       const elevated = !!(state && state.elevated());
       const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
+      const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via);
+      if (ctx instanceof Context && ctx.closed) return audited("deny");
+      if (!policies.length) return audited("allow");
+      let locations;
+      try {
+        locations = resources.map(r => this._chain(r));
+      } catch (f) {
+        if (!(f instanceof Fault) || f.fatal) throw f;
+        return audited("deny");
+      }
       const request = new Map([["action", action !== null && action !== undefined ? action : op.action], ["args", args],
-        ["elevated", elevated], ["operation", op.name], ["principal", principal], ["provider", op.provider],
-        ["resources", Array.from(resources)]]);
+        ["authority", state ? state.mode : "context"], ["elevated", elevated], ["locations", locations],
+        ["operation", op.name], ["principal", principal], ["provenance", _provenance(state)], ["provider", op.provider],
+        ["resources", Array.from(resources)], ["secondary", !!secondary], ["via", Array.from(via)]]);
       let d = "allow";
       for (const p of policies) {   // the context's own policy first: past a refusal, no restriction sees the request
         d = intersect(d, evaluate_policy(this.machine, p, request));
-        if (d === "deny" || (d === "ask" && !elevated)) return d;
+        if (d === "deny" || (d === "ask" && !elevated)) return audited(d);
       }
-      if (d === "ask" && elevated) return "allow";
+      if (d === "ask" && elevated) d = "allow";
+      return audited(d);
+    }
+
+    /* The embedder's audit (Runtime audit option, or rt.audit = f) sees every decision: a Map {principal,
+       operation, action, resources, decision, authority, provenance, secondary, via}. Its failures are ignored. */
+    _audited(d, principal, op, action, resources, state, secondary, via) {
+      if (this.audit !== null && this.audit !== undefined) {
+        try {
+          const r = this.audit(new Map([["action", action !== null && action !== undefined ? action : op.action],
+            ["authority", state ? state.mode : "context"], ["decision", d], ["operation", op.name],
+            ["principal", principal], ["provenance", _provenance(state)], ["resources", Array.from(resources)],
+            ["secondary", !!secondary], ["via", Array.from(via)]]));
+          _refuse(r);
+        } catch (e) { /* the audit's own failure decides nothing */ }
+      }
       return d;
     }
 
@@ -1079,7 +1241,7 @@
       try {
         return to_host(this._drive_sync(steps(this.machine, plan), ex), this.poll);
       } finally {
-        this._end(ex);
+        for (const w of this._end(ex)) _abandon(w);
       }
     }
 
@@ -1104,7 +1266,8 @@
         throw e;
       } finally {
         if (on_abort !== null) signal.removeEventListener("abort", on_abort);
-        this._end(ex);
+        const waits = this._end(ex);
+        if (waits.length) await Promise.allSettled(waits);    // asynchronous releases (handle table) still run
         const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
         if (pending.length) await Promise.allSettled(pending);
       }
@@ -1112,20 +1275,29 @@
 
     _execution(context, max_effects, is_async) {
       if (context instanceof Context && context._runtime !== this) throw new TypeError("this context belongs to another runtime");
+      if (context instanceof Context && context.closed) throw new TypeError("this context was closed");
       const ex = new Execution(context === undefined ? null : context, L.runtime._limit(max_effects));
       ex.is_async = is_async;
+      ex.rt = this;
       return ex;
     }
 
+    /* End an execution: its tasks cancelled, its handles closed, its streams released (a writer left open aborted),
+       its handle-table entries released. Gives the promises of asynchronous releases (execute_async awaits them). */
     _end(ex) {
       ex.done = true;
+      const waits = [];
       for (const p of ex.tasks) {
         if (p.outcome === null) p.settle(["cancelled"]);
         if (p.task !== null && !p.task.finished) p.task.cancel();
       }
+      for (const e of this.table.ending(["execution", ex])) waits.push(...this._release_entry(e));
       for (const h of ex.handles) {
-        if (!(h instanceof StreamHandle)) h.closed = true;      // watches and state end with their execution too
-        else if (!h.closed) {
+        if (h.promoted) continue;                                 // its lifetime is its context's now (handle.promote)
+        if (!(h instanceof StreamHandle)) {
+          if (h instanceof Watch && !h.closed) h.release();
+          h.closed = true;                                        // watches and state end with their execution too
+        } else if (!h.closed) {
           h.closed = true;
           try {
             // a writer the program didn't close wasn't finished (a copy failed half-way): abandon it, never commit
@@ -1136,6 +1308,7 @@
           } catch (e) { /* ending regardless */ }
         }
       }
+      return waits;
     }
 
     _spawn(ex, m, state) {
@@ -1281,8 +1454,9 @@
         }
         return this._finish(cmd, r, req.name, null, ex);
       }
+      if (op.command === null) throw new Fault("no_command", `${req.name} is a composite: call it as a function`);
       let resources;
-      [args, resources] = this._targets(op, args);
+      [args, resources] = this._targets(op, args, this._authority(ex, req.state));
       this._check(ex, req.state, op, args, resources);
       const kwargs = new Map();
       for (const [k, v] of args) kwargs.set(k, v instanceof Bytes ? v.data : to_host(v, this.poll));
@@ -1332,6 +1506,12 @@
     _result(cmd, r, live) {
       if (live !== null) {
         const [ex, auth] = live;
+        if (r instanceof StreamHandle) {
+          // a host stream given to the provider, handed back: the caller gets that stream (no copy)
+          if (!ex.sees(r)) throw new Fault("contract", `${cmd.name}: output (the host's fault): a stream it wasn't given`);
+          return this.machine.call(this._std_env.get("stream").get(r.direction === "reader" ? "reader_of" : "writer_of"), [r]);
+        }
+        if (r instanceof Watch && ex.sees(r)) return r;
         if (r instanceof Reader || r instanceof Writer) {
           const reader = r instanceof Reader;
           const h = ex.own(new StreamHandle(r, auth, reader ? "reader" : "writer"));
@@ -1342,9 +1522,29 @@
         if (is_raw(r)) r = new Bytes(r);
         if (r instanceof Bytes) return this.machine.call(T.CHECK, [r, cmd.output, `${cmd.name}: output (the host's fault)`]);
       }
-      const v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
-      return this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
+      let v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
+      v = this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
+      if (live !== null) this._adopt(live[1].op.provider, v, live[0], live[1].state);
+      return v;
     }
+  }
+
+  /* resource.info(type): what the domain snapshot says of a resource type (spec/composition.md §1.2). */
+  function _info_native(rt) {
+    function info(t) {
+      if (typeof t !== "string") throw new Fault("type", `resource.info: expected a resource type (Str), got ${describe(t)}`);
+      const i = rt.rinfo.get(t);
+      if (i === undefined) return NONE;
+      const ifaces = new Set(i.interfaces || []);
+      for (const k of rt.registry.impls.keys()) {
+        const [iface, rtype] = JSON.parse(k);
+        if (rtype === t) ifaces.add(iface);
+      }
+      return new Tagged("some", new Map([["hierarchical", (i.parent !== null && i.parent !== undefined) || rt.conv.has(t)],
+        ["identity", i.identity || "location"], ["interfaces", Array.from(ifaces).sort(cp_compare)],
+        ["provider", i.provider || ""], ["runtime", !!i.runtime]]));
+    }
+    return new Native("resource.info", [["type", true]], info, false);
   }
 
   /* Close a provider's live result nobody will own (a stream end), whatever its close does. */
@@ -1387,6 +1587,7 @@
     return new Native(name, fields.map(f => [f, !it.args[1].has(f)]), gen, true);
   }
 
-  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, std_env, Hosting, Cancelled, Task, sleep,
-    urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives };
+  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, _std, std_env, Hosting, Cancelled, Task, sleep,
+    urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives, HANDLE_TYPE, CHAIN_MAX, refusal, _iface_id, _State,
+    _abandon, _refuse, _info_native, _provenance, _exmsg };
 })();

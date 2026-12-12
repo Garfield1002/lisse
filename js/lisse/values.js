@@ -60,16 +60,23 @@
   ValueError.prototype.name = "ValueError";
 
   class Fault extends Error {
-    /* A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message}). */
-    constructor(code, message) {
+    /* A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message}). origin is
+     * "program" for a fault a program raised with fail() (spec/composition.md §7.1), null for host and language
+     * faults: attempt() then gives err({code, message, origin: "program"}). */
+    constructor(code, message, origin = null) {
       super();
       this.code = code;
       this.message = message;
+      this.origin = origin === undefined ? null : origin;
     }
 
     get fatal() { return FATAL.has(this.code); }
 
-    as_record() { return new Map([["code", this.code], ["message", this.message]]); }
+    as_record() {
+      const r = new Map([["code", this.code], ["message", this.message]]);
+      if (this.origin !== null && this.origin !== undefined) r.set("origin", this.origin);
+      return r;
+    }
 
     toString() { return this.code + ": " + this.message; }
   }
@@ -244,7 +251,7 @@
 
   // ----------------------------------------------------------------------------------------------------- equality
 
-  const NO_EQUALITY = ["function", "extension"];
+  const NO_EQUALITY = ["function", "extension", "digest"];   // digest: an intrinsic state (intrinsics.js)
   const SHARED = ["list", "record", "tagged", "type", "branded"];
 
   function equal(a, b) {

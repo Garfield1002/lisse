@@ -67,6 +67,10 @@ Extension.flat_map(slurp(ref("Blob", "tgz")), b => archive.decode_list({data: b}
 
 ### 2. A stream as an argument — impossible today, and it breaks the provider
 
+**Resolved by protocol version 1 (2026-12-11, spec/composition.md §3):** a Reader argument crosses as a host stream
+(`{"$stream": h}`) that the provider reads back through the host (`ctx.read`); `decode_stream` now decodes an archive
+given as a Reader (test_archive.py `test_stream_argument`). The history below is kept.
+
 `archive.decode_stream({source: r})` with `source: Any`: the contract admits the reader (a dictionary of closures),
 then `lisse/sdk.py` fails serializing it: `failed: archive.decode_stream failed: TypeError: Object of type Closure
 is not JSON serializable` (`r.handle`: `... StreamHandle is not JSON serializable`). The provider never sees the call.
@@ -187,3 +191,49 @@ Left open: a tar.gz member open still re-inflates from the start up to the membe
 open for a member near the end of a 1 GiB stream); a seek index or a faster table-driven Huffman decoder would cut it.
 No ratio cap (zeros compress ~1000:1 legitimately). A10 (one request at a time, the cancel not watched) still makes
 any slow index block every other archive call.
+
+## Rewrite: archives by explicit conversion (2026-12-12)
+
+The sections above describe the first provider (string `Member` ids over local files, staging, the four
+experiments). It was rewritten to spec/composition.md §1.5: an archive is reached only by **explicit conversion**
+from any resource implementing `cu.content:Openable`, and cu-archive never opens a file or knows another provider.
+
+* Types. `Archive`, id `{of: Ref}`, declared `conversion("Archive", "cu.content:Openable")`; canonicalizer: exactly
+  `{of: <ref>}` (the host canonicalizes `of` by its own type first); no parent function: the host's default for a
+  converted reference (its source, `lisse/hosting.py` `_chain_g`). `Member`, id `{archive: Ref<Archive>, path: Str}`,
+  the path relative and canonical (`formats::inner_name`: `.`/empty parts dropped, `..`, absolute, control
+  characters, backslashes refused); `""` is the root. Parent: the folder's Member; the root's is the Archive. So
+  `auth.under(ref("File", dir))` covers an archive file's Archive and every Member, and a nested archive's chain
+  climbs out of both archives to the file (`Canonical.test_parents`, `Nested`).
+* Operations. Archive: `cu.tree:Listable` (the root's entries), `cu.entry:Stat` (kind dir, container, named and
+  dated by the source's own Stat when its type has one, through the host); Member: Listable, `cu.content:Openable`
+  (64 KiB Bytes chunks), `std.content:Readable` (1 MiB), Stat; `archive.entries` on an Archive (refused entries and
+  why). Children are structured Member refs, sorted by name.
+* Reading. Every operation resolves `cu.content:Openable` for `of` and reads the host stream to its end
+  (`ctx.open_interface` + `ctx.read`, caller's authority), at most 64 MiB (over it: `failed`, "the archive is over
+  64 MiB"). Nothing is cached across requests (a location's content may change; a cache would skip the source's
+  per-call authorization): `NoCache` checks that a rewritten file is seen and that each call reads the source again.
+  The nested open is decided for the caller with the archive operation as provenance: a policy refusing the
+  source's `content.read` makes every member read `denied` (`Policies.test_the_source_read_is_decided_for_the_caller`
+  checks the audit record). A member stream owns the archive's bytes until it ends.
+* Concurrent (`effect_concurrent`, no state at all): `Archive{of: Member{...inner.tar}}` reads its source by a nested
+  call back into cu-archive (tar in tar, zip in tar.gz: `Nested`). The source read checks `ctx.cancelled()` per
+  chunk (A10's blocking is gone; an index of a 64 MiB tar.gz is still not interruptible midway).
+* Removed: string `<path>!<inner>` ids, direct file access (O_NOFOLLOW walk, fs-path canonical rules, the
+  dev/inode index cache), staging (`@NAME!`, Writable), `decode_list`/`decode_open`/`decode_stream`, `--files`. The
+  format code (formats.rs, inflate.rs) and every bound in it are unchanged; the hostile-archive tests run on
+  Archives converted from files. stderr logs `source <n> bytes`, `list <path>`, `open <path>`.
+* Tests: `tests/test_archive.py`, 33 (conversion, consumers on every format, canonical and forged references,
+  parents, no cache, size limit, nested archives, policies, hostile archives, one archive over cu-http);
+  `test_git.py`'s zip-in-git test now converts the blob. Unit tests: 9 (3 new: canonicalizers and parents).
+
+Status of the older findings: A3 resolved (structured references and parents: policies use `auth.under` or
+`x.ref.path`, no id grammar). A10 resolved for blocking (concurrent). A5 open (a non-UTF-8 entry name still has no
+`path`: Bytes ids exist but can't cross a value envelope, C1). Experiments 1–4 are superseded by the conversion.
+
+Costs of the design (architectural, not bugs): with no cache, a walk re-reads and re-indexes the whole source for
+every folder listed and every member opened or stat'ed (`cu.du` over k members: k+1 source reads; a tar.gz is
+inflated each time, and opening one of its members inflates it again up to the member); the test file takes ~13 s
+against ~7 s before. A provider can't know whether a location changed (no version/etag interface in the catalogue),
+so any cache would need one, or `identity: "content"` sources (a git blob) — a cache keyed on a content-identity
+source would still have to re-ask `allows` for the source on each call.

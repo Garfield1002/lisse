@@ -16,6 +16,7 @@ from .host import Host, HostCall, MockHost, RefValue, allow_all
 from .runtime import Runtime
 from .modules import DictLoader, DirectoryLoader
 from .extension import Provider, Cell, Reader, Writer, END, Bytes, RetainedLog
+from . import intrinsics as _intrinsics  # noqa: F401  (registers the namespace `intrinsic`)
 from .show import show
 
 __all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",

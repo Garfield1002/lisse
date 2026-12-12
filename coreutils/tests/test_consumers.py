@@ -26,6 +26,12 @@ import mock_provider as mp  # noqa: E402
 NOBIN = os.path.join(HERE, "no-such-dir")
 
 
+def spawn(s, argv):
+    """Start a job kept for the session's context: a job lives for its execution unless promoted
+    (spec/composition.md §2), and these tests use it in later executions."""
+    return s.run(f"do Extension {{ e <- proc.exec({{argv: {argv}}}); _ <- handle.promote(e.exec); "
+                 f"<- Extension.pure(e) }}")
+
 class Base(unittest.TestCase):
     policy = "allow-all"
 
@@ -540,7 +546,7 @@ class RealProviders(unittest.TestCase):
 
     def test_a_process_tree_is_walked(self):
         s = self.session()
-        e = s.run('proc.exec({argv: ["sh", "-c", "sh -c \'sleep 30 & wait\' & wait"]})')
+        e = spawn(s, '["sh", "-c", "sh -c \'sleep 30 & wait\' & wait"]')
         try:
             p = lisse.show(e["process"].value)
             import time
@@ -559,10 +565,10 @@ class RealProviders(unittest.TestCase):
 
     def test_rm_r_of_an_ended_job_and_its_outputs(self):
         s = self.session()
-        e = s.run('proc.exec({argv: ["echo", "x"]})')
+        e = spawn(s, '["echo", "x"]')
         s.run(f"proc.wait({{of: {lisse.show(e['exec'])}, seconds: 5}})")
         with self.assertRaises(lisse.Fault):                                # running: refused
-            r = s.run('proc.exec({argv: ["sleep", "5"]})')
+            r = spawn(s, '["sleep", "5"]')
             try:
                 s.run(f"cu.rm({lisse.show(r['stdout'])})")
             finally:

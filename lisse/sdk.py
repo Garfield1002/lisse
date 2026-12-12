@@ -34,6 +34,9 @@ provider (the event loop keeps going), and a cancelled task cancels its request 
 import asyncio
 import base64
 import collections
+import concurrent.futures
+import contextvars
+import inspect
 import io
 import json
 import queue
@@ -43,50 +46,97 @@ import threading
 import time
 
 from .values import Fault, Tagged
-from .extension import Provider, Reader, Writer, END, Bytes, ASYNC_EXECUTION
+from .extension import Provider, Reader, Writer, END, Bytes, Cell, ASYNC_EXECUTION
 
 
 # ------------------------------------------------------------------------------------------- value conversion
 
-def to_wire(v):
+def to_wire(v, enc=None):
+    """A value in the protocol's JSON. enc(handle) -> its number, for host handles given to a provider (a live
+    stream, a stream dictionary, a watch): {"$stream": n} / {"$watch": n} (spec/composition.md §3)."""
     from .host import RefValue
+    from .extension import StreamHandle, Watch
+    if enc is not None:
+        if type(v) is dict and isinstance(v.get("handle"), StreamHandle):
+            return {"$stream": enc(v["handle"])}
+        if isinstance(v, StreamHandle):
+            return {"$stream": enc(v)}
+        if isinstance(v, Watch):
+            return {"$watch": enc(v)}
     if isinstance(v, RefValue):
-        return {"$ref": {"ref": v.ref, "type": v.type}}
+        return {"$ref": {"ref": to_wire(v.ref), "type": v.type}}
     if isinstance(v, (bytes, bytearray)):
         return {"$bytes": base64.b64encode(bytes(v)).decode()}
     if isinstance(v, Bytes):
         return {"$bytes": base64.b64encode(v.data).decode()}
     if isinstance(v, Tagged):
-        return {"$tag": v.tag, "value": to_wire(v.value)} if v.has_value else {"$tag": v.tag}
+        return {"$tag": v.tag, "value": to_wire(v.value, enc)} if v.has_value else {"$tag": v.tag}
     if isinstance(v, dict):
-        out = {k: to_wire(x) for k, x in v.items()}
+        out = {k: to_wire(x, enc) for k, x in v.items()}
         # a record whose keys look like markers is escaped, so it never reads as a reference, bytes or a tag
         return {"$record": out} if any(isinstance(k, str) and k.startswith("$") for k in v) else out
     if isinstance(v, (list, tuple)):
-        return [to_wire(x) for x in v]
+        return [to_wire(x, enc) for x in v]
     return v
 
 
-def from_wire(v):
+def from_wire(v, dec=None):
+    """to_wire's inverse; dec(kind, n) gives the host handle a provider names ({"$stream": n}, {"$watch": n})."""
     from .host import RefValue
     if isinstance(v, dict):
         if len(v) == 1 and "$record" in v and isinstance(v["$record"], dict):
-            return {k: from_wire(x) for k, x in v["$record"].items()}
+            return {k: from_wire(x, dec) for k, x in v["$record"].items()}
+        if dec is not None and len(v) == 1 and ("$stream" in v or "$watch" in v):
+            kind = "stream" if "$stream" in v else "watch"
+            return dec(kind, v["$" + kind])
         if len(v) == 1 and "$ref" in v and isinstance(v["$ref"], dict):
             r = v["$ref"]
-            if isinstance(r.get("type"), str) and r["type"] and isinstance(r.get("ref"), str):
-                return RefValue(r["type"], r["ref"])
+            if isinstance(r.get("type"), str) and r["type"] and "ref" in r:
+                return RefValue(r["type"], from_wire(r["ref"]))
         if len(v) == 1 and "$bytes" in v and isinstance(v["$bytes"], str):
             try:
                 return Bytes(base64.b64decode(v["$bytes"], validate=True))
             except ValueError:
                 raise Fault("contract", "a provider sent malformed base64") from None
         if "$tag" in v and isinstance(v["$tag"], str) and v["$tag"] and set(v) <= {"$tag", "value"}:
-            return Tagged(v["$tag"], from_wire(v["value"])) if "value" in v else Tagged(v["$tag"])
-        return {k: from_wire(x) for k, x in v.items()}
+            return Tagged(v["$tag"], from_wire(v["value"], dec)) if "value" in v else Tagged(v["$tag"])
+        return {k: from_wire(x, dec) for k, x in v.items()}
     if isinstance(v, list):
-        return [from_wire(x) for x in v]
+        return [from_wire(x, dec) for x in v]
     return v
+
+
+class _WireHandles:
+    """The host handles an execution gave one provider process, numbered for the wire (spec/composition.md §3):
+    visible to that provider for that execution only."""
+
+    def __init__(self):
+        self.by_n, self.by_id, self.n = {}, {}, 0
+
+    def enc(self, h):
+        k = id(h)
+        if k not in self.by_id:
+            self.n += 1
+            self.by_id[k], self.by_n[self.n] = self.n, h
+        return self.by_id[k]
+
+    def dec(self, kind, n):
+        from .extension import StreamHandle, Watch
+        h = self.by_n.get(n) if type(n) is int else None
+        if h is None or not isinstance(h, StreamHandle if kind == "stream" else Watch):
+            raise Fault("closed", f"no {kind} {n!r} was given to this provider")
+        return h
+
+
+def _handles(ectx, pid):
+    """The wire numbering of host handles for ectx's execution and provider pid."""
+    ex = getattr(ectx, "_exec", None)
+    if ex is None:
+        return None
+    w = ex.wire.get(pid)
+    if w is None:
+        w = ex.wire[pid] = _WireHandles()
+    return w
 
 
 # ---------------------------------------------------------------------------------------------- host side
@@ -237,6 +287,7 @@ class ProcessProvider(Provider):
         self._closed = False
         self.next_id = 0
         self.cancellable = False
+        self._mux, self.concurrent, self.protocol = None, False, 0
         try:
             kind, man = self._call({"method": "describe"}, None)
             if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
@@ -264,9 +315,23 @@ class ProcessProvider(Provider):
                                             "handler": self._effect_handler(op["name"]), "doc": op.get("doc", "")}
         for rt in man.get("resource_types", []):
             canon = self._canonicalizer(rt["name"]) if rt.get("canonicalize") else None
-            self.resource_types[rt["name"]] = {"canonicalize": canon, "interfaces": list(rt.get("interfaces", []))}
+            ident = rt.get("identity", "location")
+            self.resource_types[rt["name"]] = {
+                "canonicalize": canon, "interfaces": list(rt.get("interfaces", [])),
+                "parent": self._parent_fn(rt["name"]) if rt.get("parent") is True else None,
+                "runtime": rt.get("runtime") is True,
+                "release": self._release_fn(rt["name"]) if rt.get("runtime") is True else None,
+                "identity": ident if ident in ("location", "object", "content") else "location"}
         for im in man.get("implements", []):
             self.implementations.append((im["resource_type"], im["interface"], dict(im["operations"])))
+        for c in man.get("conversions", []) or []:
+            if isinstance(c, dict) and isinstance(c.get("to"), str) and isinstance(c.get("source"), str):
+                self.conversions.append({"to": c["to"], "source": c["source"]})
+        # version 1 (docs/PROTOCOL.md): one connection demultiplexed by a reader thread; several requests at once
+        # when the provider is concurrent
+        self.protocol = man.get("protocol") if type(man.get("protocol")) is int else 0
+        self.concurrent = self.protocol >= 1 and man.get("concurrent") is True
+        self._mux = _Mux(self) if self.protocol >= 1 else None
 
     # the connection ------------------------------------------------------------------------------------------
     def _name(self):
@@ -311,6 +376,12 @@ class ProcessProvider(Provider):
     def _guard(self, fatal=False):
         """A request made while answering a provider's callback (a policy calling a provider's pure function, say)
         is refused (fault failed; fatal for a pure function: _refusal), never left to deadlock."""
+        if self._mux is not None:
+            if getattr(_CALLBACK, "depth", 0) or (not self.concurrent and self.id in _CHAIN.get()):
+                raise _refusal(fatal, f"provider {self._name()} can't be called now: it is serving the request this "
+                               "call is made for, one request at a time (a reentrant call needs a concurrent "
+                               "provider), or a policy is deciding a provider's callback")
+            return
         with _CV:
             mine = self._holder == threading.get_ident()
         if mine or getattr(_CALLBACK, "depth", 0):
@@ -339,6 +410,8 @@ class ProcessProvider(Provider):
         pure function): the refusal is the fatal `internal`, never a value (_refusal); else `failed` (a
         canonicalization, whose every failure is a refusal anyway)."""
         self._guard(fatal)
+        if self._mux is not None:
+            return self._mux.call_now(msg, fatal)
         if not ASYNC_EXECUTION.get():
             return self._call(msg, None)
         with _CV:
@@ -366,6 +439,8 @@ class ProcessProvider(Provider):
     def _call(self, msg, ectx, raw=None):
         """Send a request and wait for its answer on this thread, answering the provider's calls (allows)
         meanwhile. One request at a time per connection."""
+        if self._mux is not None:
+            return self._mux.call(msg, ectx, raw)
         self._guard()
         self._acquire()
         try:
@@ -456,30 +531,56 @@ class ProcessProvider(Provider):
             _CALLBACK.depth -= 1
 
     def _answer_now(self, m, ectx):
+        from .host import RefValue
+        auth = _authority_of(m)
+        try:
+            via = [from_wire(x) for x in (m.get("via") or [])]
+        except Fault:
+            via = None
+        if via is not None and not all(isinstance(x, RefValue) for x in via):
+            via = None
         if m.get("method") == "allows" and ectx is not None:
             r = m.get("ref") or {}
-            if not (isinstance(r.get("type"), str) and isinstance(r.get("ref"), str)):
+            if via is None or not (isinstance(r, dict) and isinstance(r.get("type"), str) and "ref" in r):
                 return False
-            return bool(ectx.allows(str(m.get("action", "")), (r["type"], r["ref"])))
+            try:
+                rid = from_wire(r["ref"])
+            except Fault:
+                return False
+            return bool(ectx.allows(str(m.get("action", "")), (r["type"], rid), via=via, authority=auth))
         if m.get("method") == "allows_each" and ectx is not None:
             t, refs = m.get("type"), m.get("refs")
-            if not (isinstance(t, str) and isinstance(refs, list) and len(refs) <= ALLOWS_EACH_MAX
-                    and all(isinstance(x, str) for x in refs)):
+            if via is None or not (isinstance(t, str) and isinstance(refs, list) and len(refs) <= ALLOWS_EACH_MAX):
                 return False
             action = str(m.get("action", ""))
-            return [bool(ectx.allows(action, (t, x))) for x in refs]
+            out = []
+            for x in refs:
+                try:
+                    rid = from_wire(x)
+                except Fault:
+                    out.append(False)
+                    continue
+                out.append(bool(ectx.allows(action, (t, rid), via=via, authority=auth)))   # a fatal fault stops it
+            return out
         return None
 
     # asynchronous executions: the worker -----------------------------------------------------------------------
     def _req(self, msg, ectx, then, raw=None, end=None):
         """A request whose answer (kind, value) is given to then(): now, or, in an asynchronous execution, as an
         awaitable whose exchange runs on the worker thread (the event loop keeps going)."""
+        if self._mux is not None:
+            self._guard()
+            if not ASYNC_EXECUTION.get():
+                return then(self._mux.call(msg, ectx, raw, end))
+            return self._mux.acall(msg, ectx, then, raw, end)
         if not ASYNC_EXECUTION.get():
             return then(self._call(msg, ectx, raw))
         self._guard()
         return self._acall(msg, ectx, then, raw, end)
 
     async def _acall(self, msg, ectx, then, raw, end):
+        if self._mux is not None:
+            return await self._mux.acall(msg, ectx, then, raw, end)
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         job = _Job(msg, raw, ectx, end, threading.get_ident(), loop, fut)
@@ -586,6 +687,11 @@ class ProcessProvider(Provider):
             return                              # not sent: never will be (the worker checks under _CV)
         if job.end is not None:                 # a stream with a cancelled request: abandoned from now on
             job.end.gone = "abandoned: a request on it was cancelled"
+        self._queue_cancel(job, rid)
+
+    def _queue_cancel(self, job, rid):
+        """Send {"cancel": rid} (in order, by the sender thread) and stop the provider if it isn't answered within
+        cancel_grace (the watchdog thread)."""
         if not self.cancellable and self.cancel_grace is None:
             return
         with self._wd:
@@ -685,6 +791,8 @@ class ProcessProvider(Provider):
         """Close a reader or abort a writer (nothing to wait for): now if the connection is free and this thread runs
         no event loop, else queued for the worker (after what is running): a provider slow to close never holds an
         event loop (the end of execute_async releases its streams with ASYNC_EXECUTION unset)."""
+        if self._mux is not None:
+            return self._mux.release(msg)
         if not ASYNC_EXECUTION.get() and not _on_loop() and self._try_acquire():
             try:
                 self._release_now(msg)
@@ -704,16 +812,22 @@ class ProcessProvider(Provider):
     # operations ------------------------------------------------------------------------------------------------
     def _effect_handler(self, name):
         def handler(ctx, **args):
+            # host handles cross only to a version-1 provider (a version-0 one couldn't use them: refused, `type`)
+            w = _handles(ctx, self.id) if self.protocol >= 1 else None
+
             def then(r):
                 kind, v = r
                 if kind == "stream":
-                    return _RemoteReader(self, v)
+                    return _RemoteReader(self, v, ctx)
                 if kind == "writer":
-                    return _RemoteWriter(self, v)
+                    return _RemoteWriter(self, v, ctx)
                 if kind == "bytes":
                     return Bytes(v)
-                return from_wire(v)
-            return self._req({"method": "invoke", "operation": name, "args": to_wire(args),
+                if kind == "cell":
+                    return v
+                return from_wire(v, w.dec if w is not None else None)
+            return self._req({"method": "invoke", "operation": name,
+                              "args": to_wire(args, w.enc if w is not None else None),
                               "principal": ctx.principal}, ctx, then)
         return handler
 
@@ -726,21 +840,109 @@ class ProcessProvider(Provider):
 
     def _canonicalizer(self, rtype):
         def then(r):
-            if not isinstance(r[1], str):
+            v = from_wire(r[1])
+            if v is None:
                 raise ValueError("no canonical identity")
-            return r[1]
+            return v
 
         def canon(ref):
-            return then(self._call_now({"method": "canonicalize", "type": rtype, "ref": ref}))
+            msg = {"method": "canonicalize", "type": rtype, "ref": to_wire(ref)}
+            return then(self._mux.pure(msg) if self._mux is not None else self._call_now(msg))
 
         async def acanon(ref):
             """canon, off the event loop (the runtime awaits it before deciding a request in execute_async)."""
+            if self._mux is not None:
+                return canon(ref)               # answered at once, whatever the provider is doing
             self._guard()
-            return await self._acall({"method": "canonicalize", "type": rtype, "ref": ref}, None, then, None, None)
+            return await self._acall({"method": "canonicalize", "type": rtype, "ref": to_wire(ref)}, None, then,
+                                     None, None)
         canon.acanon = acanon
         return canon
 
+    def _parent_fn(self, rtype):
+        """The provider's parent function for a type (spec/composition.md §1.3): pure, like canonicalize."""
+        from .host import RefValue
+
+        def then(r):
+            v = from_wire(r[1])
+            if v is not None and not isinstance(v, RefValue):
+                raise ValueError("a parent is a reference or null")
+            return v
+
+        def parent(ref):
+            return then(self._mux.pure({"method": "parent", "type": rtype, "ref": to_wire(ref)}))
+        return parent
+
+    def _release_fn(self, rtype):
+        """A runtime resource's lifetime ended: tell the provider (nothing to wait for)."""
+        def release(ref):
+            return self._release({"method": "release", "type": rtype, "ref": to_wire(ref)})
+        return release
+
+    # callbacks (version 1) ---------------------------------------------------------------------------------------
+    def _dispatch(self, m, frame, ectx):
+        """Answer a provider's call: (reply fields, raw frame or None), or an awaitable of it under execute_async.
+        Every call is an invocation of the request's execution, decided by the host (spec/composition.md §3-4)."""
+        from .host import RefValue
+        method = m.get("method")
+        if method in ("allows", "allows_each"):
+            return {"result": self._answer(m, ectx)}, None
+        if ectx is None:
+            return _err(Fault("denied", f"{method}: no request to answer for")), None
+        w = _handles(ectx, self.id)
+        dec = w.dec
+
+        def reply(v):
+            if v is END:
+                return {"end": True}, None
+            if isinstance(v, Bytes):
+                return {"bytes": len(v.data)}, v.data
+            if isinstance(v, (bytes, bytearray)):
+                return {"bytes": len(v)}, bytes(v)
+            return {"result": to_wire(v, w.enc)}, None
+
+        def ref_of(x):
+            v = from_wire(x, dec)
+            if not isinstance(v, RefValue):
+                raise Fault("type", f"{method}: expected a reference")
+            return v
+        try:
+            auth = _authority_of(m, dec)
+            if method == "invoke":
+                r = ectx.invoke(m.get("operation"), from_wire(m.get("args") or {}, dec), auth)
+            elif method == "resolve":
+                r = ectx.resolve(m.get("interface"), ref_of(m.get("ref")))
+            elif method == "discover":
+                r = ectx.discover(m.get("interface"), from_wire(m.get("args") or {}, dec))
+            elif method == "convert":
+                r = ectx.convert(ref_of(m.get("ref")), m.get("to"))
+            elif method in ("read", "close", "abort"):
+                r = getattr(ectx, method)(dec("stream", m.get("stream")))
+            elif method == "write":
+                item = Bytes(frame) if frame is not None else from_wire(m.get("item"), dec)
+                r = ectx.write(dec("stream", m.get("stream")), item)
+            elif method == "pipe":
+                r = ectx.pipe(dec("stream", m.get("source")), dec("stream", m.get("sink")))
+            elif method == "snapshot":
+                r = ectx.snapshot(dec("watch", m.get("watch")))
+            elif method == "next":
+                r = ectx.next(dec("watch", m.get("watch")), m.get("after"))
+            else:
+                return _err(Fault("no_command", f"unknown call {method!r}")), None
+        except Fault as f:
+            return _err(f), None
+        if inspect.isawaitable(r):
+            async def fin():
+                try:
+                    return reply(await r)
+                except Fault as f:
+                    return _err(f), None
+            return fin()
+        return reply(r)
+
     def close(self):
+        if self._mux is not None:
+            self._mux.closing = True
         with self._wd:
             self._closed = True
             self._wd.notify_all()
@@ -760,12 +962,414 @@ class ProcessProvider(Provider):
             pass
 
 
+def _authority_of(m, dec=None):
+    """A call's `authority`: "caller" (absent), "provider", or {"restrict": {actions?, resources?, under?}} whose
+    references are wire values (`$ref`); anything else is left for the host to refuse."""
+    a = m.get("authority", "caller")
+    if isinstance(a, dict):
+        try:
+            return from_wire(a, dec)
+        except Fault:
+            return {"restrict": "malformed"}       # refused by _grant_policy (fault arg)
+    return a
+
+
+class _MReq:
+    """One request on a version-1 connection: its messages (the answer and the provider's calls) arrive on `q`."""
+
+    def __init__(self, ectx=None, end=None, loop=None):
+        self.ectx, self.end, self.loop = ectx, end, loop
+        self.q = queue.SimpleQueue()
+        self.rid, self.cancelled, self.answered, self.released = None, False, False, False
+        self.done, self.outcome = False, None
+        self.cfuts = {}             # call number -> the future answering it (asynchronous executions)
+
+
+class _Mux:
+    """A version-1 connection (docs/PROTOCOL.md "Version 1"): a reader thread routes every message by its request
+    (`id`, or `in` for a provider's call) to the thread waiting for that request, so several requests may be
+    outstanding (a concurrent provider) and a provider's calls may be answered by nested invocations, other
+    providers' included. A provider that isn't concurrent gets one request at a time (a semaphore), as in
+    version 0; a reentrant call to it is refused (ProcessProvider._guard)."""
+
+    def __init__(self, p):
+        self.p = p
+        self.sem = None if p.concurrent else threading.Semaphore(1)
+        self.lock = threading.Lock()
+        self.pending = {}           # rid -> _MReq
+        self.current = None         # the request being served (a provider that isn't concurrent)
+        self.queued = 0             # requests waiting for the semaphore or running (busy, for pure calls)
+        self.broken = None
+        self.closing = False
+        self.cells = {}
+        self.releases = None        # the release worker's queue (started at the first release)
+        threading.Thread(target=self._read, name=f"lisse-provider {p._name()} reader", daemon=True).start()
+
+    # the reader ---------------------------------------------------------------------------------------------------
+    def _read(self):
+        p = self.p
+        try:
+            while True:
+                line = p._out.readline()
+                if not line:
+                    return self._fail(f"provider {p._name()} closed its output")
+                try:
+                    m = json.loads(line)
+                except (ValueError, RecursionError):
+                    return self._fail(f"provider {p._name()} sent malformed JSON")
+                if not isinstance(m, dict):
+                    return self._fail(f"provider {p._name()} sent a message that isn't a JSON object")
+                frame = None
+                if "bytes" in m:
+                    k = m["bytes"]
+                    if type(k) is not int or k < 0 or k > FRAME_MAX:
+                        return self._fail(f"provider {p._name()} announced a byte frame of {k!r} bytes")
+                    frame = p._read_exact(k)
+                if "publish" in m and "id" not in m and "call" not in m:
+                    cell = self.cells.get(m["publish"]) if isinstance(m["publish"], (int, str)) else None
+                    if cell is not None:
+                        try:
+                            cell.publish(from_wire(m.get("value")))
+                        except Fault:
+                            pass
+                    continue
+                if "call" in m:
+                    if m.get("method") == "cancel":           # the provider gives up one of its calls
+                        req = self.pending.get(m.get("in") if self.p.concurrent else self.current)
+                        cf = req.cfuts.get(m.get("target")) if req is not None else None
+                        if cf is not None:
+                            cf.cancel()
+                        continue
+                    rid = m.get("in") if self.p.concurrent else self.current
+                    req = self.pending.get(rid)
+                    if req is None:
+                        p._send({"reply": m["call"], "error": {"code": "closed", "message": "no such request"}})
+                        continue
+                    req.q.put((m, frame))
+                    continue
+                rid = m.get("id")
+                if rid is None:
+                    return self._fail(f"provider {p._name()} couldn't read a message: out of step"
+                                      + (f" ({m['error'].get('message')})" if isinstance(m.get("error"), dict) else ""))
+                if "cell" in m and "error" not in m:
+                    # registered here, before any of its publishes can be read
+                    c = m["cell"]
+                    cell = Cell(from_wire(m.get("value")))
+                    cell.on_release = (lambda c=c: self.release({"method": "unwatch", "cell": c}))
+                    self.cells[c] = cell
+                    m = dict(m, cell_obj=cell)
+                req = self.pending.get(rid)
+                if req is not None:
+                    req.q.put((m, frame))
+        except Fault as f:
+            self._fail(f.message)
+        except (OSError, ValueError) as e:
+            self._fail(f"provider {p._name()}: {e}")
+
+    def _fail(self, why):
+        self.broken = self.p._broken or why
+        with self.lock:
+            reqs = list(self.pending.values())
+        for r in reqs:
+            r.q.put(None)
+
+    # one exchange -------------------------------------------------------------------------------------------------
+    def exchange(self, msg, raw, answer, req, serving=True):
+        """serving: the request takes the provider's request slot (its calls are this request's); a pure call
+        (canonicalize, parent), answered at any time, doesn't: it must never take the calls of the request being
+        served."""
+        p = self.p
+        if p._broken:
+            raise Fault("failed", f"provider {p._name()} was stopped: {p._broken}")
+        if self.broken:
+            raise Fault("failed", f"provider {p._name()} is out of step with the host ({self.broken})")
+        with self.lock:
+            rid = p.next_id + 1
+            line = p._encode(dict(msg, id=rid))            # unsendable: a plain fault, nothing sent
+            p.next_id = rid
+            req.rid = rid
+            self.pending[rid] = req
+            if not p.concurrent and serving:
+                self.current = rid
+        try:
+            if req.cancelled:
+                raise _Unsent()
+            if req.end is not None:
+                req.end._check()            # abandoned while this request waited its turn
+            p._send(line, raw)
+            pending = None      # a failure answering a call (a policy's fatal fault): raised when the request ends
+            while True:
+                item = req.q.get()
+                if item is None:
+                    raise Fault("failed", f"provider {p._name()} is gone: {self.broken}")
+                m, frame = item
+                if "call" in m:
+                    # always answered (refused after a failure), so the provider is never left waiting
+                    meth = m.get("method")
+                    refused = {"result": False if meth == "allows" else []} if meth in ("allows", "allows_each") \
+                        else _err(Fault("failed", "an earlier call of this request failed"))
+                    if pending is not None:
+                        rep, rraw = refused, None
+                    else:
+                        try:
+                            rep, rraw = answer(m, frame)
+                        except BaseException as e:
+                            pending, rep, rraw = e, refused, None
+                    p._send(dict(rep, reply=m["call"]), rraw)
+                    continue
+                req.answered = True
+                if pending is not None:
+                    raise pending
+                if "error" in m:
+                    e = m["error"] if isinstance(m["error"], dict) else {}
+                    code = e.get("code") if isinstance(e.get("code"), str) and e.get("code") else "failed"
+                    raise Fault(code, str(e.get("message", "")))
+                if "bytes" in m:
+                    return ("bytes", frame)
+                if "stream" in m:
+                    return ("writer" if m.get("direction") == "writer" else "stream", m["stream"])
+                if "cell_obj" in m:
+                    return ("cell", m["cell_obj"])
+                if m.get("end") is True:
+                    return ("end", None)
+                if "item" in m:
+                    return ("item", m["item"])
+                return ("result", m.get("result"))
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+                if self.current == rid:
+                    self.current = None
+
+    # synchronous callers ------------------------------------------------------------------------------------------
+    def _answer_here(self, m, frame, ectx):
+        """A call answered on this thread (a synchronous execution)."""
+        tok = _CHAIN.set(_CHAIN.get() | {self.p.id}) if not self.p.concurrent else None
+        try:
+            r = self.p._dispatch(m, frame, ectx)
+            if inspect.isawaitable(r):
+                if hasattr(r, "close"):
+                    r.close()
+                return _err(Fault("unsupported", f"{m.get('method')} would wait: it needs execute_async")), None
+            return r
+        finally:
+            if tok is not None:
+                _CHAIN.reset(tok)
+
+    def call(self, msg, ectx, raw=None, end=None):
+        if end is not None:
+            end._check()
+        if self.sem is not None:
+            with self.lock:
+                self.queued += 1
+            self.sem.acquire()
+        try:
+            return self.exchange(msg, raw, lambda m, f: self._answer_here(m, f, ectx), _MReq(ectx, end))
+        finally:
+            if self.sem is not None:
+                with self.lock:
+                    self.queued -= 1
+                self.sem.release()
+
+    def call_now(self, msg, fatal):
+        """A pure function's or a synchronous canonicalization's exchange on this thread. On an event loop's thread
+        a provider that isn't concurrent and is busy is refused at once (version 0's rule: never hold the loop)."""
+        if not (ASYNC_EXECUTION.get() and _on_loop()):
+            return self.call(msg, None)
+        if self.sem is not None:
+            with self.lock:
+                busy = self.queued > 0
+            if busy or not self.sem.acquire(blocking=False):
+                raise _refusal(fatal, f"provider {self.p._name()} is busy with another request (under "
+                               "execute_async a pure function or a synchronous canonicalization never waits for it)")
+        try:
+            return self.exchange(msg, None, lambda m, f: (_err(Fault("denied", "no request to answer for")), None),
+                                 _MReq())
+        finally:
+            if self.sem is not None:
+                self.sem.release()
+
+    def pure(self, msg):
+        """canonicalize / parent: a version-1 provider answers them at any time, even while it serves another
+        request (docs/PROTOCOL.md), so they never wait for the request slot and are never reentrancy."""
+        return self.exchange(msg, None, lambda m, f: (_err(Fault("denied", "no request to answer for")), None),
+                             _MReq(), serving=False)
+
+    # asynchronous executions --------------------------------------------------------------------------------------
+    async def acall(self, msg, ectx, then, raw, end):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        req = _MReq(ectx, end, loop)
+        chain = _CHAIN.get()
+        with self.lock:
+            self.queued += 1
+        threading.Thread(target=self._work, args=(req, msg, raw, fut, chain),
+                         name=f"lisse-provider {self.p._name()} request", daemon=True).start()
+        try:
+            ok, v = await fut
+        except asyncio.CancelledError:
+            self._cancel(req)
+            raise
+        if not ok:
+            raise v
+        return then(v)
+
+    def _work(self, req, msg, raw, fut, chain):
+        outcome = None
+        acquired = False
+        try:
+            if req.end is not None:
+                req.end._check()
+            if self.sem is not None:
+                while not self.sem.acquire(timeout=0.05):
+                    if req.cancelled:
+                        raise _Unsent()
+                acquired = True
+            outcome = (True, self.exchange(msg, raw, lambda m, f: self._answer_on_loop(m, f, req, chain), req))
+        except _Unsent:
+            outcome = (False, Fault("cancelled", "the request was cancelled"))
+        except BaseException as e:
+            outcome = (False, e)
+        finally:
+            with self.lock:
+                self.queued -= 1
+            if acquired:
+                self.sem.release()
+        with self.lock:
+            req.done, req.outcome = True, outcome
+            late = req.cancelled
+        if late:
+            self._discard(req, outcome)
+            return
+        try:
+            req.loop.call_soon_threadsafe(_settle, fut, outcome)
+        except RuntimeError:
+            self._discard(req, outcome)
+
+    def _answer_on_loop(self, m, frame, req, chain):
+        """A call of an asynchronous request: answered on the execution's event loop (policies and the Lisse machine
+        run there), where a nested invocation may await other providers."""
+        method = m.get("method")
+        refused = ({"result": False if method == "allows" else []}, None) if method in ("allows", "allows_each") \
+            else (_err(Fault("cancelled", "the request was cancelled")), None)
+        if req.cancelled:
+            return refused
+        p = self.p
+
+        async def answer():
+            ASYNC_EXECUTION.set(True)
+            _CHAIN.set(chain | {p.id} if not p.concurrent else chain)
+            r = p._dispatch(m, frame, req.ectx)
+            return (await r) if inspect.isawaitable(r) else r
+        try:
+            cf = asyncio.run_coroutine_threadsafe(answer(), req.loop)
+        except RuntimeError:
+            return refused
+        req.cfuts[m["call"]] = cf
+        try:
+            while True:
+                try:
+                    return cf.result(timeout=0.05)      # its exception (a policy's fatal fault) is the request's
+                except concurrent.futures.TimeoutError:
+                    if req.loop.is_closed():
+                        cf.cancel()
+                        return refused
+        except (concurrent.futures.CancelledError, asyncio.CancelledError):
+            return refused
+        finally:
+            req.cfuts.pop(m["call"], None)
+
+    def _cancel(self, req):
+        with self.lock:
+            if req.cancelled:
+                return
+            req.cancelled = True
+            done, outcome = req.done, req.outcome
+        for cf in list(req.cfuts.values()):
+            cf.cancel()
+        if done:
+            self._discard(req, outcome)         # answered, but the task went before taking the answer
+            return
+        if req.rid is None or req.answered:
+            if req.end is not None and req.rid is not None:
+                req.end.gone = "abandoned: a request on it was cancelled"
+            return
+        if req.end is not None:
+            req.end.gone = "abandoned: a request on it was cancelled"
+        self.p._queue_cancel(req, req.rid)
+
+    def _discard(self, req, outcome):
+        """An answer nobody takes: release what it holds."""
+        if req.released:
+            return
+        req.released = True
+        ok, r = outcome
+        if req.end is not None and req.rid is not None:
+            req.end.gone = "abandoned: a request on it was cancelled"
+            self.release({"method": "abort" if isinstance(req.end, _RemoteWriter) else "close",
+                          "stream": req.end.sid})
+        if ok and isinstance(r, tuple) and r[0] in ("stream", "writer"):
+            self.release({"method": "abort" if r[0] == "writer" else "close", "stream": r[1]})
+
+    # releases -----------------------------------------------------------------------------------------------------
+    def release(self, msg):
+        """Close a reader, abort a writer, unwatch a cell, release a runtime resource: queued for one release worker
+        (never on an event loop's thread). From an asynchronous execution's loop: a future done when it was sent."""
+        fut = None
+        if ASYNC_EXECUTION.get() and _on_loop():
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+        elif not _on_loop() and (self.sem is None or self.sem.acquire(blocking=False)):
+            # a synchronous execution's release: done now, on this thread (the provider is free)
+            try:
+                if not self.closing and not self.p._broken and not self.broken:
+                    self.exchange(msg, None, lambda m, f: (_err(Fault("closed", "released")), None), _MReq())
+            except Exception:
+                pass
+            finally:
+                if self.sem is not None:
+                    self.sem.release()
+            return None
+        with self.lock:
+            if self.releases is None:
+                self.releases = queue.SimpleQueue()
+                threading.Thread(target=self._releaser, name=f"lisse-provider {self.p._name()} releases",
+                                 daemon=True).start()
+            self.queued += 1 if fut is not None else 0
+        self.releases.put((msg, fut, fut.get_loop() if fut is not None else None))
+        return fut
+
+    def _releaser(self):
+        while True:
+            msg, fut, loop = self.releases.get()
+            try:
+                if not self.closing and not self.p._broken and not self.broken:
+                    if self.sem is not None:
+                        self.sem.acquire()
+                    try:
+                        self.exchange(msg, None, lambda m, f: (_err(Fault("closed", "released")), None), _MReq())
+                    finally:
+                        if self.sem is not None:
+                            self.sem.release()
+            except Exception:
+                pass
+            finally:
+                if fut is not None:
+                    with self.lock:
+                        self.queued -= 1
+                    try:
+                        loop.call_soon_threadsafe(_settle, fut, None)
+                    except RuntimeError:
+                        pass
+
+
 class _RemoteEnd:
     """A stream living in a provider process: each read is a request (demand-driven: the provider produces the next
-    item only when asked). A stream whose request was cancelled is abandoned (`gone`)."""
+    item only when asked). A stream whose request was cancelled is abandoned (`gone`). Its requests' calls are
+    answered with the authority of the invocation that made it (ectx)."""
 
-    def __init__(self, provider, sid):
-        self.p, self.sid, self.gone = provider, sid, None
+    def __init__(self, provider, sid, ectx=None):
+        self.p, self.sid, self.gone, self.ectx = provider, sid, None, ectx
 
     def _check(self):
         if self.gone:
@@ -783,7 +1387,7 @@ class _RemoteReader(_RemoteEnd, Reader):
             if kind == "bytes":
                 return v
             return from_wire(v)
-        return self.p._req({"method": "read", "stream": self.sid}, None, then, end=self)
+        return self.p._req({"method": "read", "stream": self.sid}, self.ectx, then, end=self)
 
     def close(self):
         if not self.gone:                       # (releasing a reader can't lose anything: never waited for)
@@ -797,15 +1401,16 @@ class _RemoteWriter(_RemoteEnd, Writer):
         self._check()
         if self.p.write_frames and isinstance(item, (bytes, bytearray, Bytes)):
             data = item.data if isinstance(item, Bytes) else bytes(item)
-            return self.p._req({"method": "write", "stream": self.sid, "bytes": len(data)}, None, _none, data,
+            return self.p._req({"method": "write", "stream": self.sid, "bytes": len(data)}, self.ectx, _none, data,
                                end=self)
-        return self.p._req({"method": "write", "stream": self.sid, "item": to_wire(item)}, None, _none, end=self)
+        return self.p._req({"method": "write", "stream": self.sid, "item": to_wire(item)}, self.ectx, _none,
+                           end=self)
 
     def close(self):
         """Finish the stream: the provider commits what was written, and its failure is the close's fault (a writer
         can fail at the end: a file renamed in place, a request sent)."""
         self._check()
-        return self.p._req({"method": "close", "stream": self.sid}, None, _none, end=self)
+        return self.p._req({"method": "close", "stream": self.sid}, self.ectx, _none, end=self)
 
     def abort(self):
         """Abandon the stream: the provider discards what was written (never commits it)."""
@@ -817,6 +1422,10 @@ class _RemoteWriter(_RemoteEnd, Writer):
 
 def _none(_):
     return None
+
+
+def _err(f):
+    return {"error": {"code": f.code, "message": f.message}}
 
 
 def _on_loop():
@@ -831,32 +1440,138 @@ def _on_loop():
 ALLOWS_EACH_MAX = 100000   # resources one allows_each callback may ask about (more: refused, all false)
 
 _CALLBACK = threading.local()      # depth of provider callbacks being answered on this thread
+# the non-concurrent providers whose request the code running now answers a call for (version 1): a call back into
+# one of them would wait for itself
+_CHAIN = contextvars.ContextVar("lisse_provider_chain", default=frozenset())
 
 
 # ------------------------------------------------------------------------------------------- provider side
 
+class HostHandle:
+    """A host stream or watch given to this provider ({"$stream": n} / {"$watch": n}): use it through the handler
+    context (ctx.read(h), ctx.pipe(h, w), ctx.next(h, after), ...), from any later request of the same execution."""
+    __slots__ = ("kind", "n")
+
+    def __init__(self, kind, n):
+        self.kind, self.n = kind, n
+
+    def __repr__(self):
+        return f"<host {self.kind} {self.n}>"
+
+
+def _p_dec(kind, n):
+    return HostHandle(kind, n)
+
+
+def _p_wire(v):
+    """to_wire on the provider side: HostHandles back to their numbers."""
+    if isinstance(v, HostHandle):
+        return {"$" + v.kind: v.n}
+    if isinstance(v, dict) and any(isinstance(x, (HostHandle, dict, list)) for x in v.values()):
+        out = {k: _p_wire(x) for k, x in v.items()}
+        return {"$record": out} if any(k.startswith("$") for k in v) else out
+    if isinstance(v, list) and any(isinstance(x, (HostHandle, dict, list)) for x in v):
+        return [_p_wire(x) for x in v]
+    return to_wire(v)
+
+
+_SERVING = threading.local()       # the request the thread serves now (its calls carry it as "in")
+
+
 class _WireContext:
-    """What a handler run by `serve` receives: the principal, allows()/allows_each() answered by the host, and
-    `cancelled` (the host cancelled the request being served: stop and return anything, the answer is discarded)."""
+    """What a handler run by `serve` receives: the principal, `cancelled`, `allows`/`allows_each` (with `via` for a
+    secondary access), and the composition API of spec/composition.md §3, answered by the host: `invoke`,
+    `resolve`, `call`, `discover`, `convert`, host streams (`read`, `write`, `close`, `abort`, `pipe`) and watches
+    (`snapshot`, `next`). `authority` is "caller" (default), "provider" or {"restrict": {...}}. A failed call raises
+    its Fault."""
 
     def __init__(self, conn, principal):
         self._conn, self.principal = conn, principal
 
-    def allows(self, action, ref, args=None):
-        from .host import RefValue
-        if isinstance(ref, RefValue):
-            ref = (ref.type, ref.ref)
-        return self._conn.ask({"method": "allows", "action": action, "ref": {"type": ref[0], "ref": ref[1]}}) is True
+    def _ask(self, msg, authority="caller", raw=None):
+        if authority != "caller":
+            msg = dict(msg, authority=_p_wire(authority))
+        return self._conn.ask(msg, raw)
 
-    def allows_each(self, action, rtype, refs):
+    def _value(self, r):
+        m, frame = r
+        if m is None:
+            raise Fault("failed", "the host didn't answer")
+        if "error" in m:
+            e = m["error"] if isinstance(m["error"], dict) else {}
+            raise Fault(str(e.get("code") or "failed"), str(e.get("message", "")))
+        if "bytes" in m:
+            return frame
+        if m.get("end") is True:
+            return END
+        return from_wire(m.get("item") if "item" in m else m.get("result"), _p_dec)
+
+    def allows(self, action, ref, args=None, via=None, authority="caller"):
+        from .host import RefValue
+        if not isinstance(ref, RefValue):
+            ref = RefValue(ref[0], ref[1])
+        msg = {"method": "allows", "action": action, "ref": to_wire(ref)["$ref"]}
+        if via:
+            msg["via"] = [to_wire(v) for v in via]
+        m, _ = self._ask(msg, authority)
+        return m is not None and m.get("result") is True
+
+    def allows_each(self, action, rtype, refs, via=None, authority="caller"):
         """allows for many resources of one type in one exchange: one Bool per id."""
         refs = list(refs)
         if not refs:
             return []
-        r = self._conn.ask({"method": "allows_each", "action": action, "type": rtype, "refs": refs})
+        msg = {"method": "allows_each", "action": action, "type": rtype, "refs": [to_wire(x) for x in refs]}
+        if via:
+            msg["via"] = [to_wire(v) for v in via]
+        m, _ = self._ask(msg, authority)
+        r = m.get("result") if m is not None else None
         if isinstance(r, list) and len(r) == len(refs):
             return [x is True for x in r]
         return [False] * len(refs)
+
+    def invoke(self, operation, args=None, authority="caller"):
+        return self._value(self._ask({"method": "invoke", "operation": operation, "args": _p_wire(args or {})},
+                                     authority))
+
+    def resolve(self, interface, ref):
+        return self._value(self._ask({"method": "resolve", "interface": interface, "ref": to_wire(ref)}))
+
+    def call(self, interface, ref, name, args=None, authority="caller"):
+        d = self.resolve(interface, ref)
+        if name not in d:
+            raise Fault("no_implementation", f"{interface} has no {name}")
+        return self.invoke(d[name]["operation"], dict(d[name]["bind"], **(args or {})), authority)
+
+    def discover(self, interface, args=None):
+        return self._value(self._ask({"method": "discover", "interface": interface, "args": _p_wire(args or {})}))
+
+    def convert(self, ref, to):
+        return self._value(self._ask({"method": "convert", "ref": to_wire(ref), "to": to}))
+
+    def read(self, h):
+        return self._value(self._ask({"method": "read", "stream": h.n}))
+
+    def write(self, h, item):
+        if isinstance(item, (bytes, bytearray, Bytes)):
+            data = item.data if isinstance(item, Bytes) else bytes(item)
+            return self._value(self._ask({"method": "write", "stream": h.n, "bytes": len(data)}, raw=data))
+        return self._value(self._ask({"method": "write", "stream": h.n, "item": _p_wire(item)}))
+
+    def close(self, h):
+        return self._value(self._ask({"method": "close", "stream": h.n}))
+
+    def abort(self, h):
+        return self._value(self._ask({"method": "abort", "stream": h.n}))
+
+    def pipe(self, source, sink):
+        return self._value(self._ask({"method": "pipe", "source": source.n, "sink": sink.n}))
+
+    def snapshot(self, w):
+        return self._value(self._ask({"method": "snapshot", "watch": w.n}))
+
+    def next(self, w, after):
+        return self._value(self._ask({"method": "next", "watch": w.n, "after": after}))
 
     @property
     def cancelled(self):
@@ -866,19 +1581,27 @@ class _WireContext:
 
 
 class _Conn:
-    """The provider's end. A reader thread takes the host's messages (so a cancel is seen while a handler runs);
-    the serving thread takes them in order from `next`."""
+    """The provider's end. A reader thread takes the host's messages: replies to the provider's calls go to the
+    thread that made the call, cancels are recorded at once, requests are queued for `next`."""
 
-    def __init__(self, inp, out):
+    def __init__(self, inp, out, concurrent=False, inline=None):
         self.inp, self.out, self.calls = inp, out, 0
-        self.serving = None             # the id of the request being served
-        self.cancelled = None           # the highest request id the host cancelled
+        self.inline = inline            # answers canonicalize/parent at once, on the reader thread
+        self.concurrent = concurrent
+        self.serving = None             # the id of the request being served (a provider that isn't concurrent)
+        self.cancelled = None           # the highest request id the host cancelled (not concurrent)
+        self.cancelled_set = set()      # the cancelled ids (concurrent)
         self.queue = queue.SimpleQueue()
+        self.lock = threading.Lock()    # the output, and the call numbers
+        self.replies = {}               # call number -> queue of its reply
+        self.early = {}                 # replies read before their caller waited for them
         threading.Thread(target=self._read, name="lisse-serve-reader", daemon=True).start()
 
     def is_cancelled(self):
-        s = self.serving
-        return s is not None and s == self.cancelled
+        s = getattr(_SERVING, "rid", None) if self.concurrent else self.serving
+        if s is None:
+            return False
+        return s in self.cancelled_set if self.concurrent else s == self.cancelled
 
     def _read(self):
         try:
@@ -896,22 +1619,40 @@ class _Conn:
                 if "cancel" in m and "method" not in m and "reply" not in m:
                     k = m["cancel"]
                     if type(k) is int:
-                        # the highest id cancelled: a stale cancel (of an earlier request, crossing its answer or
-                        # sent late) never un-cancels the current one
+                        # (not concurrent) the highest id cancelled: a stale cancel (of an earlier request, crossing
+                        # its answer or sent late) never un-cancels the current one
                         self.cancelled = k if self.cancelled is None else max(self.cancelled, k)
+                        self.cancelled_set.add(k)
                     continue
                 frame = None
-                if m.get("method") == "write" and "bytes" in m:
+                if "bytes" in m:
                     k = m["bytes"]
                     if type(k) is not int or k < 0:
                         return                              # out of step: nothing after it can be trusted
                     frame = _read_frame(self.inp, k)
                     if frame is None:
                         return
+                if self.inline is not None and m.get("method") in ("canonicalize", "parent"):
+                    try:
+                        self.send(self.inline(m))
+                    except (TypeError, ValueError, RecursionError) as ex:
+                        self.send({"id": m.get("id"), "error": {"code": "failed", "message": str(ex)}})
+                    continue
+                if "reply" in m and "method" not in m:
+                    with self.lock:
+                        q = self.replies.get(m["reply"])
+                        if q is None and type(m["reply"]) is int and m["reply"] > self.calls:
+                            self.early[m["reply"]] = (m, frame)
+                    if q is not None:
+                        q.put((m, frame))
+                    continue
                 self.queue.put((m, frame))
         except (OSError, ValueError):
             return
         finally:
+            with self.lock:
+                for q in self.replies.values():
+                    q.put((None, None))
             self.queue.put(None)
 
     def next(self):
@@ -925,20 +1666,28 @@ class _Conn:
         self.send_line(_reply_line(msg), raw)
 
     def send_line(self, line, raw=None):
-        self.out.write(line)
-        if raw is not None:
-            self.out.write(raw)
-        self.out.flush()
+        with self.lock:
+            self.out.write(line)
+            if raw is not None:
+                self.out.write(raw)
+            self.out.flush()
 
-    def ask(self, msg):
-        self.calls += 1
-        k = self.calls
-        self.send(dict(msg, call=k))
-        item = self.next()
-        if item is None or item[0] == "unreadable":
-            return None
-        m = item[0]
-        return m.get("result") if m.get("reply") == k else None
+    def ask(self, msg, raw=None):
+        """Call the host while serving a request; wait for the reply: (message, frame) or (None, None)."""
+        q = queue.SimpleQueue()
+        with self.lock:
+            self.calls += 1
+            k = self.calls
+            self.replies[k] = q
+            if k in self.early:
+                q.put(self.early.pop(k))
+        rid = getattr(_SERVING, "rid", None) if self.concurrent else self.serving
+        try:
+            self.send(dict(msg, call=k, **({"in": rid} if rid is not None else {})), raw)
+            return q.get()
+        finally:
+            with self.lock:
+                self.replies.pop(k, None)
 
 
 def _reply_line(msg):
@@ -974,64 +1723,106 @@ def _release_end(s):
         pass
 
 
-def serve(provider, inp=None, out=None):
-    """Run a Provider as a protocol process (until stdin closes)."""
+def serve(provider, inp=None, out=None, concurrent=None):
+    """Run a Provider as a protocol process (until stdin closes). Protocol version 1: concurrent (several requests
+    at once, a thread each) when `concurrent` (default: the provider's `concurrent` attribute, else False): its
+    handlers and streams must then be thread-safe."""
     inp = inp or sys.stdin.buffer
     out = out or sys.stdout.buffer
-    conn = _Conn(inp, out)
-    streams, next_stream = {}, [0]
-    man = dict(provider.manifest(), write_frames=True, cancel=True)
+    if concurrent is None:
+        concurrent = getattr(provider, "concurrent", False) is True
+    st = _ServeState()
+
+    def inline(m):
+        try:
+            reply, _, _ = _serve_one(provider, None, st, None, m, m.get("method"), m.get("id"), None)
+            return reply
+        except Fault as f:
+            return {"id": m.get("id"), "error": {"code": f.code, "message": f.message}}
+        except Exception as ex:
+            return {"id": m.get("id"), "error": {"code": "failed", "message": f"{type(ex).__name__}: {ex}"}}
+    conn = _Conn(inp, out, concurrent, inline)
+    man = dict(provider.manifest(), write_frames=True, cancel=True, protocol=1, concurrent=bool(concurrent))
     for rt in man["resource_types"]:
         rt["canonicalize"] = provider.resource_types[rt["name"]]["canonicalize"] is not None
+    threads = []
     while True:
         item = conn.next()
         if item is None:
-            for s in streams.values():
+            for t in threads:
+                t.join(5)
+            for s in st.streams.values():
                 _release_end(s)                     # abandoned, never committed
             return
         m, frame = item
         if m == "unreadable":
             conn.send({"id": None, "error": {"code": "failed", "message": "an unreadable message"}})
             continue
-        rid, method = m.get("id"), m.get("method")
+        if concurrent and m.get("method") not in ("describe",):
+            t = threading.Thread(target=_serve_request, args=(provider, conn, st, man, m, frame), daemon=True)
+            threads = [x for x in threads if x.is_alive()] + [t]
+            t.start()
+        else:
+            _serve_request(provider, conn, st, man, m, frame)
+
+
+class _ServeState:
+    def __init__(self):
+        self.streams, self.next_stream, self.lock = {}, [0], threading.Lock()
+        self.cells, self.next_cell = {}, [0]
+
+
+def _serve_request(provider, conn, st, man, m, frame):
+    rid, method = m.get("id"), m.get("method")
+    if not conn.concurrent:
         conn.serving = rid if type(rid) is int else None
-        made = None
-        sid = m.get("stream")
-        # a failed read (the reader's read raised, or its item has no JSON form) drops the reader: closed, later
-        # requests on it fail `closed` (as in the Rust SDK); a read may have consumed an item, so it can't be trusted
-        reading = method == "read" and type(sid) is int and isinstance(streams.get(sid), Reader)
-        try:
-            reply, raw, made = _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame)
-        except Fault as f:
-            reply, raw = {"id": rid, "error": {"code": f.code, "message": f.message}}, None
-        except Exception as ex:
-            reply, raw = {"id": rid, "error": {"code": "failed", "message": f"{type(ex).__name__}: {ex}"}}, None
-        if conn.is_cancelled():
-            # the host gave up on this request: a stream it made is released, a stream it used abandoned
-            for sid in (made, m.get("stream") if method in ("read", "write", "close") else None):
-                if sid is not None and sid in streams:
-                    _release_end(streams.pop(sid))
-            reply, raw = {"id": rid, "error": {"code": "cancelled", "message": "cancelled by the host"}}, None
+    _SERVING.rid = rid if type(rid) is int else None
+    made = None
+    sid = m.get("stream")
+    streams = st.streams
+    # a failed read (the reader's read raised, or its item has no JSON form) drops the reader: closed, later
+    # requests on it fail `closed` (as in the Rust SDK); a read may have consumed an item, so it can't be trusted
+    reading = method == "read" and type(sid) is int and isinstance(streams.get(sid), Reader)
+    try:
+        reply, raw, made = _serve_one(provider, conn, st, man, m, method, rid, frame)
+    except Fault as f:
+        reply, raw = {"id": rid, "error": {"code": f.code, "message": f.message}}, None
+    except Exception as ex:
+        reply, raw = {"id": rid, "error": {"code": "failed", "message": f"{type(ex).__name__}: {ex}"}}, None
+    if conn.is_cancelled():
+        # the host gave up on this request: a stream it made is released, a stream it used abandoned
+        for s_id in (made, m.get("stream") if method in ("read", "write", "close") else None):
+            with st.lock:
+                s = streams.pop(s_id, None) if s_id is not None else None
+            if s is not None:
+                _release_end(s)
+        reply, raw = {"id": rid, "error": {"code": "cancelled", "message": "cancelled by the host"}}, None
+    if not conn.concurrent:
         conn.serving = None
-        try:
-            line = _reply_line(reply)
-        except (TypeError, ValueError, RecursionError) as ex:
-            # a handler's value with no JSON form (a set, a datetime): that request's error, never the provider's end
-            line, raw = _reply_line({"id": rid, "error": {"code": "failed", "message": "the answer can't be sent: "
-                                     f"{type(ex).__name__}: {ex}"}}), None
-            reply = {"error": True}
-        if reading and "error" in reply and sid in streams:
-            _release_end(streams.pop(sid))
-        conn.send_line(line, raw)
+    _SERVING.rid = None
+    try:
+        line = _reply_line(reply)
+    except (TypeError, ValueError, RecursionError) as ex:
+        # a handler's value with no JSON form (a set, a datetime): that request's error, never the provider's end
+        line, raw = _reply_line({"id": rid, "error": {"code": "failed", "message": "the answer can't be sent: "
+                                 f"{type(ex).__name__}: {ex}"}}), None
+        reply = {"error": True}
+    if reading and "error" in reply:
+        with st.lock:
+            s = streams.pop(sid, None)
+        if s is not None:
+            _release_end(s)
+    conn.send_line(line, raw)
 
 
-def _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame):
+def _serve_one(provider, conn, st, man, m, method, rid, frame):
     """One request: (reply, raw frame or None, the number of a stream it made or None)."""
+    streams = st.streams
     if method == "describe":
         return {"id": rid, "result": man}, None, None
     if method == "invoke":
         name = m.get("operation")
-        args = from_wire(m.get("args") or {})
+        args = from_wire(m.get("args") or {}, _p_dec)
         if name in provider.effects:
             r = provider.effects[name]["handler"](_WireContext(conn, m.get("principal")), **args)
         elif name in provider.pures:
@@ -1039,22 +1830,43 @@ def _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame)
         else:
             raise Fault("no_command", f"no operation {name}")
         if isinstance(r, (Reader, Writer)):
-            next_stream[0] += 1
-            streams[next_stream[0]] = r
-            return ({"id": rid, "stream": next_stream[0], "direction": "reader" if isinstance(r, Reader) else "writer"},
-                    None, next_stream[0])
+            with st.lock:
+                st.next_stream[0] += 1
+                n = st.next_stream[0]
+                streams[n] = r
+            return ({"id": rid, "stream": n, "direction": "reader" if isinstance(r, Reader) else "writer"}, None, n)
+        if isinstance(r, Cell):
+            with st.lock:
+                st.next_cell[0] += 1
+                c = st.next_cell[0]
+                st.cells[c] = r
+            r.on_publish = lambda v, c=c: conn.send({"publish": c, "value": _p_wire(v)})
+            return {"id": rid, "cell": c, "value": _p_wire(r.value)}, None, None
         if isinstance(r, (bytes, bytearray, Bytes)):
             data = r.data if isinstance(r, Bytes) else bytes(r)
             return {"id": rid, "bytes": len(data)}, data, None
-        return {"id": rid, "result": to_wire(r)}, None, None
-    if method == "canonicalize":
-        canon = provider.resource_types[m["type"]]["canonicalize"]
-        return {"id": rid, "result": canon(m["ref"])}, None, None
+        return {"id": rid, "result": _p_wire(r)}, None, None
+    if method in ("canonicalize", "parent", "release"):
+        info = provider.resource_types.get(m.get("type"))
+        f = info.get({"canonicalize": "canonicalize", "parent": "parent", "release": "release"}[method]) \
+            if info is not None else None
+        if f is None:
+            raise Fault("arg", f"no {method} for {m.get('type')!r}")
+        v = f(from_wire(m.get("ref")))
+        return {"id": rid, "result": None if method == "release" else to_wire(v)}, None, None
+    if method == "unwatch":
+        with st.lock:
+            cell = st.cells.pop(m.get("cell"), None)
+        if cell is not None:
+            cell.on_publish = None
+        return {"id": rid, "result": None}, None, None
     if method in ("read", "write", "close", "abort"):
         sid = m.get("stream")
-        s = streams.get(sid) if isinstance(sid, int) else None
+        with st.lock:
+            s = streams.get(sid) if isinstance(sid, int) else None
+            if method in ("close", "abort"):
+                streams.pop(sid, None)
         if method in ("close", "abort"):
-            streams.pop(sid, None)
             if isinstance(s, _FailedWriter):
                 if method == "close":
                     raise Fault(s.fault.code, f"not written: an earlier write failed: {s.fault.message}")
@@ -1077,18 +1889,19 @@ def _serve_one(provider, conn, streams, next_stream, man, m, method, rid, frame)
             if isinstance(x, (bytes, bytearray, Bytes)):
                 data = x.data if isinstance(x, Bytes) else bytes(x)
                 return {"id": rid, "bytes": len(data)}, data, None
-            return {"id": rid, "item": to_wire(x)}, None, None
+            return {"id": rid, "item": _p_wire(x)}, None, None
         if not isinstance(s, Writer):
             raise Fault("failed", "this stream is a reader: it can't be written")
         try:
-            s.write(Bytes(frame) if frame is not None else from_wire(m.get("item")))
+            s.write(Bytes(frame) if frame is not None else from_wire(m.get("item"), _p_dec))
         except Exception as ex:
             f = ex if isinstance(ex, Fault) else Fault("failed", f"{type(ex).__name__}: {ex}")
             _release_end(s)                         # a failed write aborts the writer: never committed
-            streams[sid] = _FailedWriter(f)
+            with st.lock:
+                streams[sid] = _FailedWriter(f)
             raise f from None
         return {"id": rid, "result": None}, None, None
     raise Fault("no_command", f"unknown method {method!r}")
 
 
-__all__ = ["ProcessProvider", "serve", "to_wire", "from_wire"]
+__all__ = ["ProcessProvider", "serve", "to_wire", "from_wire", "HostHandle"]

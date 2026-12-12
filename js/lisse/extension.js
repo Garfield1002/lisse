@@ -52,7 +52,17 @@
       this._runtime = runtime;
       this.principal = principal;
       this.approve = approve === undefined ? null : approve;
+      this.closed = false;
+      this.grant = null;        // [provider id, operation] for a provider's authority (runtime.grant)
       this.set_policy(policy);
+    }
+
+    /* End the context (administrative): its context-lifetime handles are released, later executions refused. */
+    close() {
+      if (!this.closed) {
+        this.closed = true;
+        this._runtime._close_context(this);
+      }
     }
 
     set_policy(policy) {
@@ -185,6 +195,15 @@
       this.cell = cell;
       this.auth = auth;
       this.closed = false;
+    }
+
+    release() {
+      const f = this.cell.on_release;
+      if (typeof f === "function") {
+        try {
+          f();
+        } catch (e) { /* released anyway */ }
+      }
     }
   }
   Watch.prototype.DESCRIBE = "Watch";
@@ -395,6 +414,7 @@
       this.resource_types = new Map();   // name -> {canonicalize, interfaces}
       this.implementations = [];         // [resource_type, interface_id, Map {op: local name}]
       this.composites = new Map();       // name -> a Lisse function's source text (or its canonical AST)
+      this.conversions = [];             // {to: type, source: interface id or type}
     }
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the
@@ -428,11 +448,27 @@
       return handler;
     }
 
-    /* A resource type this provider defines. canonicalize(id) -> the canonical id (throw to refuse it): what
-       policies see and handlers receive, so `a/../b` and `b` can't be told apart by mistake. */
-    resource_type(name, { canonicalize = null, interfaces = [] } = {}) {
+    /* A resource type this provider defines (spec/composition.md §1-§2). canonicalize(id) -> the canonical id
+       (throw to refuse it): what policies see and handlers receive, so `a/../b` and `b` can't be told apart by
+       mistake; ids may be structured (their nested references arrive canonical). parent(canonical id) -> a
+       RefValue or null: the location containing it (pure and cheap, like canonicalize). runtime: true: references
+       of this type exist only while the host's handle table has them (made by this provider's results);
+       release(id) is called when one's lifetime ends. identity: "location" | "object" | "content". */
+    resource_type(name, { canonicalize = null, interfaces = [], parent = null, runtime = false, release = null,
+      identity = "location" } = {}) {
       if (typeof name !== "string" || !name) throw new TypeError("a resource type is a non-empty string");
-      this.resource_types.set(name, { canonicalize, interfaces: Array.from(interfaces) });
+      if (!["location", "object", "content"].includes(identity))
+        throw new RangeError("identity is 'location', 'object' or 'content'");
+      this.resource_types.set(name, { canonicalize, interfaces: Array.from(interfaces), parent, runtime: !!runtime,
+        release, identity });
+    }
+
+    /* Declare that any reference whose type is (or implements the interface) `source` converts to a reference of
+       this provider's type `to`: ref(to, {of: r}) (spec/composition.md §1.5). */
+    conversion(to, source) {
+      if (typeof to !== "string" || !to || typeof source !== "string" || !source)
+        throw new TypeError("conversion(to, source): a resource type and an interface id (or a type)");
+      this.conversions.push({ to, source });
     }
 
     /* Register an implementation of interface (its stable id, "std.content:Readable") for resource_type, which may
@@ -450,37 +486,95 @@
   }
 
   /* What a handler receives (trusted, from the runtime, never from the caller): the principal, the operation,
-     `allows(action, ref)` for a domain operation to restrict itself to the authorized domain, and `cancelled`. */
+     `allows(action, ref)` for a domain operation to restrict itself (and for secondary accesses, with `via`),
+     `cancelled`, and the composition API (spec/composition.md §3): `invoke`, `resolve`, `call`, `discover`,
+     `convert`, host streams (`read`, `write`, `close`, `abort`, `pipe`) and watches (`snapshot`, `next`).
+
+     Every call is an invocation of the same execution, decided by the host under `authority`: "caller" (default:
+     the running invocation's own authority), "provider" (the administrator's grant for this operation only:
+     runtime.grant) or {restrict: {actions: [glob], resources: [Ref], under: [Ref]}} (the caller's authority and
+     that grant). Under execute_async any of them may give a Promise (an asynchronous handler awaits it). Arguments
+     are a Map or a plain object; results are Lisse values (records as Maps), a live stream as its StreamHandle. */
   class EffectContext {
     constructor(runtime, execution, op, state) {
       this._rt = runtime;
       this._exec = execution;
       this._op = op;
       this._state = state;
-      this.principal = execution.context instanceof Context ? execution.context.principal : null;
+      const ctx = state !== null && state !== undefined && state.authority !== null ? state.authority : execution.context;
+      this.principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
       this.operation = op.name;
     }
 
-    /* Would the current context allow `action` on resource `ref` (a RefValue or [type, id])? A reference to a
+    // authorization -----------------------------------------------------------------------------------------------
+
+    /* Would the current authority allow `action` on resource `ref` (a RefValue or [type, id])? A reference to a
        resource type of another provider is canonicalized first (anything that can't be validated is refused); a
-       provider's own references are taken as it gives them. */
-    allows(action, ref, args = null) {
-      const RefValue = L.host.RefValue;
-      if (!(ref instanceof RefValue)) ref = new RefValue(ref[0], ref[1]);
-      const rtypes = this._rt.rtypes;
-      try {
-        const own = rtypes.has(ref.type) && rtypes.get(ref.type)[0] === this._op.provider;
-        ref = own ? ref : this._rt._canonical(ref);
-        if (own && !rtypes.has(ref.type)) return false;
-      } catch (f) {
-        if (f instanceof Fault) return false;
-        throw f;
-      }
-      const d = this._rt._decide(this._exec, this._state, this._op, args !== null ? args : new Map(), [ref], action);
-      return d === "allow";
+       provider's own references are taken as it gives them. `via` (references the operation went through) makes
+       it a secondary access (spec/composition.md §4.4). */
+    allows(action, ref, args = null, { via = null, authority = "caller" } = {}) {
+      return this._rt._ctx_allows(this, action, ref, args, via, authority);
+    }
+
+    allows_each(action, rtype, ids, { via = null, authority = "caller" } = {}) {
+      return Array.from(ids, i => this.allows(action, [rtype, i], null, { via, authority }));
     }
 
     get cancelled() { return this._exec.done; }
+
+    // composition -------------------------------------------------------------------------------------------------
+
+    /* Invoke any operation (its full name, "ns.op"), as the program would: decided, with this invocation in its
+       provenance. Gives a Lisse value (host copy), a RefValue, Bytes, a StreamHandle (a live stream) or a Watch. */
+    invoke(operation, args = null, authority = "caller") {
+      return this._rt._nested_invoke(this, operation, _args(args), authority);
+    }
+
+    /* The implementation of `iface` for `ref`: Map {name: Map {operation: full name, bind: Map {arg: ref}}} (invoke
+       one with its bind merged into the arguments, or use `call`). */
+    resolve(iface, ref) { return this._rt._nested_resolve(this, iface, ref); }
+
+    /* resolve + invoke one operation of the implementation, bound to ref. */
+    call(iface, ref, name, args = null, authority = "caller") {
+      const d = this.resolve(iface, ref);
+      if (!d.has(name))
+        throw new Fault("no_implementation", `${iface} for ${ref && ref.type !== undefined ? ref.type : "?"} has no ${name}`);
+      const full = new Map(d.get(name).get("bind"));
+      for (const [k, v] of _args(args)) full.set(k, v);
+      return this.invoke(d.get(name).get("operation"), full, authority);
+    }
+
+    discover(iface, args = null) { return this._rt._nested_discover(this, iface, _args(args)); }
+
+    convert(ref, to) { return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]])); }
+
+    /* The next item of a host stream (a StreamHandle or a stream dictionary), or END. */
+    read(stream) { return this._rt._nested_stream(this, "read", stream); }
+
+    write(stream, item) { return this._rt._nested_stream(this, "write", stream, item); }
+
+    close(stream) { return this._rt._nested_stream(this, "close", stream); }
+
+    abort(stream) { return this._rt._nested_stream(this, "abort", stream); }
+
+    /* Copy a host reader into a host writer on the host side (decided per item; closes both); gives the count. */
+    pipe(source, sink) { return this._rt._nested_stream(this, "pipe", source, sink); }
+
+    snapshot(watch) { return this._rt._nested_watch(this, watch, null); }
+
+    next(watch, after) { return this._rt._nested_watch(this, watch, after); }
+  }
+
+  function _args(a) {
+    if (a === null || a === undefined) return new Map();
+    if (!is_rec(a)) throw new Fault("type", "the arguments are a record (a Map or a plain object)");
+    return new Map(rec_keys(a).map(k => [k, rec_get(a, k)]));
+  }
+
+  /* f(r) now, or after awaiting r. */
+  function _then(r, f) {
+    if (H.is_thenable(r)) return Promise.resolve(r).then(f);
+    return f(r);
   }
 
   // ------------------------------------------------------------------------------------------------ executions
@@ -495,12 +589,17 @@
       this.handles = [];
       this.done = false;
       this.is_async = false;
+      this.imported = [];       // live handles of other executions imported here (handle.import)
+      this.rt = null;
     }
 
     own(h) {
       this.handles.push(h);
       return h;
     }
+
+    /* May this execution use live handle h (made here, or imported)? */
+    sees(h) { return this.handles.includes(h) || this.imported.includes(h); }
   }
 
   // -------------------------------------------------------------------------------------------------- registry
@@ -549,5 +648,5 @@
 
   L.extension = { ALLOW, ASK, DENY, RANK, NAMES, decision_name, intersect, Context, _check_policy, evaluate_policy,
     Handle, Bytes, is_raw, Promise: TaskPromise, TaskPromise, Cell, Watch, Reader, Writer, END, RetainedLog,
-    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec };
+    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec, _then };
 })();

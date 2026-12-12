@@ -16,17 +16,24 @@ FATAL = {"cancelled", "effects", "internal", "bad_core"}
 
 
 class Fault(Exception):
-    """A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message})."""
+    """A runtime failure. Not a value: attempt() reifies a catchable one as err({code, message}). origin is
+    "program" for a fault a program raised with fail() (spec/composition.md §7.1), None for host and language
+    faults: attempt() then gives err({code, message, origin: "program"})."""
+    origin = None
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, origin=None):
         super().__init__(f"{code}: {message}")
         self.code, self.message = code, message
+        if origin is not None:
+            self.origin = origin
 
     @property
     def fatal(self):
         return self.code in FATAL
 
     def as_record(self):
+        if self.origin is not None:
+            return {"code": self.code, "message": self.message, "origin": self.origin}
         return {"code": self.code, "message": self.message}
 
 
@@ -221,7 +228,7 @@ def well_formed(s):
 
 # -------------------------------------------------------------------------------------------------------- equality
 
-NO_EQUALITY = ("function", "extension")
+NO_EQUALITY = ("function", "extension", "digest")       # digest: an intrinsic state (lisse/intrinsics.py)
 SHARED = ("list", "record", "tagged", "type", "branded")
 
 

@@ -127,16 +127,24 @@ class Approval:
 class State:
     """The part of the execution context a computation itself changes: restrictions (policies pushed by restrict,
     innermost last) and elevation scopes (pushed by approved sudos). Immutable: restrict and sudo make new ones."""
-    __slots__ = ("restrictions", "scopes")
+    __slots__ = ("restrictions", "scopes", "authority", "frames", "mode")
 
-    def __init__(self, restrictions=(), scopes=()):
+    def __init__(self, restrictions=(), scopes=(), authority=None, frames=(), mode="context"):
+        # authority: the context deciding (None: the execution's); frames: the provenance, outermost first (dicts
+        # {provider, operation, principal} and, for composites, a "token"); mode: "context" | "delegated" | "provider"
+        # (spec/composition.md §4)
         self.restrictions, self.scopes = restrictions, scopes
+        self.authority, self.frames, self.mode = authority, frames, mode
 
-    def restrict(self, policy):
-        return State(self.restrictions + (policy,), self.scopes)
+    def restrict(self, policy, mode=None):
+        return State(self.restrictions + (policy,), self.scopes, self.authority, self.frames, mode or self.mode)
 
     def elevate(self, scope):
-        return State(self.restrictions, self.scopes + (scope,))
+        return State(self.restrictions, self.scopes + (scope,), self.authority, self.frames, self.mode)
+
+    def enter(self, frame):
+        """The same authority, one invocation deeper in the provenance."""
+        return State(self.restrictions, self.scopes, self.authority, self.frames + (frame,), self.mode)
 
     def elevated(self):
         """True when an approved elevation scope encloses this point and hasn't ended."""
@@ -282,7 +290,8 @@ def to_host(v, poll=None):
             if poll is not None and n % POLL_EVERY == 0:
                 poll()
             if t is RefValue:
-                vals.append(RefValue(x.type, x.ref))
+                from .refs import to_host as _id_copy
+                vals.append(RefValue(x.type, _id_copy(x.ref)))
                 continue
             kids = _parts(x, t)
             if kids is None:
@@ -587,9 +596,10 @@ _BUSY = object()
 
 def _ref_from(type_, ref, where):
     from .host import RefValue
-    if type(type_) is not str or not type_ or type(ref) is not str:
-        raise Fault("contract", f"{where}: a reference from the host is {{type: non-empty Str, ref: Str}}")
-    return RefValue(well_formed(type_), well_formed(ref))
+    from .refs import from_host as _id_from_host
+    if type(type_) is not str or not type_:
+        raise Fault("contract", f"{where}: a reference from the host is {{type: non-empty Str, ref: reference data}}")
+    return RefValue(well_formed(type_), _id_from_host(ref, where))
 
 
 def _same(a, b):

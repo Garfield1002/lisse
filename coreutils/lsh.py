@@ -84,9 +84,38 @@ def safe_env(environ=None):
     return {k: environ[k] for k in SAFE_ENV if k in environ}
 
 
+# The module `cum` ("mixed"): cu.lis with some of its building blocks replaced by cu-utils' native operations
+# (spec/composition.md §6), so Lisse pipelines run over native pieces: (anchor line in cu.lis, the definitions put
+# before it). Lisse folds the streams utils.open hands over (head, tail, wc, grep), cat and diff work on what
+# utils.content read, find/tree/du/grep_tree work on utils.walk's entries, grep_tree's grep and cp_r's cp are native.
+MIXED = (
+    ("// the whole content as Bytes", "let open = r => utils.open({of: r});"),
+    ("// the content as text", "let content = r => utils.content({of: r});"),
+    ("// every entry under r whose name contains", "let walk_lisse = walk;\n"
+     "let walk = (r, depth, opts) => if depth == 0 && !has(opts, \"via\")\n"
+     "  then utils.walk({of: r, max_depth: opts?.max_depth ?? 64}) else walk_lisse(r, depth, opts);"),
+    ("// lines containing pattern in every file", "let grep = (r, pattern, invert = false) =>\n"
+     "  utils.grep({of: r, pattern: pattern, invert: invert, fixed: true});"),
+    ("// copy src into the container `into`", "let cp = (src, dst) => utils.cp({src: src, dst: dst});"),
+)
+
+
+def mixed_source(cu_source):
+    """cu.lis's source with MIXED's definitions inserted (each anchor must be there: a moved anchor fails loudly)."""
+    out = cu_source
+    for anchor, defs in MIXED:
+        i = out.find("\n" + anchor)
+        if i < 0:
+            raise ValueError(f"lib/cu.lis has no line {anchor!r} (lsh.MIXED)")
+        out = out[:i + 1] + "// (cum: native)\n" + defs + "\n" + out[i + 1:]
+    return out
+
+
 def lib_loader(name):
-    """The coreutils library as modules: `cu` (lib/cu.lis), `iface` (lib/interfaces.lis), and any other lib/NAME.lis
-    by its name."""
+    """The coreutils library as modules: `cu` (lib/cu.lis), `iface` (lib/interfaces.lis), `cum` (cu.lis over native
+    pieces: MIXED), and any other lib/NAME.lis by its name (`cun`: cu's functions run by cu-utils)."""
+    if name == "cum":
+        return mixed_source(lib_loader("cu"))
     f = MODULES.get(name)
     if f is None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name != "interfaces":
         f = name + ".lis"

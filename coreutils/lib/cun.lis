@@ -1,0 +1,57 @@
+// cun: cu.lis's functions, same names and arguments, run natively by cu-utils (the provider in coreutils/utils,
+// namespace `utils`; spec/composition.md §6). Each gives what the cu function of the same name gives for the same
+// resources (the matrix's native mode checks it: matrix.py --mode native). Where cu-utils can't do it, the cu
+// function itself is used: follow (a Retained stream's gaps, a live wait), a walk's `via` option (a Lisse function:
+// it can't cross the protocol), and the helpers that aren't consumers (resolve_opt, fold, fold_lines, the diff
+// machinery: diff_text, edits, hunks...).
+//
+// Loaded by hosts as the module `cun` (coreutils/lsh.py); it reads cu.lis as the module `cu`.
+
+// deviations from cu (cu-utils' main.rs says why): grep here is cu's substring grep (utils.grep takes a regular
+// expression unless fixed: true); hash computes sha256 and crc32 natively where the resource has no Hashable
+// (where: "native"), and adler32 natively (where: "native", not "lisse").
+
+let native_walk = opts => !has(opts, "via");
+
+let resolve_opt = cu.resolve_opt;
+let caps = r => utils.caps({of: r});
+let fold = cu.fold;
+let open = r => utils.open({of: r});
+let content = r => utils.content({of: r});
+let cut_lines = cu.cut_lines;
+let fold_lines = cu.fold_lines;
+let cat = r => utils.cat({of: r});
+let head = (r, n = 10) => utils.head({of: r, n: n});
+let tail = (r, n = 10) => utils.tail({of: r, n: n});
+let follow = cu.follow;
+let words = cu.words;
+let wc = r => utils.wc({of: r});
+let grep = (r, pattern, invert = false) => utils.grep({of: r, pattern: pattern, invert: invert, fixed: true});
+let adler32 = r => Extension.map(utils.hash({of: r, algorithm: "adler32"}), h => h.digest);
+let hash = (r, algorithm = "sha256") => utils.hash({of: r, algorithm: algorithm});
+let cp = (src, dst) => utils.cp({src: src, dst: dst});
+let stat = r => utils.stat({of: r});
+let is_container = cu.is_container;
+let ls = r => utils.ls({of: r});
+let ls_long = r => utils.ls_long({of: r});
+let walk = (r, depth, opts) => if depth == 0 && native_walk(opts)
+  then utils.walk({of: r, max_depth: opts?.max_depth ?? 64}) else cu.walk(r, depth, opts);
+let find = (r, name = "", opts = {}) => if native_walk(opts)
+  then utils.find({of: r, name: name, max_depth: opts?.max_depth ?? 64}) else cu.find(r, name, opts);
+let tree = (r, opts = {}) => if native_walk(opts)
+  then utils.tree({of: r, max_depth: opts?.max_depth ?? 64}) else cu.tree(r, opts);
+let grep_tree = (r, pattern, opts = {}) => if native_walk(opts)
+  then utils.grep_tree({of: r, pattern: pattern, fixed: true, max_depth: opts?.max_depth ?? 64})
+  else cu.grep_tree(r, pattern, opts);
+let du = r => utils.du({of: r});
+let rm = (r, recursive = false) => utils.rm({of: r, recursive: recursive});
+let cp_r = (src, into, name = "", opts = {}) =>
+  utils.cp_r({src: src, into: into, name: name, overwrite: opts?.overwrite ?? false});
+let lines_of = cu.lines_of;
+let edits_of = cu.edits_of;
+let edits = cu.edits;
+let hunks = cu.hunks;
+let diff_text = cu.diff_text;
+let diff = (a, b, opts = {}) => utils.diff({a: a, b: b, minimal: opts?.minimal ?? false, cost: opts?.cost ?? 64});
+let search = query => utils.search({query: query});
+let stop = r => utils.stop({of: r});

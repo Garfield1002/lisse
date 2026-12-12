@@ -353,7 +353,7 @@
           rec = this.evaluate(this.compiled.get(name), this.bindings(plans));
         } catch (f) {
           if (!(f instanceof Fault) || f.code === "cancelled" || f.code === "internal") throw f;
-          throw new Fault(f.code, `in module ${name}: ${f.message}`);
+          throw new Fault(f.code, `in module ${name}: ${f.message}`, f.origin);
         }
         if (!(rec instanceof Map)) throw module_fault(`module ${name} is not a record of bindings`);
         this.loaded.set(name, rec);

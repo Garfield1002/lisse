@@ -1,6 +1,8 @@
 """cu-proc (coreutils/providers/proc) driven from Lisse: the generic consumers of lib/cu.lis (written once, against
 interfaces only) on a running program's output, the process table under policies (a process the policy refuses is
-never revealed), stopping only processes these tests started, and pid reuse. Findings: coreutils/findings/proc.md.
+never revealed), stopping only processes these tests started, pid reuse, and jobs as runtime resources the host
+manages (released at the end of their execution unless promoted; usable only by their owner, or whom it shares them
+with). Findings: coreutils/findings/proc.md.
 
 Needs cargo and Linux (/proc)."""
 
@@ -54,12 +56,19 @@ def start_of(pid):
 
 
 def owner_policy(extra=None):
-    """Lisse policy: exec allowed; a job and its outputs only to the principal that started it; the process table
-    and processes as `extra` says (default: refused)."""
+    """Lisse policy: exec allowed; a job and its outputs only to the principal that started it (an Output's job is
+    nested in its id); the process table and processes as `extra` says (default: refused). (The host's handle table
+    already keeps a job to its owner's context: this rule is defense in depth, and the finding it came from.)"""
     return '''r => if r.action == "proc.exec" then auth.allow
-      else if len(r.resources) > 0 && all(r.resources, x => (x.type == "Exec" || x.type == "Output")
-                                              && starts_with(x.ref, r.principal + "/")) then auth.allow
+      else if len(r.resources) > 0 && all(r.resources, x =>
+                 (x.type == "Exec" && starts_with(x.ref, r.principal + "/"))
+                 || (x.type == "Output" && starts_with(x.ref.exec.ref, r.principal + "/"))) then auth.allow
       else ''' + (extra or "auth.deny")
+
+
+def out(job, stream="stdout"):
+    """The Lisse reference of a job's output."""
+    return f'ref("Output", {{exec: ref("Exec", "{job}"), stream: "{stream}"}})'
 
 
 class Base(unittest.TestCase):
@@ -266,10 +275,14 @@ class Jobs(Base):
     def test_a_job_is_its_starters_under_an_owner_policy(self):
         alice = self.rt.create_context("alice", owner_policy())
         bob = self.rt.create_context("bob", owner_policy())
-        j = self.go('proc.exec({argv: ["echo", "secret"]})', alice)
+        # promoted: it outlives the execution that started it (for alice's context only)
+        j = self.go('do Extension { j <- proc.exec({argv: ["echo", "secret"]}); _ <- handle.promote(j.exec); '
+                    '<- Extension.pure(j) }', alice)
         self.assertEqual(j["exec"].ref, "alice/1")
-        self.assertEqual(self.go(f'cu.cat(ref("Output", "{j["stdout"].ref}"))', alice), "secret\n")
-        for r in ('ref("Output", "alice/1/stdout")', 'ref("Exec", "alice/1")'):
+        self.assertEqual(j["stdout"].type, "Output")
+        self.assertEqual((j["stdout"].ref["exec"].ref, j["stdout"].ref["stream"]), ("alice/1", "stdout"))
+        self.assertEqual(self.go(f'cu.cat({out("alice/1")})', alice), "secret\n")
+        for r in (out("alice/1"), 'ref("Exec", "alice/1")'):
             self.assertEqual(self.fault(f'cu.cat({r})', bob).code, "denied")
         # bob's own jobs are numbered for him: his first is bob/1, whatever alice ran (one counter per owner)
         self.assertEqual(self.go('proc.exec({argv: ["true"]})', bob)["exec"].ref, "bob/1")
@@ -286,12 +299,17 @@ class Jobs(Base):
     def test_exec_denied_starts_nothing(self):
         ctx = self.rt.create_context("alice", 'r => if r.action == "proc.exec" then auth.deny else auth.allow')
         self.assertEqual(self.fault('proc.exec({argv: ["touch", "/tmp/never"]})', ctx).code, "denied")
-        self.assertEqual(self.fault('proc.status({of: ref("Exec", "alice/1")})').code, "not_found")
+        # no such job: refused as the host refuses any runtime reference it doesn't hold (was not_found, from the
+        # provider, before jobs were runtime resources)
+        self.assertEqual(self.fault('proc.status({of: ref("Exec", "alice/1")})').code, "denied")
 
     def test_invalid_ids_are_refused_like_a_deny(self):
+        self.go('proc.exec({argv: ["true"]})')
         for r in ('ref("Exec", "../1")', 'ref("Exec", "alice/01")', 'ref("Exec", "alice")',
-                  'ref("Output", "alice/1/stdin")', 'ref("Process", "abc")', 'ref("Process", "0")',
-                  'ref("Process", "12@x")'):
+                  'ref("Output", "alice/1/stdin")', 'ref("Output", "alice/1/stdout")', out("alice/1", "stdin"),
+                  'ref("Output", {exec: ref("Process", "1"), stream: "stdout"})',
+                  'ref("Output", {exec: ref("Exec", "alice/1"), stream: "stdout", more: 1})',
+                  'ref("Process", "abc")', 'ref("Process", "0")', 'ref("Process", "12@x")'):
             f = self.fault(f'cu.stat({r})')
             self.assertEqual(f.code, "denied", r)
             self.assertIn("denied by the policy, or needs approved elevation", f.message)
@@ -435,10 +453,10 @@ class Review(Base):
         out = os.path.join(d, "committed")
         prog = f"import sys; d = sys.stdin.buffer.read(); open({out!r}, 'wb').write(d)"
         src = ('do Extension { j <- proc.exec({argv: ["python3", "-c", ' + json.dumps(prog) + '], pipe_stdin: true}); '
-               'w <- interfaces.resolve(iface.Writable, j.exec); s <- w.create(); '
+               '_ <- handle.promote(j.exec); w <- interfaces.resolve(iface.Writable, j.exec); s <- w.create(); '
                '_ <- s.write(bytes.from_text("half of it")); _ <- proc.status({of: ref("Exec", "alice/999")}); '
                '<- s.close() }')
-        self.assertEqual(self.fault(src).code, "not_found")
+        self.assertEqual(self.fault(src).code, "denied")            # alice/999: no such job here
         st = self.go('proc.wait({of: ref("Exec", "alice/1"), seconds: 10})')
         self.assertEqual(st["state"], "exited")
         self.assertEqual(st["signal"].value, "KILL")
@@ -448,8 +466,8 @@ class Review(Base):
 
     def test_what_a_job_left_in_its_group_can_be_stopped_and_blocks_remove(self):
         v = self.go('do Extension { j <- proc.exec({argv: ["sh", "-c", "sleep ' + self.token + ' & echo started"]}); '
-                    's <- proc.wait({of: j.exec, seconds: 10}); r <- attempt(cu.rm(j.exec)); '
-                    '<- Extension.pure([s.state, s.lingering, r]) }')
+                    '_ <- handle.promote(j.exec); s <- proc.wait({of: j.exec, seconds: 10}); '
+                    'r <- attempt(cu.rm(j.exec)); <- Extension.pure([s.state, s.lingering, r]) }')
         self.assertEqual(v[:2], ["exited", 1])
         self.assertEqual(v[2].value["code"], "failed")
         self.assertIn("left processes", v[2].value["message"])
@@ -466,7 +484,7 @@ class Review(Base):
 
     def test_the_provider_ending_stops_what_jobs_left_behind(self):
         self.go('do Extension { j <- proc.exec({argv: ["sh", "-c", "sleep ' + self.token + ' & echo started"]}); '
-                '<- proc.wait({of: j.exec, seconds: 10}) }')
+                '_ <- handle.promote(j.exec); <- proc.wait({of: j.exec, seconds: 10}) }')
         self.assertEqual(len(lingering(self.token)), 1)
         self.proc.close()
         for _ in range(50):
@@ -480,6 +498,115 @@ class Review(Base):
             self.go('proc.exec({argv: ["true"]})', self.rt.create_context("alice", "auth.allow_all"))
         self.assertEqual(self.go('proc.exec({argv: ["true"]})',
                                  self.rt.create_context("bob", "auth.allow_all"))["exec"].ref, "bob/1")
+
+
+
+class Lifetimes(Base):
+    """Jobs are runtime resources (spec/composition.md §2): the host records one when exec returns it, owned by the
+    starting context for that execution; it releases it at the end (cu-proc stops its process group and forgets it)
+    unless it was promoted (then: when the context is closed); another context can't use it, nor its Outputs, unless
+    the owner shares or transfers it."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = f"{3000 + os.getpid() % 1000}.{time.monotonic_ns() % 10 ** 6}"
+        self.addCleanup(self.kill_lingering)
+        self.log = tempfile.TemporaryFile("w+")
+        self.addCleanup(self.log.close)
+        self.proc.close()
+        self.proc.proc.stdout.close()
+        self.proc = ProcessProvider([os.path.join(BIN, "cu-proc")], stderr=self.log)
+        self.rt = lisse.Runtime(modules=modules())
+        self.rt.register(self.proc)
+        self.ctx = self.rt.create_context("alice", "auth.allow_all")
+
+    kill_lingering = Review.kill_lingering
+
+    def sleeper(self):
+        return 'proc.exec({argv: ["sleep", "' + self.token + '"]})'
+
+    def gone(self, timeout=10):
+        end = time.monotonic() + timeout
+        while lingering(self.token) and time.monotonic() < end:
+            time.sleep(0.05)
+        return lingering(self.token) == []
+
+    def logged(self):
+        self.log.flush()
+        self.log.seek(0)
+        return self.log.read()
+
+    def test_a_job_is_released_at_the_end_of_its_execution(self):
+        j = self.go('do Extension { j <- ' + self.sleeper() + '; s <- proc.status({of: j.exec}); '
+                    '<- Extension.pure([j.exec, s.state]) }')
+        self.assertEqual((j[0].ref, j[1]), ("alice/1", "running"))
+        self.assertTrue(self.gone(), "the released job's process is still running")
+        self.assertIn("release Exec alice/1", self.logged())
+        for src in ('proc.status({of: ref("Exec", "alice/1")})', f'cu.cat({out("alice/1")})'):
+            f = self.fault(src)
+            self.assertEqual(f.code, "denied", src)          # as if it had never been: no such Exec here
+        # its number is never given again
+        self.assertEqual(self.go('Extension.map(proc.exec({argv: ["true"]}), j => j.exec)').ref, "alice/2")
+
+    def test_a_promoted_job_outlives_its_execution_until_the_context_closes(self):
+        self.go('do Extension { j <- ' + self.sleeper() + '; <- handle.promote(j.exec) }')
+        time.sleep(0.3)
+        self.assertEqual(len(lingering(self.token)), 1)
+        self.assertEqual(self.go('proc.status({of: ref("Exec", "alice/1")})')["state"], "running")
+        self.assertEqual(self.go(f'cu.stat({out("alice/1")})')["name"], "stdout")
+        self.assertEqual(self.go('handle.info(ref("Exec", "alice/1"))')["lifetime"], "context")
+        self.ctx.close()
+        self.assertTrue(self.gone(), "closing the context didn't release the promoted job")
+        self.assertIn("release Exec alice/1", self.logged())
+        other = self.rt.create_context("alice", "auth.allow_all")           # same principal, another context
+        self.assertEqual(self.fault('proc.status({of: ref("Exec", "alice/1")})', other).code, "denied")
+
+    def test_another_context_cant_use_a_job_or_its_output_until_it_is_shared(self):
+        self.go('do Extension { j <- proc.exec({argv: ["sh", "-c", "echo mine; sleep ' + self.token + '"]}); '
+                '<- handle.promote(j.exec) }')
+        bob = self.rt.create_context("bob", "auth.allow_all")
+        alice2 = self.rt.create_context("alice", "auth.allow_all")
+        for ctx in (bob, alice2):
+            for src in ('proc.status({of: ref("Exec", "alice/1")})', f'proc.out_tail({{of: {out("alice/1")}, '
+                        'offset: 0, follow: false})', f'cu.stat({out("alice/1", "stderr")})',
+                        'cu.stop(ref("Exec", "alice/1"))'):
+                self.assertEqual(self.fault(src, ctx).code, "denied", src)
+        self.assertEqual(len(lingering(self.token)), 1)                  # bob's stop was refused
+        self.go('handle.share(ref("Exec", "alice/1"), "bob")')
+        self.assertEqual(self.go('proc.status({of: ref("Exec", "alice/1")})', bob)["state"], "running")
+        got = self.go(f'Extension.flat_map(proc.out_tail({{of: {out("alice/1")}, offset: 0, follow: false}}), '
+                      'stream.collect)', bob)
+        self.assertEqual(bytes(got[0]["data"].data), b"mine\n")
+        self.assertEqual(self.fault('proc.status({of: ref("Exec", "alice/1")})', alice2).code, "denied")
+        self.go('handle.unshare(ref("Exec", "alice/1"), "bob")')
+        self.assertEqual(self.fault(f'cu.stat({out("alice/1")})', bob).code, "denied")
+        self.assertEqual(self.fault('handle.release(ref("Exec", "alice/1"))', bob).code, "denied")
+        self.go('handle.release(ref("Exec", "alice/1"))')                # the owner ends it now
+        self.assertTrue(self.gone())
+
+    def test_transfer_gives_the_job_to_another_principal(self):
+        self.go('do Extension { j <- ' + self.sleeper() + '; <- handle.promote(j.exec) }')
+        self.go('handle.transfer(ref("Exec", "alice/1"), "bob")')
+        self.assertEqual(self.fault('proc.status({of: ref("Exec", "alice/1")})').code, "denied")
+        bob = self.rt.create_context("bob", "auth.allow_all")
+        self.assertEqual(self.go('proc.status({of: ref("Exec", "alice/1")})', bob)["state"], "running")
+        self.assertEqual(self.go('handle.info(ref("Exec", "alice/1"))', bob)["owner"], "bob")
+        time.sleep(0.2)
+        self.assertEqual(len(lingering(self.token)), 1)
+        bob.close()
+        self.assertTrue(self.gone(), "closing the new owner's context didn't release the job")
+
+    def test_a_job_that_ignores_sigterm_is_killed_after_the_grace(self):
+        prog = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); " \
+               "time.sleep(60)"
+        # (it has said "up": its handler is in place before the execution ends)
+        self.assertEqual(self.go('do Extension { j <- proc.exec({argv: ["python3", "-c", ' + json.dumps(prog) + ', "'
+                                 + self.token + '"]}); <- cu.head(j.stdout, 1) }'), ["up"])
+        end = time.monotonic() + 10
+        while time.monotonic() < end and subprocess.run(["pgrep", "-f", self.token], capture_output=True).stdout:
+            time.sleep(0.1)
+        self.assertEqual(subprocess.run(["pgrep", "-f", self.token], capture_output=True).stdout, b"")
+        self.assertIn("killed what remained", self.logged())
 
 
 if __name__ == "__main__":

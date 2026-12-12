@@ -116,12 +116,18 @@ A pattern binds each name at most once. No arm matching is the fault `no_match`.
 ## 8. Faults
 
 A runtime failure is a **fault** `{code, message}`, not a value. `attempt(() => e)` (a library function) gives
-`ok(v)` or `err({code, message})`. Codes are normative; messages are informational. Catchable: `type`, `no_field`,
+`ok(v)` or `err({code, message})`. A program raises its own with `fail({code, message?})` (a library function,
+spec/composition.md §7.1): `attempt` gives `err({code, message, origin: "program"})` for it, and the codes the host
+reserves (`denied` and the never-caught ones below) can't be raised (`fail` with one of them is the fault `arg`). Codes are normative; messages are informational. Catchable: `type`, `no_field`,
 `index`, `div_zero`, `overflow`, `no_match`, `arg`, `arity`, `contract`, `context`, `unbound`, `uninitialized`,
 `no_equality`, `rebind`, `unencodable` (spec/values.md), and host failures (`denied`, `not_found`, `failed`, ...). Raised to the
 embedder only (outside any evaluation): `bad_value` (a malformed value encoding, spec/values.md) and `module` (module
 loading, spec/modules.md). Never caught: `cancelled` (the
 embedder stopped the evaluation), `internal` and `bad_core` (interpreter safety).
+
+The standard library also has the namespace `intrinsic` (`names`, `get`, `require`, `signature`): optional, typed,
+pure functions the evaluator provides (digests, regular expressions, globs, line splitting), whose catalogue and
+availability per evaluator are in spec/composition.md §7.2.
 
 ## 9. Termination and limits
 

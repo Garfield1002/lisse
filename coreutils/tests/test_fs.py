@@ -1,5 +1,5 @@
 """cu-fs (coreutils/providers/fs), the real binary, driven from Lisse programs under real policies: canonical paths,
-links never followed, writers that commit on close, the native operations, and the walks (du, find, grep, search)
+symbolic links followed only as decided secondary accesses (spec/composition.md §1.4), writers that commit on close, the native operations, and the walks (du, find, grep, search)
 asking the policy before they touch anything. The provider logs what it opens, lists and creates on its stderr; the
 tests read that log to check that what the policy refuses is never touched.
 
@@ -55,7 +55,8 @@ class FsCase(unittest.TestCase):
             raise RuntimeError("cargo build failed:\n" + r.stderr[-3000:])
 
     def setUp(self):
-        # realpath: the provider refuses a path with a link in it, so the test tree's own path must have none
+        # realpath: a link on the test tree's own path would be followed as a secondary access, which the policy
+        # (written for the real path) would refuse
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="cu-fs-"))
         self.pub, self.priv = os.path.join(self.tmp, "pub"), os.path.join(self.tmp, "priv")
         self.hidden = os.path.join(self.pub, "hidden")
@@ -125,8 +126,9 @@ class Paths(FsCase):
             self.assertEqual(f.code, "denied")              # refused like a deny: no validity oracle
         self.assertUntouched(self.priv)
 
-    def test_links_are_entries_never_followed(self):
-        # the policy allows pub/link and pub/dirlink/secret.txt lexically: the walk refuses to go through them
+    def test_links_lead_only_where_the_policy_allows(self):
+        # (was test_links_are_entries_never_followed, which expected conflict/invalid: links are followed now, and
+        # pub/link and pub/dirlink lead into priv, which the policy refuses as a secondary access)
         self.assertEqual(self.go(f'fs.stat({{of: {self.F("pub/link")}}})')["kind"], "link")
         info = self.go(f'fs.info({{of: {self.F("pub/link")}}})')
         self.assertEqual(info["target"].value, "../priv/secret.txt")
@@ -134,20 +136,23 @@ class Paths(FsCase):
         for src in (f'fs.get({{of: {self.F("pub/link")}}})', f'fs.list({{of: {self.F("pub/dirlink")}}})',
                     f'fs.get({{of: {self.F("pub/dirlink/secret.txt")}}})',
                     f'fs.open({{of: {self.F("pub/dirlink/secret.txt")}}})',
+                    f'fs.stat({{of: {self.F("pub/dirlink/secret.txt")}}})',
                     f'fs.hash({{of: {self.F("pub/link")}, algorithm: "sha256"}})'):
             f = self.fault(src)
-            self.assertIn(f.code, ("conflict", "invalid"), src)
+            self.assertEqual(f.code, "denied", src)
             self.assertIn("link", f.message)
+            self.assertNotIn("secret", f.message.replace("secret.txt", ""))
         self.assertUntouched(self.priv)
 
-    def test_a_folder_swapped_for_a_link_is_never_followed(self):
-        # pub/sub becomes a link to priv between two calls: the same lexical path, refused (no TOCTOU by path)
+    def test_a_folder_swapped_for_a_link_is_decided_again(self):
+        # pub/sub becomes a link to priv between two calls: the same lexical path now leads into priv, a secondary
+        # access the policy refuses (was: conflict, when no link was followed)
         self.assertEqual(self.go(f'fs.get({{of: {self.F("pub/sub/b.txt")}}})'), "beta two\n")
         os.rename(os.path.join(self.pub, "sub"), os.path.join(self.tmp, "sub-moved"))
         os.symlink(self.priv, os.path.join(self.pub, "sub"))
         shutil.copy(os.path.join(self.priv, "secret.txt"), os.path.join(self.priv, "b.txt"))
-        self.assertEqual(self.fault(f'fs.get({{of: {self.F("pub/sub/b.txt")}}})').code, "conflict")
-        self.assertEqual(self.fault(f'fs.list({{of: {self.F("pub/sub")}}})').code, "conflict")
+        self.assertEqual(self.fault(f'fs.get({{of: {self.F("pub/sub/b.txt")}}})').code, "denied")
+        self.assertEqual(self.fault(f'fs.list({{of: {self.F("pub/sub")}}})').code, "denied")
         self.assertUntouched(self.priv)
 
     def test_a_fifo_is_never_opened(self):
@@ -245,10 +250,11 @@ class Writing(FsCase):
         with open(a) as f:
             self.assertEqual(f.read(), "half")
 
-    def test_create_refuses_links_and_folders(self):
-        for rel in ("pub/link", "pub/sub"):
+    def test_create_refuses_folders_and_links_to_refused_places(self):
+        # (pub/link was a conflict when links weren't followed: now its target, in priv, is refused)
+        for rel, code in (("pub/link", "denied"), ("pub/sub", "conflict")):
             f = self.fault(f'fs.create({{of: {self.F(rel)}}})')
-            self.assertEqual(f.code, "conflict")
+            self.assertEqual(f.code, code, rel)
         with open(os.path.join(self.priv, "secret.txt")) as f:
             self.assertEqual(f.read(), "beta secret\n")    # never written through the link
 
@@ -471,6 +477,177 @@ class Cost(FsCase):
         if os.environ.get("CU_FS_TIMES"):
             print("\n" + "\n".join(f"  {k}: {v * 1000:.0f} ms" for k, v in out.items()), file=sys.stderr)
 
+
+
+class Links(FsCase):
+    """Symbolic links followed as secondary accesses (spec/composition.md §1.4, §4.4): the place a link leads to is
+    asked of the host, with the named target and each link followed in `via`, before anything there is touched."""
+
+    def setUp(self):
+        super().setUp()
+        self.audit = []
+        self.rt.audit = self.audit.append
+        self.other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(self.other, "in"))
+        with open(os.path.join(self.other, "o.txt"), "w") as f:
+            f.write("other text\n")
+        with open(os.path.join(self.other, "in", "deep.txt"), "w") as f:
+            f.write("deep\n")
+        # everything is allowed but what is under priv
+        self.open = self.rt.create_context(
+            "agent", f'auth.rules([[auth.under(ref("File", {lit(self.priv)})), auth.deny], [_ => true, auth.allow]])')
+
+    def ln(self, target, rel):
+        os.symlink(target, os.path.join(self.tmp, rel))
+
+    def secondary(self):
+        return [r for r in self.audit if r.get("secondary")]
+
+    def test_reading_through_a_link_to_an_allowed_place(self):
+        self.ln(os.path.join(self.other, "o.txt"), "pub/to-other")
+        self.assertEqual(self.go(f'fs.get({{of: {self.F("pub/to-other")}}})', self.open), "other text\n")
+        s = self.secondary()
+        self.assertEqual(len(s), 1)
+        self.assertEqual((s[0]["action"], s[0]["decision"]), ("content.read", "allow"))
+        self.assertEqual([r.ref for r in s[0]["resources"]], [os.path.join(self.other, "o.txt")])
+        self.assertEqual([r.ref for r in s[0]["via"]], [os.path.join(self.pub, "to-other")] * 2)
+        self.assertIn(os.path.join(self.other, "o.txt"), self.touched())
+
+    def test_a_link_into_a_refused_place_is_denied_and_nothing_there_is_opened(self):
+        f = self.fault(f'fs.get({{of: {self.F("pub/link")}}})', self.open)
+        self.assertEqual(f.code, "denied")
+        self.assertIn("link", f.message)
+        s = self.secondary()
+        self.assertEqual(s[-1]["decision"], "deny")
+        self.assertEqual([r.ref for r in s[-1]["resources"]], [os.path.join(self.priv, "secret.txt")])
+        self.assertEqual([r.ref for r in s[-1]["via"]], [os.path.join(self.pub, "link")] * 2)
+        # a missing file there is refused alike: no oracle for what exists in priv
+        self.ln("../priv/nothing-here", "pub/nolink")
+        self.assertEqual(self.fault(f'fs.get({{of: {self.F("pub/nolink")}}})', self.open).code, "denied")
+        self.assertUntouched(self.priv)
+
+    def test_a_link_to_a_link(self):
+        self.ln("to-other", "pub/hop1")
+        self.ln(os.path.join(self.other, "o.txt"), "pub/to-other")
+        self.assertEqual(self.go(f'fs.get({{of: {self.F("pub/hop1")}}})', self.open), "other text\n")
+        s = self.secondary()
+        self.assertEqual([r.ref for r in s[-1]["via"]],
+                         [os.path.join(self.pub, p) for p in ("hop1", "hop1", "to-other")])
+        # a link to a link into priv: refused at the hop that leads there
+        self.ln("link", "pub/hop2")
+        self.assertEqual(self.fault(f'fs.get({{of: {self.F("pub/hop2")}}})', self.open).code, "denied")
+        self.assertUntouched(self.priv)
+
+    def test_a_loop_is_a_limit_fault(self):
+        self.ln("loop-b", "pub/loop-a")
+        self.ln("loop-a", "pub/loop-b")
+        f = self.fault(f'fs.get({{of: {self.F("pub/loop-a")}}})', self.open)
+        self.assertEqual(f.code, "limit")
+        self.ln("self", "pub/self")
+        self.assertEqual(self.fault(f'fs.list({{of: {self.F("pub/self")}}})', self.open).code, "limit")
+        self.assertEqual(self.go(f'fs.stat({{of: {self.F("pub/loop-a")}}})', self.open)["kind"], "link")
+
+    def test_a_relative_link(self):
+        self.ln("../other/./in/../o.txt", "pub/rel")
+        self.assertEqual(self.go(f'fs.get({{of: {self.F("pub/rel")}}})', self.open), "other text\n")
+        self.assertEqual([r.ref for r in self.secondary()[-1]["resources"]], [os.path.join(self.other, "o.txt")])
+
+    def test_a_link_as_a_folder_on_the_way(self):
+        self.ln("../other", "pub/od")
+        self.assertEqual(self.go(f'fs.get({{of: {self.F("pub/od/in/deep.txt")}}})', self.open), "deep\n")
+        s = self.secondary()[-1]
+        self.assertEqual([r.ref for r in s["resources"]], [os.path.join(self.other, "in", "deep.txt")])
+        self.assertEqual([r.ref for r in s["via"]], [os.path.join(self.pub, "od", "in", "deep.txt"),
+                                                      os.path.join(self.pub, "od")])
+        # listing through it names the entries where they are; a walk lists a link as an entry, never followed
+        names = self.go(f'fs.list({{of: {self.F("pub/od")}}})', self.open)
+        self.assertEqual([(e["ref"].ref, e["kind"]) for e in names],
+                         [(os.path.join(self.other, "in"), "dir"), (os.path.join(self.other, "o.txt"), "file")])
+        found = self.go(f'fs.find({{of: {self.F("pub")}, name: "*", max_depth: 1}})', self.open)
+        self.assertIn((os.path.join(self.pub, "od"), "link"), [(i["ref"].ref, i["kind"]) for i in found["items"]])
+        self.assertNotIn(os.path.join(self.other, "in"), self.touched(("list",))[-1:])
+        # through dirlink, into priv: denied, even for an entry operation (the link is on the way)
+        self.assertEqual(self.fault(f'fs.stat({{of: {self.F("pub/dirlink/secret.txt")}}})', self.open).code,
+                         "denied")
+        self.assertUntouched(self.priv)
+
+    def test_entry_operations_act_on_the_link_itself(self):
+        self.ln(os.path.join(self.other, "o.txt"), "pub/to-other")
+        p = os.path.join(self.pub, "to-other")
+        self.assertEqual(self.go(f'fs.stat({{of: {self.F("pub/to-other")}}})', self.open)["kind"], "link")
+        self.assertEqual(self.go(f'fs.readlink({{of: {self.F("pub/to-other")}}})', self.open),
+                         os.path.join(self.other, "o.txt"))
+        self.assertEqual(self.fault(f'fs.chmod({{of: {self.F("pub/to-other")}, mode: 511}})', self.open).code,
+                         "conflict")
+        self.go(f'fs.rename({{of: {self.F("pub/to-other")}, to: {self.F("pub/to-other2")}}})', self.open)
+        self.go(f'fs.remove({{of: {self.F("pub/to-other2")}}})', self.open)
+        self.assertFalse(os.path.lexists(p + "2"))
+        self.assertTrue(os.path.exists(os.path.join(self.other, "o.txt")))
+        self.assertEqual(self.secondary(), [])                       # nothing was followed
+
+    def test_writing_through_a_link(self):
+        self.ln(os.path.join(self.other, "o.txt"), "pub/to-other")
+        self.go(f'do Extension {{ w <- fs.create({{of: {self.F("pub/to-other")}}}); _ <- w.write("new"); '
+                f'<- w.close() }}', self.open)
+        with open(os.path.join(self.other, "o.txt")) as f:
+            self.assertEqual(f.read(), "new")
+        self.assertTrue(os.path.islink(os.path.join(self.pub, "to-other")))
+        self.assertEqual(self.secondary()[-1]["action"], "content.write")
+        # mkdir_in through a link to a folder: made where the link leads
+        self.ln("../other", "pub/od")
+        self.go(f'do Extension {{ t <- interfaces.resolve("cu.tree:Creatable", {self.F("pub/od")}); '
+                f'<- t.mkdir({{name: "made"}}) }}', self.open)
+        self.assertTrue(os.path.isdir(os.path.join(self.other, "made")))
+
+    def test_a_link_swapped_in_after_the_check_is_never_followed(self):
+        # grep of other/in through pub/od: the link is followed (asked), then while the policy is asked tree.read on
+        # other/in, the test swaps other/in for a link into priv. The walk that follows the decisions opens each
+        # component with O_NOFOLLOW: it meets a link where a folder was decided, a conflict; priv is never touched
+        self.ln("../other", "pub/od")
+        priv, inner = self.priv, os.path.join(self.other, "in")
+        swapped = []
+
+        def swap():
+            os.rename(inner, os.path.join(self.tmp, "in-moved"))
+            os.symlink(priv, inner)
+            shutil.copy(os.path.join(priv, "secret.txt"), os.path.join(priv, "deep.txt"))
+            swapped.append(True)
+
+        def policy(r):
+            refs = [x.ref for x in r["resources"]]
+            if any(x == priv or x.startswith(priv + "/") for x in refs):
+                return "deny"
+            if r["action"] == "tree.read" and refs == [inner] and not r.get("secondary") and not swapped:
+                swap()
+            return "allow"
+
+        ctx = self.rt.create_context("agent", policy)
+        f = self.fault(f'fs.grep({{of: {self.F("pub/od/in")}, text: "beta"}})', ctx)
+        self.assertEqual(swapped, [True])
+        self.assertEqual(f.code, "conflict")
+        self.assertIn("symbolic link", f.message)
+        self.assertUntouched(self.priv)
+
+    def test_a_link_swapped_in_while_links_are_followed_is_asked_about(self):
+        # the swap happens while the policy is asked about the place pub/od leads to: resolution goes on from the
+        # new state, so the new link is one more hop, asked like any (here: into priv, refused)
+        self.ln("../other", "pub/od")
+        priv, deep = self.priv, os.path.join(self.other, "in", "deep.txt")
+        swapped = []
+
+        def policy(r):
+            refs = [x.ref for x in r["resources"]]
+            if r.get("secondary") and refs == [deep] and not swapped:
+                os.rename(os.path.join(self.other, "in"), os.path.join(self.tmp, "in-moved"))
+                os.symlink(priv, os.path.join(self.other, "in"))
+                shutil.copy(os.path.join(priv, "secret.txt"), os.path.join(priv, "deep.txt"))
+                swapped.append(True)
+            return "deny" if any(x == priv or x.startswith(priv + "/") for x in refs) else "allow"
+
+        ctx = self.rt.create_context("agent", policy)
+        self.assertEqual(self.fault(f'fs.get({{of: {self.F("pub/od/in/deep.txt")}}})', ctx).code, "denied")
+        self.assertEqual(swapped, [True])
+        self.assertUntouched(self.priv)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,16 @@
 //! cu-fs: the file system as Lisse resources (coreutils/PLAN.md). Resource type `File`: an absolute path,
-//! canonicalized lexically (no `..`, no I/O), and never followed through a symbolic link: every path is opened one
-//! component at a time with O_NOFOLLOW from the root (`walk`), so what an operation touches is exactly the path the
-//! policy decided on, whatever is swapped in meanwhile. A link is an entry of its own (stat, readlink, remove,
-//! rename act on it); reading, writing or listing through one is refused (fault `conflict`).
+//! canonicalized lexically (no `..`, no I/O). A symbolic link is an indirection (spec/composition.md §1.4) the
+//! provider follows itself, as a secondary access: when a path meets a link (an intermediate component, or the last
+//! one for operations on content or children: get, open, open_at, create, list, hash, head, tail, du, find, grep,
+//! mkdir_in's folder), it reads the link, computes the new path lexically (a relative target against the link's
+//! folder, `..` dropping the part before it), and asks the host `allows(<the operation's action>, File(new path),
+//! via: [the named target, each link followed in order])` before touching anything there; refused: fault `denied`
+//! (saying a link led outside what is allowed, nothing about the target). More than 40 links: fault `limit`.
+//! Operations on an entry itself (stat, info, readlink, remove, rename, chmod, ln, mkdir) act on a last component
+//! that is a link, never its target. The path so decided is then opened one component at a time with O_NOFOLLOW
+//! from the root (`walk`), so what an operation touches is exactly a path the policy decided on: a link swapped in
+//! after the check is refused (fault `conflict`), never followed unchecked. Walks that reveal children (list, du,
+//! find, grep, search) list a link as an entry of its own (kind "link"), never followed.
 //!
 //! Usage: `cu-fs [ROOT...]`: the roots `fs.search` (std.search:Searchable, a domain operation) looks under.
 //! Every file whose content it opens, every folder it lists and every file it creates is logged on stderr ("open
@@ -11,7 +19,7 @@
 //! Linux only: it reaches entries through `/proc/self/fd/N/NAME` (the std library has no openat), and the O_*
 //! flags below are Linux's.
 
-use lisse_provider::{Ctx, Effect, EffectError, Item, Json, Out, Provider, Sink};
+use lisse_provider::{Authority, Ctx, Effect, EffectError, Item, Json, Out, Provider, Ref, ResourceType, Sink};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -47,6 +55,7 @@ const SEARCH_MAX: usize = 200; // results fs.search gives at most
 const SNIFF: usize = 8000; // bytes looked at for a NUL: a file with one is binary (grep and search skip it)
 const LINE_MAX: usize = 64 << 10; // bytes of a line grep looks at (the rest of a longer line is read, not kept)
 const SEARCH_SCAN: u64 = 8 << 20; // bytes of a file fs.search reads for the query at most
+const LINKS_MAX: usize = 40; // symbolic links one path follows at most (more: fault limit, as ELOOP)
 
 // ------------------------------------------------------------------------------------------------------- paths
 
@@ -66,6 +75,16 @@ fn canon(id: &str) -> Option<String> {
         }
     }
     Some(format!("/{}", parts.join("/")))
+}
+
+/// The folder holding canonical `path` (None for `/`).
+fn file_parent(path: &str) -> Option<String> {
+    let i = path.rfind('/')?;
+    match (path, i) {
+        ("/", _) => None,
+        (_, 0) => Some("/".into()),
+        _ => Some(path[..i].to_string()),
+    }
 }
 
 fn err(code: &str, msg: &str) -> EffectError {
@@ -114,23 +133,111 @@ fn root() -> Result<Dir, EffectError> {
     Ok(Dir { f, path: "/".into() })
 }
 
+/// Why folder `comp` of `d` couldn't be opened (O_NOFOLLOW|O_DIRECTORY on a link is ELOOP or ENOTDIR: say which).
+fn open_err(path: &str, d: &Dir, comp: &str, e: &io::Error) -> EffectError {
+    let here = d.child(comp);
+    match fs::symlink_metadata(d.at(comp)) {
+        Ok(m) if m.file_type().is_symlink() => {
+            err("conflict", &format!("{path}: {here} is a symbolic link: not followed"))
+        }
+        Ok(_) if e.raw_os_error() == Some(20) => err("invalid", &format!("{path}: {here} is not a folder")),
+        _ => os_err(&here, e),
+    }
+}
+
 /// Open canonical folder `path`, one component at a time, never following a link (a link on the way: conflict).
 fn walk(path: &str) -> Result<Dir, EffectError> {
     let mut d = root()?;
     for comp in path.split('/').filter(|c| !c.is_empty()) {
-        d = d.open(comp).map_err(|e| {
-            let here = d.child(comp);
-            // O_NOFOLLOW|O_DIRECTORY on a link is ELOOP or ENOTDIR: say which it is
-            match fs::symlink_metadata(d.at(comp)) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    err("conflict", &format!("{path}: {here} is a symbolic link: not followed"))
-                }
-                Ok(_) if e.raw_os_error() == Some(20) => err("invalid", &format!("{path}: {here} is not a folder")),
-                _ => os_err(&here, &e),
-            }
-        })?;
+        d = d.open(comp).map_err(|e| open_err(path, &d, comp, &e))?;
     }
     Ok(d)
+}
+
+/// Whether an operation follows a link that is its path's last component (it acts on what the path names: content,
+/// children) or acts on that entry itself (stat, readlink, remove, rename...). Links on the way are always followed.
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    Follow,
+    Entry,
+}
+
+/// `target` (a link's content) read from folder `base` (canonical), then the components `rest`, as a canonical path,
+/// lexically: a relative target starts at `base`, `.` and empty parts are dropped, `..` drops the part before it
+/// (never above `/`). None: too long to be a File id.
+fn lexical(base: &str, target: &str, rest: &[&str]) -> Option<String> {
+    let mut parts: Vec<&str> =
+        if target.starts_with('/') { vec![] } else { base.split('/').filter(|c| !c.is_empty()).collect() };
+    for c in target.split('/').chain(rest.iter().copied()) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    canon(&format!("/{}", parts.join("/")))
+}
+
+/// The path an operation on `named` (canonical) acts on, the symbolic links on it followed (spec/composition.md
+/// §1.4): each link met (on the way, or last with `Last::Follow`) is read, the path rewritten lexically, and the
+/// host asked `allows(action, File(new path), via: [named, each link followed so far])` before anything there is
+/// touched (refused: `denied`, saying nothing of the target). Each hop is asked, not only the last, so a link into
+/// a refused place is never walked into (a `not_found` there would tell what exists). A missing entry ends the
+/// resolution (the operation says not_found, or creates it). The path given is then opened by the operation with
+/// O_NOFOLLOW at every step: a link swapped in after the check is a `conflict`, never followed unchecked.
+fn resolve(ctx: &Ctx, action: &str, named: &str, last: Last) -> Result<String, EffectError> {
+    let mut path = named.to_string();
+    let mut via = vec![Ref::str("File", named)];
+    'hop: loop {
+        let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        let mut d = root()?;
+        for (i, comp) in comps.iter().enumerate() {
+            let is_last = i + 1 == comps.len();
+            if !is_last {
+                match d.open(comp) {
+                    Ok(next) => {
+                        d = next;
+                        continue;
+                    }
+                    Err(e) => match fs::symlink_metadata(d.at(comp)) {
+                        Ok(m) if m.file_type().is_symlink() => {}
+                        _ => return Err(open_err(&path, &d, comp, &e)),
+                    },
+                }
+            } else if last == Last::Entry {
+                break;
+            } else {
+                match fs::symlink_metadata(d.at(comp)) {
+                    Ok(m) if m.file_type().is_symlink() => {}
+                    Ok(_) => break,
+                    Err(e) if e.raw_os_error() == Some(2) => break,
+                    Err(e) => return Err(os_err(&d.child(comp), &e)),
+                }
+            }
+            // a link: follow it, asking first
+            let link = d.child(comp);
+            if via.len() > LINKS_MAX {
+                return Err(err("limit", &format!("{named}: more than {LINKS_MAX} symbolic links on its way (a loop?)")));
+            }
+            let target = match fs::read_link(d.at(comp)).map(|t| t.into_os_string().into_string()) {
+                Ok(Ok(t)) => t,
+                Ok(Err(_)) => return Err(err("unrepresentable", &format!("{link}: a link to a name that isn't UTF-8"))),
+                Err(e) => return Err(os_err(&link, &e)),
+            };
+            let next = lexical(&d.path, &target, &comps[i + 1..])
+                .ok_or_else(|| err("invalid", &format!("{named}: a symbolic link on it leads to a path too long")))?;
+            via.push(Ref::str("File", &link));
+            if !ctx.allows_ref(action, &Ref::str("File", &next), &via, &Authority::Caller) {
+                return Err(err("denied", &format!("{named}: a symbolic link on it leads outside what is allowed \
+                                                   ({action})")));
+            }
+            path = next;
+            continue 'hop;
+        }
+        return Ok(path);
+    }
 }
 
 /// (the folder holding canonical `path`, opened, and its last part). `/` has none.
@@ -561,13 +668,17 @@ fn main() {
         .map(|r| canon(&r).unwrap_or_else(|| panic!("{r}: a root is an absolute path, without ..")))
         .collect();
     let mut p = Provider::new("org.lisse.coreutils.fs", "fs", "0.1");
-    p.resource_type("File", Some(canon));
+    // the parent of a path is its folder (pure, lexical: spec/composition.md §1.3), so `auth.under(ref("File",
+    // "/x"))` decides everything under /x, a link's target included
+    p.resource(ResourceType::new("File")
+        .canonicalize(|id: &Json| canon(id.as_str().ok()?).map(Json::Str))
+        .parent(|id: &Json| file_parent(id.as_str().ok()?).map(|d| Ref::str("File", &d))));
 
     p.effect(
         Effect::new("stat", "{of: Ref<File>}", "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}")
             .action("entry.read").target("of").doc("What the entry is (cu.entry:Stat; a link is a link, never followed)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
             let m = lstat_path(&path)?;
             let k = kind(m.file_type());
             let size = match k {
@@ -589,8 +700,8 @@ fn main() {
         Effect::new("info", "{of: Ref<File>}",
                     "{kind: Str, size: Int, modified: Num, mode: Int, links: Int, inode: Int, target: Option<Str>}")
             .action("entry.read").target("of").doc("An entry's lstat, with a link's target as written."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
             let m = lstat_path(&path)?;
             let target = if m.file_type().is_symlink() {
                 let (d, name) = parent(&path)?;
@@ -616,9 +727,10 @@ fn main() {
 
     p.effect(
         Effect::new("list", "{of: Ref<File>}", "List<{ref: Ref<File>, name: Str, kind: Str}>")
-            .action("tree.read").target("of").doc("A folder's entries, in name order (cu.tree:Listable; links as links)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+            .action("tree.read").target("of").doc("A folder's entries, in name order (cu.tree:Listable; links as links). Through a link, the \
+                  entries are named where they are."),
+        |ctx, a| {
+            let path = resolve(ctx, "tree.read", &file_arg(a, "of")?, Last::Follow)?;
             let d = walk(&path)?;
             let out = entries(&d)?.into_iter().map(|(n, k)| {
                 Json::obj(&[("ref", Json::reference("File", &d.child(&n))), ("name", Json::str(&n)),
@@ -631,8 +743,8 @@ fn main() {
     p.effect(
         Effect::new("get", "{of: Ref<File>}", "Str").action("content.read").target("of")
             .doc("A regular file's content as text (std.content:Readable; UTF-8, at most 16 MiB)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let f = open_file(&path)?;
             let mut data = vec![];
             f.take(TEXT_MAX + 1).read_to_end(&mut data).map_err(|e| os_err(&path, &e))?;
@@ -646,8 +758,8 @@ fn main() {
     p.effect(
         Effect::new("open", "{of: Ref<File>}", "Any").action("content.read").target("of")
             .doc("A regular file's bytes, as a stream of Bytes chunks read on demand (cu.content:Openable)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let f = open_file(&path)?;
             Ok(Out::Reader(Box::new(Chunks { f, path })))
         },
@@ -656,8 +768,8 @@ fn main() {
     p.effect(
         Effect::new("open_at", "{of: Ref<File>, offset: Int}", "Any").action("content.read").target("of")
             .doc("A regular file's bytes from offset (std.stream:Seekable); past the end, a stream that ends at once."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let off = a.get("offset")?.as_i64()?;
             if off < 0 {
                 return Err(err("arg", "offset is not negative"));
@@ -671,15 +783,16 @@ fn main() {
     p.effect(
         Effect::new("create", "{of: Ref<File>}", "Any").action("content.write").target("of")
             .doc("Replace a file's content (or create it) from a stream of Bytes or Str (cu.content:Writable): \
-                  written aside, renamed in place when the stream is closed. A folder or a link there is a conflict."),
-        |_, a| Ok(Out::Writer(Box::new(create(&file_arg(a, "of")?)?))),
+                  written aside, renamed in place when the stream is closed. Through a link, its target is \
+                  written (asked first); a folder there is a conflict."),
+        |ctx, a| Ok(Out::Writer(Box::new(create(&resolve(ctx, "content.write", &file_arg(a, "of")?, Last::Follow)?)?))),
     );
 
     p.effect(
         Effect::new("remove", "{of: Ref<File>}", "Null").action("entry.remove").target("of")
             .doc("Remove a file, a link (itself, never its target) or an empty folder (cu.entry:Removable)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.remove", &file_arg(a, "of")?, Last::Entry)?;
             let (d, name) = parent(&path)?;
             let m = lstat(&d, &name, &path)?;
             let r = if m.file_type().is_dir() { fs::remove_dir(d.at(&name)) } else { fs::remove_file(d.at(&name)) };
@@ -695,8 +808,9 @@ fn main() {
     p.effect(
         Effect::new("rename", "{of: Ref<File>, to: Ref<File>}", "Null").action("entry.rename").target("of").target("to")
             .doc("Rename an entry (a link itself), on one file system, never replacing what is at `to`."),
-        |_, a| {
-            let (from, to) = (file_arg(a, "of")?, file_arg(a, "to")?);
+        |ctx, a| {
+            let from = resolve(ctx, "entry.rename", &file_arg(a, "of")?, Last::Entry)?;
+            let to = resolve(ctx, "entry.rename", &file_arg(a, "to")?, Last::Entry)?;
             if to == from || to.starts_with(&format!("{from}/")) {
                 return Err(err("invalid", &format!("{to}: is {from} or inside it")));
             }
@@ -715,8 +829,8 @@ fn main() {
     p.effect(
         Effect::new("mkdir", "{of: Ref<File>}", "Null").action("entry.create").target("of")
             .doc("Make a folder (its parent must exist)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.create", &file_arg(a, "of")?, Last::Entry)?;
             let (d, name) = parent(&path)?;
             fs::create_dir(d.at(&name)).map_err(|e| match e.raw_os_error() {
                 Some(17) => err("exists", &format!("{path}: already exists")),
@@ -746,7 +860,9 @@ fn main() {
             if !ctx.allows("entry.create", "File", &path) {
                 return Err(err("denied", &format!("{path}: entry.create is not allowed")));
             }
-            let (d, name) = parent(&path)?;
+            // a link on the way (the folder itself, or above it) is followed as mkdir would follow it
+            let real = resolve(ctx, "entry.create", &path, Last::Entry)?;
+            let (d, name) = parent(&real)?;
             fs::create_dir(d.at(&name)).map_err(|e| match e.raw_os_error() {
                 Some(17) => err("exists", &format!("{path}: already exists")),
                 _ => os_err(&path, &e),
@@ -758,8 +874,8 @@ fn main() {
     p.effect(
         Effect::new("chmod", "{of: Ref<File>, mode: Int}", "Null").action("entry.write").target("of")
             .doc("Set a file's or folder's permission bits (0 to 0o1777: never setuid/setgid; a link: refused)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.write", &file_arg(a, "of")?, Last::Entry)?;
             let mode = a.get("mode")?.as_i64()?;
             if !(0..=0o1777).contains(&mode) {
                 return Err(err("arg", "mode is 0 to 0o1777 (setuid and setgid are refused)"));
@@ -781,8 +897,8 @@ fn main() {
     p.effect(
         Effect::new("ln", "{of: Ref<File>, target: Str}", "Null").action("entry.create").target("of")
             .doc("Make a symbolic link at `of` holding `target` as written (never replacing what is there)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.create", &file_arg(a, "of")?, Last::Entry)?;
             let target = a.get("target")?.as_str()?;
             if target.is_empty() || target.len() > 4096 || target.contains('\0') {
                 return Err(err("arg", "a link target is 1 to 4096 bytes, no NUL"));
@@ -799,8 +915,8 @@ fn main() {
     p.effect(
         Effect::new("readlink", "{of: Ref<File>}", "Str").action("entry.read").target("of")
             .doc("A link's target, as written."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
             let (d, name) = parent(&path)?;
             let t = fs::read_link(d.at(&name)).map_err(|e| match e.raw_os_error() {
                 Some(22) => err("invalid", &format!("{path}: not a symbolic link")),
@@ -814,8 +930,8 @@ fn main() {
     p.effect(
         Effect::new("hash", "{of: Ref<File>, algorithm: Str}", "Str").action("content.read").target("of")
             .doc("A regular file's digest, lowercase hex (algorithm: \"sha256\")."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             if a.get("algorithm")?.as_str()? != "sha256" {
                 return Err(err("arg", "algorithm: only \"sha256\""));
             }
@@ -837,8 +953,8 @@ fn main() {
     p.effect(
         Effect::new("head", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").target("of")
             .doc("A text file's first lines (10 by default; UTF-8; at most 16 MiB of them)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let n = a.opt("lines").map(|n| n.as_i64()).transpose()?.unwrap_or(10).max(0) as usize;
             let f = open_file(&path)?;
             let mut r = BufReader::new(f.take(TEXT_MAX + 1));
@@ -858,8 +974,8 @@ fn main() {
     p.effect(
         Effect::new("tail", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").target("of")
             .doc("A text file's last lines (10 by default), read backwards from its end (UTF-8; at most 16 MiB of them)."),
-        |_, a| {
-            let path = file_arg(a, "of")?;
+        |ctx, a| {
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let n = a.opt("lines").map(|n| n.as_i64()).transpose()?.unwrap_or(10).max(0) as u64;
             let mut f = open_file(&path)?;
             let size = f.metadata().map_err(|e| os_err(&path, &e))?.len();
@@ -903,8 +1019,8 @@ fn main() {
                   listed only if the context allows tree.read on it, an entry counted only if it allows entry.read; the \
                   others are in skipped."),
         |ctx, a| {
-            let path = file_arg(a, "of")?;
             let ctx: &Ctx = ctx;
+            let path = resolve(ctx, "tree.read", &file_arg(a, "of")?, Last::Follow)?;
             let (mut bytes, mut files, mut dirs, mut skipped) = (0u64, 0u64, 0u64, vec![]);
             let w = walk_tree(ctx, &path, usize::MAX, Some("entry.read"), &mut |d, name, p, k, allowed| {
                 if !allowed {
@@ -935,7 +1051,7 @@ fn main() {
                   levels down (1: the folder's own entries; by default, all). A folder below is listed only if the context allows \
                   tree.read on it (else in skipped)."),
         |ctx, a| {
-            let path = file_arg(a, "of")?;
+            let path = resolve(ctx, "tree.read", &file_arg(a, "of")?, Last::Follow)?;
             let pat = a.get("name")?.as_str()?.to_string();
             let depth = a.opt("max_depth").map(|n| n.as_i64()).transpose()?.map(|n| n.max(0) as usize)
                 .unwrap_or(usize::MAX);
@@ -966,7 +1082,7 @@ fn main() {
                   shown as UTF-8 (odd bytes replaced), at most 500 characters; only a line's first 64 KiB is searched \
                   (said in skipped)."),
         |ctx, a| {
-            let path = file_arg(a, "of")?;
+            let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
             let needle = a.get("text")?.as_str()?.to_string();
             if needle.is_empty() {
                 return Err(err("arg", "text is not empty"));
@@ -1120,6 +1236,23 @@ mod tests {
             assert_eq!(canon(bad), None, "{bad:?}");
         }
         assert_eq!(canon(&format!("/{}", "x".repeat(256))), None);
+    }
+
+    #[test]
+    fn parents() {
+        assert_eq!(file_parent("/a/b").as_deref(), Some("/a"));
+        assert_eq!(file_parent("/a").as_deref(), Some("/"));
+        assert_eq!(file_parent("/"), None);
+    }
+
+    #[test]
+    fn link_targets_are_joined_lexically() {
+        assert_eq!(lexical("/a/b", "c", &["d"]).as_deref(), Some("/a/b/c/d"));
+        assert_eq!(lexical("/a/b", "../c", &[]).as_deref(), Some("/a/c"));
+        assert_eq!(lexical("/a/b", "/x/./y/", &["z"]).as_deref(), Some("/x/y/z"));
+        assert_eq!(lexical("/a", "../../..", &["e"]).as_deref(), Some("/e")); // never above /
+        assert_eq!(lexical("/", ".", &[]).as_deref(), Some("/"));
+        assert_eq!(lexical("/a", &"x/".repeat(3000), &[]), None);
     }
 
     #[test]

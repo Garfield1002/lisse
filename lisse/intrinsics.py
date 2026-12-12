@@ -1,0 +1,638 @@
+"""Intrinsics (spec/composition.md §7.2): optional, typed, pure functions this executor provides, in the standard
+namespace `intrinsic` (names, get, require, signature). Each is a native wrapped by a contract of its declared Fn
+type, so it is checked at each call. js/lisse/intrinsics.js is the same catalogue, and the same regular expression
+engine (a Pike VM: linear time, leftmost-first, captures as a backtracking engine gives them).
+"""
+
+import hashlib
+import zlib
+
+from .values import Fault, Tagged, NONE, Native, describe, quote
+from .extension import Bytes
+from . import types as T
+from .stdlib import LIB
+
+
+# --------------------------------------------------------------------------------------------------------- digests
+
+class Digest:
+    """A digest state: opaque and immutable (update gives a new one). No equality, not encodable."""
+    KIND = "digest"
+    DESCRIBE = "Digest"
+    __slots__ = ("algorithm", "state")
+
+    def __init__(self, algorithm, state):
+        self.algorithm, self.state = algorithm, state      # a hashlib object (never updated in place) or a crc32
+
+    def __repr__(self):
+        return f"<digest {self.algorithm}>"
+
+
+ALGORITHMS = ("crc32", "sha1", "sha256")
+
+
+def _alg(name, what):
+    if type(name) is not str:
+        raise Fault("type", f"{what}: the algorithm is a Str, got {describe(name)}")
+    if name not in ALGORITHMS:
+        raise Fault("arg", f"{what}: unknown algorithm {quote(name)} (crc32, sha1, sha256)")
+    return name
+
+
+def _new(algorithm):
+    _alg(algorithm, "digest.new")
+    return Digest(algorithm, 0 if algorithm == "crc32" else hashlib.new(algorithm))
+
+
+def _update(d, data):
+    if d.algorithm == "crc32":
+        return Digest("crc32", zlib.crc32(data.data, d.state))
+    h = d.state.copy()
+    h.update(data.data)
+    return Digest(d.algorithm, h)
+
+
+def _hex(d):
+    return format(d.state, "08x") if d.algorithm == "crc32" else d.state.copy().hexdigest()
+
+
+def _digest_bytes(algorithm, data):
+    return _hex(_update(_new(algorithm), data))
+
+
+# ------------------------------------------------------------------------------------------- regular expressions
+# The dialect (the same in js/lisse/intrinsics.js): literals; `.` (any code point but "\n"); classes [...] with
+# ranges, negation [^...], a leading `]` literal, `-` literal first or last; \d \w \s \D \W \S (ASCII); escapes
+# \n \t \r \f \v and \ before any character that is not an ASCII letter or digit; ^ $ (start and end of the text);
+# groups (...) and (?:...); alternation; * + ? {m} {m,} {m,n} (m, n <= 1000) and their lazy forms (a trailing ?).
+# Anything else is a syntax error: regex.valid's err(message), the fault arg for test and find.
+
+MAX_REPEAT = 1000
+MAX_PROGRAM = 50000         # instructions
+MAX_NEST = 100              # group nesting
+MAX_CP = 0x10FFFF
+
+_D = [(48, 57)]
+_W = [(48, 57), (65, 90), (95, 95), (97, 122)]
+_S = [(9, 13), (32, 32)]
+
+
+def _complement(rs):
+    out, lo = [], 0
+    for a, b in rs:
+        if a > lo:
+            out.append((lo, a - 1))
+        lo = b + 1
+    if lo <= MAX_CP:
+        out.append((lo, MAX_CP))
+    return out
+
+
+def _normal(rs):
+    out = []
+    for a, b in sorted(rs):
+        if out and a <= out[-1][1] + 1:
+            if b > out[-1][1]:
+                out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+_CLASSES = {"d": _D, "w": _W, "s": _S, "D": _complement(_D), "W": _complement(_W), "S": _complement(_S)}
+_SIMPLE = {"n": 10, "t": 9, "r": 13, "f": 12, "v": 11}
+
+
+class RegexError(Exception):
+    def __init__(self, message, pos=None):
+        super().__init__(message)
+        self.text = message if pos is None else f"{message} at {pos}"
+
+
+def _ascii_alnum(c):
+    return "0" <= c <= "9" or "a" <= c <= "z" or "A" <= c <= "Z"
+
+
+class _Parser:
+    def __init__(self, src):
+        self.s, self.i, self.n, self.groups = src, 0, len(src), 0
+
+    def peek(self):
+        return self.s[self.i] if self.i < self.n else None
+
+    def alt(self, depth):
+        branches = [self.cat(depth)]
+        while self.peek() == "|":
+            self.i += 1
+            branches.append(self.cat(depth))
+        return branches[0] if len(branches) == 1 else ("alt", branches)
+
+    def cat(self, depth):
+        items = []
+        while self.i < self.n and self.s[self.i] not in "|)":
+            items.append(self.quant(self.atom(depth)))
+        return items[0] if len(items) == 1 else ("cat", items)
+
+    def atom(self, depth):
+        c, at = self.s[self.i], self.i
+        if c == "(":
+            if depth >= MAX_NEST:
+                raise RegexError("groups nested too deeply", at)
+            self.i += 1
+            idx = None
+            if self.peek() == "?":
+                if self.s[self.i + 1:self.i + 2] != ":":
+                    raise RegexError("unknown group syntax", at)
+                self.i += 2
+            else:
+                self.groups += 1
+                idx = self.groups
+            inner = self.alt(depth + 1)
+            if self.peek() != ")":
+                raise RegexError("missing )", at)
+            self.i += 1
+            return ("group", idx, inner)
+        if c in "*+?{":
+            raise RegexError("nothing to repeat", at)
+        if c == "[":
+            return self.cls()
+        self.i += 1
+        if c == ".":
+            return ("set", [(10, 10)], True)
+        if c == "^":
+            return ("bol",)
+        if c == "$":
+            return ("eol",)
+        if c == "\\":
+            self.i -= 1
+            kind, v = self.escape()
+            return ("set", v, False) if kind == "set" else ("set", [(v, v)], False)
+        return ("set", [(ord(c), ord(c))], False)
+
+    def escape(self):
+        """At a backslash: ("set", ranges) or ("one", code point)."""
+        at = self.i
+        if at + 1 >= self.n:
+            raise RegexError("trailing \\", at)
+        e = self.s[at + 1]
+        self.i += 2
+        if e in _CLASSES:
+            return "set", _CLASSES[e]
+        if e in _SIMPLE:
+            return "one", _SIMPLE[e]
+        if _ascii_alnum(e):
+            raise RegexError("unknown escape \\" + e, at)
+        return "one", ord(e)
+
+    def number(self):
+        v, j = 0, self.i
+        while self.i < self.n and "0" <= self.s[self.i] <= "9":
+            v = min(v * 10 + ord(self.s[self.i]) - 48, 100000)
+            self.i += 1
+        return v if self.i > j else None
+
+    def quant(self, atom):
+        c, at = self.peek(), self.i
+        if c is None or c not in "*+?{":
+            return atom
+        if atom[0] in ("bol", "eol"):
+            raise RegexError("nothing to repeat", at)
+        self.i += 1
+        if c == "*":
+            lo, hi = 0, None
+        elif c == "+":
+            lo, hi = 1, None
+        elif c == "?":
+            lo, hi = 0, 1
+        else:
+            lo = self.number()
+            if lo is None:
+                raise RegexError("bad repetition", at)
+            hi = lo
+            if self.peek() == ",":
+                self.i += 1
+                hi = self.number()
+            if self.peek() != "}":
+                raise RegexError("bad repetition", at)
+            self.i += 1
+            if lo > MAX_REPEAT or (hi is not None and hi > MAX_REPEAT):
+                raise RegexError(f"repetition count above {MAX_REPEAT}", at)
+            if hi is not None and hi < lo:
+                raise RegexError("bad repetition", at)
+        greedy = True
+        if self.peek() == "?":
+            self.i += 1
+            greedy = False
+        if self.i < self.n and self.s[self.i] in "*+?{":
+            raise RegexError("multiple repeat", self.i)
+        return ("rep", atom, lo, hi, greedy)
+
+    def cls(self):
+        at = self.i
+        self.i += 1
+        neg = False
+        if self.peek() == "^":
+            neg = True
+            self.i += 1
+        ranges, first = [], True
+        while True:
+            if self.i >= self.n:
+                raise RegexError("missing ]", at)
+            if self.s[self.i] == "]" and not first:
+                self.i += 1
+                break
+            first = False
+            item_at = self.i
+            lo = self.item()
+            if lo[0] == "one" and self.peek() == "-" and self.i + 1 < self.n and self.s[self.i + 1] != "]":
+                self.i += 1
+                hi = self.item()
+                if hi[0] != "one" or hi[1] < lo[1]:
+                    raise RegexError("bad range", item_at)
+                ranges.append((lo[1], hi[1]))
+            elif lo[0] == "one":
+                ranges.append((lo[1], lo[1]))
+            else:
+                if self.peek() == "-" and self.i + 1 < self.n and self.s[self.i + 1] != "]":
+                    raise RegexError("bad range", item_at)       # [\\d-z]
+                ranges.extend(lo[1])
+        return ("set", _normal(ranges), neg)
+
+    def item(self):
+        if self.s[self.i] == "\\":
+            return self.escape()
+        self.i += 1
+        return "one", ord(self.s[self.i - 1])
+
+
+class _Compiler:
+    def __init__(self, base):
+        self.prog, self.encl, self.loops, self.slots = [], [], [], base
+
+    def emit(self, ins):
+        self.prog.append(ins)
+        self.encl.append(tuple(self.loops))     # the slots of the repetitions this instruction is inside
+        if len(self.prog) > MAX_PROGRAM:
+            raise RegexError("pattern too large")
+        return len(self.prog) - 1
+
+    def node(self, x):
+        k, prog = x[0], self.prog
+        if k == "set":
+            self.emit(["set", x[1], x[2]])
+        elif k in ("bol", "eol"):
+            self.emit([k])
+        elif k == "cat":
+            for y in x[1]:
+                self.node(y)
+        elif k == "alt":
+            jumps, last = [], len(x[1]) - 1
+            for i, b in enumerate(x[1]):
+                if i < last:
+                    split = self.emit(["split", len(prog) + 1, None])
+                    self.node(b)
+                    jumps.append(self.emit(["jmp", None]))
+                    prog[split][2] = len(prog)
+                else:
+                    self.node(b)
+            for j in jumps:
+                prog[j][1] = len(prog)
+        elif k == "group":
+            if x[1] is None:
+                self.node(x[2])
+            else:
+                self.emit(["save", 2 * x[1]])
+                self.node(x[2])
+                self.emit(["save", 2 * x[1] + 1])
+        else:
+            _, body, lo, hi, greedy = x
+            for _ in range(lo):
+                self.node(body)
+            if hi == lo:
+                return
+            r = self.slots
+            self.slots += 1
+            self.loops.append(r)
+            # An optional iteration records where it starts (mark); one that consumed nothing ends the repetition
+            # (check), as a backtracking engine's zero-width check does: an empty loop always terminates.
+            fix = []
+            for _ in range(1 if hi is None else hi - lo):
+                split = self.emit(["split", None, None])
+                start = self.emit(["mark", r])
+                self.node(body)
+                fix.append((split, start, self.emit(["check", r, None])))
+                if hi is None:
+                    self.emit(["jmp", split])
+            self.loops.pop()
+            end = len(prog)
+            for split, start, check in fix:
+                prog[split][1:] = [start, end] if greedy else [end, start]
+                prog[check][2] = end
+
+
+class Regex:
+    __slots__ = ("prog", "encl", "groups", "slots", "anchored")
+
+    def __init__(self, src):
+        p = _Parser(src)
+        tree = p.alt(0)
+        if p.i < p.n:
+            raise RegexError("unbalanced )", p.i)
+        c = _Compiler(2 * (p.groups + 1))
+        c.emit(["save", 0])
+        c.node(tree)
+        c.emit(["save", 1])
+        c.emit(["match"])
+        self.prog, self.encl, self.groups, self.slots = c.prog, c.encl, p.groups, c.slots
+        first = (tree[1][0] if tree[1] else None) if tree[0] == "cat" else tree
+        self.anchored = first is not None and first[0] == "bol"     # only a match at 0: no later start
+
+    def search(self, text, start):
+        """The leftmost-first match at or after start: its slots, or None. A Pike VM: threads in priority order,
+        one pass over the text, each thread's slots holding its captures and where its repetitions' current
+        iterations began. Within one position, a thread reaching an instruction another (higher priority) thread
+        has reached is dropped; for the instructions that don't consume, the state compared is the instruction and
+        how many of its enclosing repetitions began their iteration at this position (that decides what follows).
+        So the work per character is bounded by the program's size times its repetition nesting."""
+        prog, encl, n = self.prog, self.encl, len(text)
+        init = [-1] * self.slots
+
+        def add(lst, seen, pc, caps, pos):
+            stack = [(pc, caps)]
+            while stack:
+                pc, caps = stack.pop()
+                ins = prog[pc]
+                op = ins[0]
+                if op == "set" or op == "match":
+                    key = pc
+                else:
+                    k = 0
+                    for r in encl[pc]:
+                        if caps[r] == pos:
+                            k += 1
+                    key = (pc, k)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if op == "jmp":
+                    stack.append((ins[1], caps))
+                elif op == "split":
+                    stack.append((ins[2], caps))
+                    stack.append((ins[1], caps))
+                elif op == "save" or op == "mark":
+                    caps = caps[:]
+                    caps[ins[1]] = pos
+                    stack.append((pc + 1, caps))
+                elif op == "check":
+                    stack.append((ins[2] if caps[ins[1]] == pos else pc + 1, caps))
+                elif op == "bol":
+                    if pos == 0:
+                        stack.append((pc + 1, caps))
+                elif op == "eol":
+                    if pos == n:
+                        stack.append((pc + 1, caps))
+                else:
+                    lst.append((pc, caps))
+
+        matched = None
+        pos = start
+        clist = []
+        add(clist, set(), 0, init, pos)
+        while True:
+            nlist, seen = [], set()
+            c = ord(text[pos]) if pos < n else -1
+            for pc, caps in clist:
+                ins = prog[pc]
+                if ins[0] == "match":
+                    matched = caps
+                    break
+                if c >= 0:
+                    inside = False
+                    for a, b in ins[1]:
+                        if a <= c <= b:
+                            inside = True
+                            break
+                    if inside != ins[2]:
+                        add(nlist, seen, pc + 1, caps, pos + 1)
+            if pos >= n:
+                break
+            pos += 1
+            if matched is None and not self.anchored:
+                add(nlist, seen, 0, init, pos)
+            if not nlist and (matched is not None or self.anchored):
+                break
+            clist = nlist
+        return matched
+
+
+_CACHE = {}
+CACHE_MAX = 256
+
+
+def compile_regex(src):
+    """-> a Regex, or raises RegexError."""
+    r = _CACHE.get(src)
+    if r is None:
+        r = Regex(src)
+        if len(_CACHE) >= CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[src] = r
+    return r
+
+
+def _regex(pattern, what):
+    try:
+        return compile_regex(pattern)
+    except RegexError as e:
+        raise Fault("arg", f"{what}: {e.text}") from None
+
+
+def _valid(pattern):
+    try:
+        compile_regex(pattern)
+    except RegexError as e:
+        return Tagged("err", e.text)
+    return Tagged("ok", None)
+
+
+def _test(pattern, text):
+    return _regex(pattern, "regex.test").search(text, 0) is not None
+
+
+def _find(pattern, text, start):
+    r = _regex(pattern, "regex.find")
+    if start < 0:
+        raise Fault("arg", "regex.find: the start is a non-negative Int")
+    if start > len(text):
+        return NONE
+    caps = r.search(text, start)
+    if caps is None:
+        return NONE
+    groups = []
+    for g in range(1, r.groups + 1):
+        a, b = caps[2 * g], caps[2 * g + 1]
+        groups.append(Tagged("some", text[a:b]) if a >= 0 and b >= 0 else NONE)
+    return Tagged("some", {"end": caps[1], "groups": groups, "start": caps[0]})
+
+
+# ---------------------------------------------------------------------------------------------------------- globs
+
+def _glob_tokens(p):
+    """("lit", c) ("one",) ("star",) ("set", ranges, negated). An unclosed [ is a literal [; a trailing \\ itself."""
+    toks, i, n = [], 0, len(p)
+    while i < n:
+        c = p[i]
+        if c == "\\":
+            toks.append(("lit", p[i + 1] if i + 1 < n else "\\"))
+            i += 2
+        elif c == "*":
+            if not toks or toks[-1][0] != "star":
+                toks.append(("star",))
+            i += 1
+        elif c == "?":
+            toks.append(("one",))
+            i += 1
+        elif c == "[":
+            j, neg, ranges, closed = i + 1, False, [], False
+            if j < n and p[j] == "!":
+                neg, j = True, j + 1
+            first = True
+            while j < n:
+                if p[j] == "]" and not first:
+                    closed, j = True, j + 1
+                    break
+                first = False
+                lo, j = _glob_char(p, j)
+                if j + 1 < n and p[j] == "-" and p[j + 1] != "]":
+                    hi, j = _glob_char(p, j + 1)
+                    ranges.append((ord(lo), ord(hi)))
+                else:
+                    ranges.append((ord(lo), ord(lo)))
+            if closed:
+                toks.append(("set", ranges, neg))
+                i = j
+            else:
+                toks.append(("lit", "["))
+                i += 1
+        else:
+            toks.append(("lit", c))
+            i += 1
+    return toks
+
+
+def _glob_char(p, j):
+    if p[j] == "\\" and j + 1 < len(p):
+        return p[j + 1], j + 2
+    return p[j], j + 1
+
+
+def _glob_one(t, c):
+    if t[0] == "one":
+        return True
+    if t[0] == "lit":
+        return t[1] == c
+    o = ord(c)
+    return any(a <= o <= b for a, b in t[1]) != t[2]
+
+
+def _glob(pattern, text):
+    toks = _glob_tokens(pattern)
+    ti = si = 0
+    star, mark = -1, 0
+    nt, ns = len(toks), len(text)
+    while si < ns:
+        if ti < nt and toks[ti][0] == "star":
+            star, mark, ti = ti, si, ti + 1
+        elif ti < nt and _glob_one(toks[ti], text[si]):
+            ti, si = ti + 1, si + 1
+        elif star >= 0:
+            mark += 1
+            ti, si = star + 1, mark
+        else:
+            return False
+    while ti < nt and toks[ti][0] == "star":
+        ti += 1
+    return ti == nt
+
+
+# ---------------------------------------------------------------------------------------------------------- bytes
+
+def _split_lines(b):
+    parts = b.data.split(b"\n")
+    return {"lines": [Bytes(x) for x in parts[:-1]], "rest": Bytes(parts[-1])}
+
+
+# ------------------------------------------------------------------------------------------------- the catalogue
+
+def _is(cls):
+    return Native(cls.DESCRIBE, [("value", True)], lambda v: isinstance(v, cls), False)
+
+
+STR, INT, BOOL, NULL = (T.PRIM[n] for n in ("Str", "Int", "Bool", "Null"))
+BYTES = T.Type("Refine", (T.ANY, _is(Bytes)))           # shows as refine(Any) in a contract's message
+DIGEST = T.Type("Refine", (T.ANY, _is(Digest)))
+
+
+def _fn_t(params, ret):
+    return T.Type("Fn", (tuple(params), ret))
+
+
+def _rec_t(fields):
+    return T.Type("Record", (dict(sorted(fields.items())), frozenset(), False))
+
+
+MATCH = _rec_t({"start": INT, "end": INT, "groups": T.Type("List", (T.Type("Option", (STR,)),))})
+
+# name -> (parameter names, implementation, declared type, its source text)
+CATALOGUE = {
+    "digest.new": ("algorithm", _new, _fn_t([STR], DIGEST), "Fn<Str, Digest>"),
+    "digest.update": ("digest data", _update, _fn_t([DIGEST, BYTES], DIGEST), "Fn<Digest, Bytes, Digest>"),
+    "digest.hex": ("digest", _hex, _fn_t([DIGEST], STR), "Fn<Digest, Str>"),
+    "digest.bytes": ("algorithm data", _digest_bytes, _fn_t([STR, BYTES], STR), "Fn<Str, Bytes, Str>"),
+    "regex.valid": ("pattern", _valid, _fn_t([STR], T.Type("Result", (NULL, STR))), "Fn<Str, Result<Null, Str>>"),
+    "regex.test": ("pattern text", _test, _fn_t([STR, STR], BOOL), "Fn<Str, Str, Bool>"),
+    "regex.find": ("pattern text start", _find, _fn_t([STR, STR, INT], T.Type("Option", (MATCH,))),
+                   "Fn<Str, Str, Int, Option<{start: Int, end: Int, groups: List<Option<Str>>}>>"),
+    "glob.match": ("pattern text", _glob, _fn_t([STR, STR], BOOL), "Fn<Str, Str, Bool>"),
+    "bytes.split_lines": ("data", _split_lines, _fn_t([BYTES], _rec_t({"lines": T.Type("List", (BYTES,)),
+                                                                        "rest": BYTES})),
+                          "Fn<Bytes, {lines: List<Bytes>, rest: Bytes}>"),
+}
+
+INTRINSICS = {}         # name -> the contracted function
+SIGNATURES = {}
+for _name, (_ps, _impl, _t, _sig) in sorted(CATALOGUE.items()):
+    _native = Native(_name, [(p, True) for p in _ps.split()], _impl, False)
+    INTRINSICS[_name] = T.Contracted(_native, _t, f"intrinsic {_name}")
+    SIGNATURES[_name] = _sig
+
+
+def _name(name, what):
+    if type(name) is not str:
+        raise Fault("type", f"intrinsic.{what}: the name is a Str, got {describe(name)}")
+    return name
+
+
+def _i_get(name):
+    f = INTRINSICS.get(_name(name, "get"))
+    return NONE if f is None else Tagged("some", f)
+
+
+def _i_require(name):
+    f = INTRINSICS.get(_name(name, "require"))
+    if f is None:
+        raise Fault("unsupported", f"this executor has no intrinsic {quote(name)}")
+    return f
+
+
+def _i_signature(name):
+    s = SIGNATURES.get(_name(name, "signature"))
+    return NONE if s is None else Tagged("some", s)
+
+
+LIB["intrinsic"] = {
+    "get": Native("intrinsic.get", [("name", True)], _i_get, False),
+    "names": Native("intrinsic.names", [], lambda: sorted(INTRINSICS), False),
+    "require": Native("intrinsic.require", [("name", True)], _i_require, False),
+    "signature": Native("intrinsic.signature", [("name", True)], _i_signature, False),
+}

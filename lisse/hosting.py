@@ -21,8 +21,22 @@ from .extension import (Context, Provider, EffectContext, Execution, Registry, O
                         Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect,
                         ASYNC_EXECUTION)
 
+CHAIN_MAX = 64          # locations above a resource a host follows (spec/composition.md §1.3)
+
+
+def _RefValue():
+    from .host import RefValue
+    return RefValue
+
+
+def _provenance(state):
+    return [{"operation": f["operation"], "principal": f["principal"], "provider": f["provider"]}
+            for f in (state.frames if state is not None else ())]
+
+
 STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std")
-STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream")
+STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle")
+HANDLE_TYPE = "std:Handle"          # references to exported live handles (spec/composition.md §2)
 
 
 # --------------------------------------------------------------------------------------- standard operations
@@ -156,7 +170,7 @@ def _op_discover(rt, ex, st, a):
             ok = True
             for op, full in applicable:
                 try:
-                    full, resources = rt._targets(op, full, known)
+                    full, resources = rt._targets(op, full, known, rt._authority(ex, st))
                 except Fault as f:      # applicable, and its target refused: as refused as by the policy (no
                     if f.fatal:         # oracle on which references are valid)
                         raise
@@ -175,14 +189,7 @@ def _op_discover(rt, ex, st, a):
         pre = [x for _, applicable in found for op, full in applicable for x in rt._async_targets(op, full)]
         if pre:
             async def canonical_first():
-                known = {}
-                for v, acanon in pre:
-                    if (v.type, v.ref) not in known:
-                        try:
-                            known[(v.type, v.ref)] = await acanon(v.ref)
-                        except Exception as e:
-                            known[(v.type, v.ref)] = e
-                return judge(known)
+                return judge(await rt._aknown(pre))
             return canonical_first()
     return judge(None)
 
@@ -214,8 +221,10 @@ def _reauthorize(rt, h, what, st=None):
     if h.auth is None:
         return
     au = h.auth
-    state = au.state if st is None else State(tuple(au.state.restrictions) + tuple(st.restrictions),
-                                              tuple(au.state.scopes) + tuple(st.scopes))
+    s0 = au.state
+    # the use is decided as the opening was: its authority, provenance and mode kept (spec/composition.md §4)
+    state = s0 if st is None else State(tuple(s0.restrictions) + tuple(st.restrictions),
+                                        tuple(s0.scopes) + tuple(st.scopes), s0.authority, s0.frames, s0.mode)
     d = rt._decide(au.context, state, au.op, au.args[0], au.args[1])
     if d != "allow":
         raise Fault("denied", f"{what}: no longer allowed ({'elevation ended or needed' if d == 'ask' else 'denied'})")
@@ -758,17 +767,42 @@ def std_env():
             record.update(mod)
         env[ns] = record
     env["extension"]["_bind1"] = lisse.machine(env).run(prepare(lisse.parse("(f, x) => () => f(x)")))
+    env["extension"]["_framed"] = lisse.machine(env).run(prepare(lisse.parse(
+        "(f, t, frame) => x => frame({token: t, computation: f(x)})")))
     _STD_CACHE["env"] = env
     return env
 
 
 # -------------------------------------------------------------------------------------------- the mixin
 
-class Hosting:
+def _info_native(rt):
+    """resource.info(type): what the domain snapshot says of a resource type (spec/composition.md §1.2)."""
+    def info(t):
+        if type(t) is not str:
+            raise Fault("type", f"resource.info: expected a resource type (Str), got {describe(t)}")
+        i = rt.rinfo.get(t)
+        if i is None:
+            return NONE
+        ifaces = sorted({iface for (iface, rtype) in rt.registry.impls if rtype == t} | set(i.get("interfaces", ())))
+        return Tagged("some", {"hierarchical": i.get("parent") is not None or t in rt.conv,
+                               "identity": i.get("identity", "location"), "interfaces": ifaces,
+                               "provider": i.get("provider", ""), "runtime": bool(i.get("runtime"))})
+    return Native("resource.info", [("type", True)], info, False)
+
+
+from .composition import Composition, HandleTable  # noqa: E402  (after the standard operations it builds on)
+
+
+class Hosting(Composition):
     """Providers, contexts and execution with policies. Runtime.__init__ calls _hosting_init."""
 
     def _hosting_init(self, host):
         self.providers, self.ops, self.registry, self.rtypes = {}, {}, Registry(), {}
+        self.rinfo, self.conv = {}, {}          # type -> its declaration; target type -> [(provider, source)]
+        self.grants = {}                        # (provider id, local operation) -> its Context (runtime.grant)
+        self.table = HandleTable()
+        self._canon_cache, self._chain_cache = {}, {}
+        self.audit = None
         self._own_host = host is None
         self._std_env = std_env()
 
@@ -825,9 +859,17 @@ class Hosting:
         ops, rtypes, registry = {}, {}, Registry()
         registry.prefer = self.registry.prefer
         pure_env = {}
+        rinfo, conv = {HANDLE_TYPE: {"provider": "std", "parent": None, "runtime": True, "release": None,
+                                     "identity": "object", "canonicalize": None, "interfaces": []}}, {}
+        rtypes[HANDLE_TYPE] = ("std", None)
         for p in sorted(self.providers.values(), key=lambda p: p.id):
             for rt, info in p.resource_types.items():
                 rtypes[rt] = (p.id, info["canonicalize"])
+                rinfo[rt] = dict(info, provider=p.id)
+            for c in getattr(p, "conversions", ()):
+                if c["to"] not in p.resource_types:
+                    raise ValueError(f"{p.id}: a conversion to {c['to']!r}, which isn't one of its resource types")
+                conv.setdefault(c["to"], []).append((p.id, c["source"]))
             for n, e in sorted(p.effects.items()):
                 full = f"{p.namespace}.{n}"
                 host.command(full, e["input"], e["output"], handler=_never)
@@ -836,6 +878,8 @@ class Hosting:
             for n, e in sorted(p.pures.items()):
                 pure_env.setdefault(p.namespace, {})[n] = _pure_native(f"{p.namespace}.{n}", e, host)
         self.host, self.ops, self.rtypes, self.registry = host, ops, rtypes, registry
+        self.rinfo, self.conv = rinfo, conv
+        self._canon_cache, self._chain_cache = {}, {}
         self._env = host.values()
         for ns, fns in pure_env.items():
             self._env.setdefault(ns, {}).update(fns)
@@ -843,6 +887,7 @@ class Hosting:
             if ns in self._env:
                 raise ValueError(f"{ns!r} is a standard namespace")
             self._env[ns] = rec
+        self._env["resource"] = dict(self._env["resource"], info=_info_native(self))
         import lisse
         from .modules import Modules
         self.machine = lisse.machine(self._env, self.poll)
@@ -851,7 +896,7 @@ class Hosting:
         for p in sorted(self.providers.values(), key=lambda p: p.id):     # composites see the whole environment
             for n, src in sorted(getattr(p, "composites", {}).items()):
                 full = f"{p.namespace}.{n}"
-                fn = self.run(src)
+                fn = self._framed(self.run(src), p.id, n, full)
                 self._env[p.namespace][n] = fn
                 ops[full] = Operation(full, p.id, full, (), False, fn, None, p.version, "", local=n)
         for p in sorted(self.providers.values(), key=lambda p: p.id):
@@ -865,47 +910,186 @@ class Hosting:
                 registry.add(iface, rtype, p.id, resolved)
 
     # ----------------------------------------------------------------------------------------- deciding
-    def _canonical(self, ref, known=None):
-        """A reference's validated identity: its type must be a known resource type, its id what that type's
-        provider says is canonical. Anything else is refused (fault denied: fail closed). known: answers already
-        obtained asynchronously ((type, id) -> the canonical id, or the exception)."""
+    # Canonicalization and location chains (spec/composition.md §1) are generators yielding (fn, argument) for each
+    # provider function they need (a canonicalizer, a parent function) and receiving its answer: driven
+    # synchronously (_drive_g) or, under execute_async, awaiting a provider process's functions (_adrive_g). Both
+    # functions are pure, so answers are cached per runtime (cleared on register).
+
+    def _canon_g(self, ref, depth=0):
         from .host import RefValue
+        from . import refs as R
+        if depth > R.ID_DEPTH:
+            raise Fault("denied", "a reference nests too deeply")
         entry = self.rtypes.get(ref.type)
         if entry is None:
             raise Fault("denied", f"{quote(ref.type)} is not a resource type of this host")
+        k = (ref.type, R.key(ref.ref))
+        hit = self._canon_cache.get(k)
+        if hit is not None:
+            return hit
+        nid = yield from self._nested_canon_g(ref.ref, depth)
         canon = entry[1]
         if canon is None:
-            return ref
-        try:
-            if known is not None and (ref.type, ref.ref) in known:
-                out = known[(ref.type, ref.ref)]
+            out = nid
+        else:
+            try:
+                raw = yield (canon, R.to_host(nid) if type(nid) is not str else nid)
+                out = R.from_host(raw, f"the canonical {ref.type}")
+            except Fault as f:
+                if f.fatal:
+                    raise
+                raise Fault("denied", f"the reference {R.text(ref.ref)[:200]} isn't a valid {ref.type}: "
+                            f"{f.message}") from None
+            except Exception as ex:
+                raise Fault("denied", f"the reference {R.text(ref.ref)[:200]} isn't a valid {ref.type}: "
+                            f"{ex}") from None
+            if out is None and ref.ref is not None:
+                raise Fault("denied", f"the reference {R.text(ref.ref)[:200]} has no canonical {ref.type}")
+            if R.nested(out) and R.key(R.nested(out)) != R.key(R.nested(nid)):
+                # a canonicalizer may rewrite its own part of an id, never the references inside it
+                raise Fault("denied", f"the canonical {ref.type} changed the references inside the id")
+        v = RefValue(ref.type, out)
+        if len(self._canon_cache) > 4096:
+            self._canon_cache.clear()
+        self._canon_cache[k] = v
+        return v
+
+    def _nested_canon_g(self, x, depth):
+        from .host import RefValue
+        t = type(x)
+        if t is list:
+            out = []
+            for y in x:
+                out.append((yield from self._nested_canon_g(y, depth)))
+            return out
+        if t is dict:
+            out = {}
+            for k in sorted(x):
+                out[k] = yield from self._nested_canon_g(x[k], depth)
+            return out
+        if t is RefValue:
+            return (yield from self._canon_g(x, depth + 1))
+        return x
+
+    def _chain_g(self, cref):
+        """[cref, its parent, ...] for a canonical reference (nearest first, at most CHAIN_MAX)."""
+        from . import refs as R
+        k = (cref.type, R.key(cref.ref))
+        hit = self._chain_cache.get(k)
+        if hit is not None:
+            return hit
+        chain, seen, cur = [cref], {k}, cref
+        while True:
+            info = self.rinfo.get(cur.type, {})
+            pf = info.get("parent")
+            if pf is not None:
+                try:
+                    p = yield (pf, R.to_host(cur.ref) if type(cur.ref) is not str else cur.ref)
+                except Exception as ex:
+                    if isinstance(ex, Fault) and ex.fatal:
+                        raise
+                    raise Fault("denied", f"the parent of a {cur.type} couldn't be found: {ex}") from None
+                if p is not None:
+                    from .host import RefValue
+                    if not isinstance(p, RefValue):
+                        raise Fault("denied", f"the parent of a {cur.type} is a reference or nothing")
+                    p = RefValue(p.type, R.from_host(p.ref, f"the parent of a {cur.type}"))
+            elif cur.type in self.conv and type(cur.ref) is dict and isinstance(cur.ref.get("of"), _RefValue()):
+                p = cur.ref["of"]          # a converted reference's default parent: its source
+            else:
+                p = None
+            if p is None:
+                break
+            p = yield from self._canon_g(p)
+            pk = (p.type, R.key(p.ref))
+            if pk in seen:
+                raise Fault("denied", f"the locations above a {cref.type} form a cycle")
+            if len(chain) >= CHAIN_MAX:
+                raise Fault("limit", f"a {cref.type} is more than {CHAIN_MAX} locations deep")
+            seen.add(pk)
+            chain.append(p)
+            cur = p
+        if len(self._chain_cache) > 4096:
+            self._chain_cache.clear()
+        self._chain_cache[k] = chain
+        return chain
+
+    def _locate_g(self, ref):
+        c = yield from self._canon_g(ref)
+        chain = yield from self._chain_g(c)
+        return c, chain
+
+    @staticmethod
+    def _drive_g(g):
+        send, exc = None, None
+        while True:
+            try:
+                req = g.throw(exc) if exc is not None else g.send(send)
+            except StopIteration as stop:
+                return stop.value
+            send = exc = None
+            fn, arg = req
+            try:
+                send = fn(arg)
+            except Exception as e:
+                exc = e
+
+    @staticmethod
+    async def _adrive_g(g):
+        send, exc = None, None
+        while True:
+            try:
+                req = g.throw(exc) if exc is not None else g.send(send)
+            except StopIteration as stop:
+                return stop.value
+            send = exc = None
+            fn, arg = req
+            try:
+                aio = getattr(fn, "acanon", None) or getattr(fn, "aio", None)
+                send = (await aio(arg)) if aio is not None else fn(arg)
+            except Exception as e:
+                exc = e
+
+    def _canonical(self, ref, known=None):
+        """A reference's validated identity: its type a known resource type, its id (and every reference nested in
+        it) what the types' providers say is canonical. Anything else is refused (fault denied: fail closed). known:
+        answers already obtained asynchronously ((type, id key) -> the canonical reference, or the exception)."""
+        from . import refs as R
+        if known is not None:
+            out = known.get((ref.type, R.key(ref.ref)))
+            if out is not None:
                 if isinstance(out, BaseException):
                     raise out
-            else:
-                out = canon(ref.ref)
-        except Exception as ex:
-            raise Fault("denied", f"the reference {quote(ref.ref)} isn't a valid {ref.type}: {ex}") from None
-        if type(out) is not str:
-            raise Fault("denied", f"the reference {quote(ref.ref)} has no canonical {ref.type}")
-        return RefValue(ref.type, well_formed(out))
+                return out
+        return self._drive_g(self._canon_g(ref))
+
+    def _chain(self, cref):
+        return self._drive_g(self._chain_g(cref))
+
+    async def _aknown(self, refs):
+        """Canonicalize (and locate) refs off the event loop: (type, id key) -> canonical reference or exception."""
+        from . import refs as R
+        known = {}
+        for v in refs:
+            k = (v.type, R.key(v.ref))
+            if k not in known:
+                try:
+                    c, _ = await self._adrive_g(self._locate_g(v))
+                    known[k] = c
+                except Exception as e:
+                    known[k] = e
+        return known
 
     def _async_targets(self, op, args):
-        """The targets whose canonicalizer can answer asynchronously (`acanon`: a provider process's): (ref, acanon),
-        to be awaited before the request is decided, so the event loop isn't held by a busy provider."""
+        """The target references of an invocation (to be canonicalized and located before it is decided, off the
+        event loop when a provider process answers)."""
         from .host import RefValue
-        out = []
-        for t in op.targets:
-            v = args.get(t)
-            if isinstance(v, RefValue):
-                entry = self.rtypes.get(v.type)
-                acanon = getattr(entry[1], "acanon", None) if entry is not None and entry[1] is not None else None
-                if acanon is not None:
-                    out.append((v, acanon))
-        return out
+        return [args[t] for t in op.targets if isinstance(args.get(t), RefValue)]
 
-    def _targets(self, op, args, known=None):
+    def _targets(self, op, args, known=None, actx=None):
         """args with the operation's target references replaced by their canonical identities, and those identities
-        (what a policy sees and the handler receives)."""
+        (what a policy sees and the handler receives). A runtime resource the deciding context can't use is refused
+        like an invalid reference."""
         from .host import RefValue
         if not op.targets:
             return args, []
@@ -917,6 +1101,7 @@ class Hosting:
                 raise Fault("type", f"{op.name}: {t} names the resource it acts on: a Ref, got {describe(v)}")
             try:
                 v = self._canonical(v, known)
+                self._usable(v, actx)
             except Fault as f:      # said as a policy's refusal: a refused client can't tell valid from invalid ids
                 if f.fatal or f.code != "denied":
                     raise
@@ -925,24 +1110,62 @@ class Hosting:
             out.append(v)
         return args, out
 
-    def _decide(self, ex, state, op, args, resources, action=None):
-        """allow | ask | deny for one actual invocation: every policy of the context and every restriction around it,
-        intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope."""
-        ctx = ex.context if isinstance(ex, Execution) else ex
+    def _usable(self, cref, actx):
+        """A runtime resource (and any nested in the id) must be in the handle table, usable by actx."""
+        from . import refs as R
+        for r in [cref] + R.nested(cref.ref):
+            info = self.rinfo.get(r.type)
+            if info is not None and info.get("runtime"):
+                e = self.table.get(r)
+                if e is None or not e.accessible(actx):
+                    raise Fault("denied", f"no such {r.type} here")
+
+    def _authority(self, ex, state):
+        if state is not None and state.authority is not None:
+            return state.authority
+        return ex.context if isinstance(ex, Execution) else ex
+
+    def _decide(self, ex, state, op, args, resources, action=None, secondary=False, via=()):
+        """allow | ask | deny for one actual invocation: every policy of the deciding context and every restriction
+        around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation
+        scope. The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode,
+        provenance and, for a secondary access, `via`."""
+        ctx = self._authority(ex, state)
         policies = ([ctx.policy] if isinstance(ctx, Context) else []) + list(state.restrictions if state else ())
-        if not policies:
-            return "allow"
         elevated = bool(state and state.elevated())
         principal = ctx.principal if isinstance(ctx, Context) else (ctx if type(ctx) is str else None)
+        if isinstance(ctx, Context) and ctx.closed:
+            return self._audited("deny", principal, op, action, resources, state, secondary, via)
+        if not policies:
+            return self._audited("allow", principal, op, action, resources, state, secondary, via)
+        try:
+            locations = [self._chain(r) for r in resources]
+        except Fault as f:
+            if f.fatal:
+                raise
+            return self._audited("deny", principal, op, action, resources, state, secondary, via)
         request = {"action": action or op.action, "args": args, "elevated": elevated, "operation": op.name,
-                   "principal": principal, "provider": op.provider, "resources": list(resources)}
+                   "principal": principal, "provider": op.provider, "resources": list(resources),
+                   "locations": locations, "authority": state.mode if state else "context",
+                   "provenance": _provenance(state), "secondary": bool(secondary), "via": list(via)}
         d = "allow"
         for p in policies:          # the context's own policy first: past a refusal, no restriction sees the request
             d = intersect(d, evaluate_policy(self.machine, p, request))
             if d == "deny" or (d == "ask" and not elevated):
-                return d
+                return self._audited(d, principal, op, action, resources, state, secondary, via)
         if d == "ask" and elevated:
-            return "allow"
+            d = "allow"
+        return self._audited(d, principal, op, action, resources, state, secondary, via)
+
+    def _audited(self, d, principal, op, action, resources, state, secondary, via):
+        if self.audit is not None:
+            try:
+                self.audit({"principal": principal, "operation": op.name, "action": action or op.action,
+                            "resources": list(resources), "decision": d,
+                            "authority": state.mode if state else "context", "provenance": _provenance(state),
+                            "secondary": bool(secondary), "via": list(via)})
+            except Exception:
+                pass
         return d
 
     # ---------------------------------------------------------------------------------------- execution
@@ -993,8 +1216,11 @@ class Hosting:
         from .runtime import _limit
         if context is not None and isinstance(context, Context) and context._runtime is not self:
             raise TypeError("this context belongs to another runtime")
+        if isinstance(context, Context) and context.closed:
+            raise TypeError("this context was closed")
         ex = Execution(context, _limit(max_effects))
         ex.is_async = is_async
+        ex.rt = self
         return ex
 
     def _end(self, ex):
@@ -1007,8 +1233,14 @@ class Hosting:
                 p.settle(("cancelled",))
             if p.task is not None and not p.task.done():
                 p.task.cancel()
+        for e in self.table.ending(("execution", ex)):
+            waits.extend(self._release_entry(e))
         for h in ex.handles:
+            if getattr(h, "promoted", False):
+                continue                    # its lifetime is its context's now (handle.promote)
             if not isinstance(h, StreamHandle):
+                if isinstance(h, Watch) and not h.closed:
+                    h.release()
                 h.closed = True             # watches and state end with their execution too
             elif not h.closed:
                 h.closed = True
@@ -1155,16 +1387,13 @@ class Hosting:
             except Fault as f:
                 raise host_fault(f) from None
             return self._finish(cmd, r, req.name, None, ex)
+        if op.command is None:
+            raise Fault("no_command", f"{req.name} is a composite: call it as a function")
         if ex.is_async:
             pre = self._async_targets(op, args)
             if pre:
                 async def canonical_first():
-                    known = {}
-                    for v, acanon in pre:
-                        try:
-                            known[(v.type, v.ref)] = await acanon(v.ref)
-                        except Exception as e:
-                            known[(v.type, v.ref)] = e
+                    known = await self._aknown(pre)
                     r = self._invoke(ex, req, cmd, op, args, known)
                     return (await r) if inspect.isawaitable(r) else r
                 return canonical_first()
@@ -1172,7 +1401,7 @@ class Hosting:
 
     def _invoke(self, ex, req, cmd, op, args, known=None):
         from .runtime import host_fault
-        args, resources = self._targets(op, args, known)
+        args, resources = self._targets(op, args, known, self._authority(ex, req.state))
         self._check(ex, req.state, op, args, resources)
         kwargs = {k: v.data if isinstance(v, Bytes) else to_host(v, self.poll) for k, v in args.items()}
         auth = Auth(op, (args, resources), req.state, ex.context)
@@ -1213,6 +1442,14 @@ class Hosting:
     def _result(self, cmd, r, live):
         if live is not None:
             ex, auth = live
+            if isinstance(r, StreamHandle):
+                # a host stream given to the provider, handed back: the caller gets that stream (no copy)
+                if not ex.sees(r):
+                    raise Fault("contract", f"{cmd.name}: output (the host's fault): a stream it wasn't given")
+                return self.machine.call(self._std_env["stream"]["reader_of" if r.direction == "reader" else
+                                                                  "writer_of"], [r])
+            if isinstance(r, Watch) and ex.sees(r):
+                return r
             if isinstance(r, (Reader, Writer)):
                 h = ex.own(StreamHandle(r, auth, "reader" if isinstance(r, Reader) else "writer"))
                 fn = self._std_env["stream"]["reader_of" if isinstance(r, Reader) else "writer_of"]
@@ -1224,7 +1461,10 @@ class Hosting:
             if isinstance(r, Bytes):
                 return self.machine.call(T.CHECK, [r, cmd.output, f"{cmd.name}: output (the host's fault)"])
         v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
-        return self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
+        v = self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
+        if live is not None:
+            self._adopt(live[1].op.provider, v, live[0], live[1].state)
+        return v
 
 
 def _never(call):

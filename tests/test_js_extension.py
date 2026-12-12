@@ -5,6 +5,7 @@ same providers (written in both: here and in tests/js_extension.js). Each scenar
 
 import asyncio
 import gc
+import inspect
 import json
 import os
 import posixpath
@@ -256,6 +257,147 @@ SOURCES.update({
     "or_dis_x": 'interfaces.discover("std:Similar", {of: ref("Doc", "/secret/plan-x")})',
     "or_dis_y": 'interfaces.discover("std:Similar", {of: ref("Doc", "/secret/plan-y")})',
 })
+# composition (spec/composition.md): structured ids, locations, conversions, authority, handles, laws
+CF = 'resource.ref("File", "%s")'
+MEMBER = ('resource.ref("Member", {archive: resource.ref("Archive", {of: resource.ref("File", "%s")}), '
+          'path: "x/y"})')
+SOURCES.update({
+    "c_refs": 'let a = resource.ref("M", {f: resource.ref("F", "/x"), p: [1, 2]}); '
+              'let b = resource.ref("M", {p: [1, 2], f: resource.ref("F", "/x")}); '
+              '[a == b, a == resource.ref("M", {f: resource.ref("F", "/y"), p: [1, 2]}), a, a.ref.f.ref, '
+              'resource.ref("N", [1, true, null, 2.5, "s"]) == resource.ref("N", [1, true, null, 2.5, "s"])]',
+    "c_ref_fn": 'resource.ref("M", {f: x => x})',
+    "c_ref_ext": 'resource.ref("M", [Extension.pure(1)])',
+    "c_ref_bytes": 'resource.ref("V", bytes.from_list([255, 65]))',
+    "c_ref_bytes_eq": 'resource.ref("V", bytes.from_list([255])) == resource.ref("V", bytes.from_list([255]))',
+    "c_ref_encode": 'encode(resource.ref("M", {f: resource.ref("F", "/x"), p: [1, {"$k": 2}]}))',
+    "c_ref_encode_bytes": 'encode(resource.ref("V", bytes.from_list([1])))',
+    "c_ref_type": 'resource.ref("", "x")',
+    "c_ref_k": 'resource.ref("M", {f: resource.ref("F", "/x"), p: [1, {"$k": 2}]})',
+    "c_eq": "(a, b) => a == b",
+    "c_anc_file": 'resource.ancestors(%s)' % (CF % "/a/./b.txt"),
+    "c_anc_member": 'resource.ancestors(%s)' % (MEMBER % "/a//x.tar"),
+    "c_parent_root": 'resource.parent(%s)' % (CF % "/"),
+    "c_parent_member": 'resource.parent(%s)' % (MEMBER % "/a/x.tar"),
+    "c_within1": 'resource.within(%s, %s)' % (CF % "/a/b.txt", CF % "/a/."),
+    "c_within2": 'resource.within(%s, %s)' % (CF % "/ab", CF % "/a"),
+    "c_within3": 'resource.within(%s, %s)' % (MEMBER % "/a/x.tar", CF % "/a"),
+    "c_anc_loop": 'resource.ancestors(resource.ref("Loop", "x"))',
+    "c_anc_deep": 'resource.ancestors(resource.ref("Deep", 0))',
+    "c_anc_bad": 'resource.ancestors(resource.ref("Archive", {of: resource.ref("Nope", "x")}))',
+    "c_anc_unknown": 'resource.ancestors(resource.ref("Nope", "x"))',
+    "c_anc_notref": 'resource.ancestors("x")',
+    "c_info": '[resource.info("Member"), resource.info("File"), resource.info("Zip"), resource.info("Job"), '
+              'resource.info("std:Handle"), resource.info("Nope")]',
+    "c_info_bad": 'resource.info(1)',
+    "c_read_secret": 'attempt(fs.read({of: %s}))' % (CF % "/secret/../secret/s.tar"),
+    "c_read_ab": 'attempt(fs.read({of: %s}))' % (CF % "/a/b.txt"),
+    "c_mread_secret": 'attempt(archive.mread({of: %s}))' % (MEMBER % "/secret/s.tar"),
+    "c_mread_a": 'attempt(archive.mread({of: %s}))' % (MEMBER % "/a/x.tar"),
+    "c_mread_bad": 'attempt(archive.mread({of: resource.ref("Member", {archive: resource.ref("Archive", '
+                   '{of: resource.ref("Nope", "x")}), path: ""})}))',
+    "c_conversions": 'resource.conversions(%s)' % (CF % "/a/x.tar"),
+    "c_conversions_key": 'resource.conversions(resource.ref("Key", "k"))',
+    "c_convert": 'resource.convert(%s, "Archive")' % (CF % "/a//x.tar"),
+    "c_convert_zip": 'resource.convert(%s, "Zip")' % (CF % "/a/x.tar"),
+    "c_convert_none": 'resource.convert(%s, "Nope")' % (CF % "/a/x.tar"),
+    "c_convert_key": 'resource.convert(resource.ref("Key", "k"), "Archive")',
+    "c_ls": 'do Extension { a <- resource.convert(%s, "Archive"); <- archive.ls({of: a}) }' % (CF % "/a/x.tar"),
+    "c_ls_secret": 'attempt(do Extension { a <- resource.convert(%s, "Archive"); <- archive.ls({of: a}) })'
+                   % (CF % "/secret/s.tar"),
+    "c_ls_file": 'archive.ls({of: %s})' % (CF % "/a/x.tar"),
+    "c_agent_convert": 'agent.convert({of: %s, to: "Archive"})' % (CF % "/a/x.tar"),
+    "c_link": 'attempt(fs.read({of: %s}))' % (CF % "/a/link"),
+    "c_allows_via": 'agent.allows({action: "content.read", of: %s, via: [%s], authority: "caller"})'
+                    % (CF % "/a/b.txt", CF % "/a"),
+    "c_allows": 'agent.allows({action: "content.read", of: %s, via: [], authority: "caller"})' % (CF % "/a/b.txt"),
+    "c_allows_bad": 'agent.allows({action: "content.read", of: resource.ref("Nope", "x"), via: [], '
+                    'authority: "caller"})',
+    "c_allows_prov": 'agent.allows({action: "content.read", of: %s, via: [], authority: "provider"})'
+                     % (CF % "/a/b.txt"),
+    "c_allows_restrict": 'agent.allows({action: "content.read", of: %s, via: [], authority: {restrict: '
+                         '{under: [%s]}}})' % (CF % "/a/b.txt", CF % "/secret"),
+    "c_secondary_policy": 'r => if r.secondary && len(r.via) == 1 then auth.deny else auth.allow',
+    "c_secret_denied": 'auth.rules([[auth.under(resource.ref("File", "/secret")), auth.deny], '
+                       '[_ => true, auth.allow]])',
+    "c_beneath": 'auth.beneath(resource.ref("File", "/a"), auth.allow)',
+    "c_locations": 'r => if len(r.resources) == 0 || len(r.locations[0]) == 3 then auth.allow else auth.deny',
+    "c_alice": 'r => if r.action == "secret.read" then auth.deny else auth.allow',
+    "c_vault_only": 'r => if r.action == "secret.read" then auth.allow else auth.deny',
+    "c_clone": 'git.clone({url: "u", into: %s})' % (CF % "/w"),
+    "c_steal": 'attempt(git.steal({into: %s}))' % (CF % "/w"),
+    "c_narrow": 'attempt(git.narrow({into: %s}))' % (CF % "/w"),
+    "c_mix": 'attempt(git.mix({into: %s}))' % (CF % "/w"),
+    "c_lclone": 'git.lclone({into: %s})' % (CF % "/l"),
+    "c_as_provider": 'attempt(extension.as_provider(vault.get({of: resource.ref("Secret", "git")})))',
+    "c_call_restrict_ok": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "r"}, '
+                          'authority: {restrict: {actions: ["content.*"]}}}))' % (CF % "/w/r"),
+    "c_call_restrict_no": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "r"}, '
+                          'authority: {restrict: {actions: ["tree.*"]}}}))' % (CF % "/w/r"),
+    "c_call_under_ok": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "u"}, '
+                       'authority: {restrict: {under: [%s]}}}))' % (CF % "/w/u", CF % "/w"),
+    "c_call_under_no": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "u"}, '
+                       'authority: {restrict: {under: [%s]}}}))' % (CF % "/v/u", CF % "/w"),
+    "c_call_resources": 'attempt(agent.call({operation: "fs.read", args: {of: %s}, '
+                        'authority: {restrict: {resources: [%s]}}}))' % (CF % "/a/b.txt", CF % "/a//b.txt"),
+    "c_call_bad_auth": 'attempt(agent.call({operation: "fs.read", args: {of: %s}, authority: "root"}))'
+                       % (CF % "/a/b.txt"),
+    "c_call_bad_restrict": 'attempt(agent.call({operation: "fs.read", args: {of: %s}, '
+                           'authority: {restrict: {who: 1}}}))' % (CF % "/a/b.txt"),
+    "c_call_provider": 'attempt(agent.call({operation: "vault.get", args: {of: resource.ref("Secret", "s")}, '
+                       'authority: "provider"}))',
+    "c_call_caller": 'attempt(agent.call({operation: "vault.get", args: {of: resource.ref("Secret", "s")}, '
+                     'authority: "caller"}))',
+    "c_call_composite": 'attempt(agent.call({operation: "git.lclone", args: {into: %s}, authority: "caller"}))'
+                        % (CF % "/c"),
+    "c_call_nope": 'attempt(agent.call({operation: "nope.x", args: {}, authority: "caller"}))',
+    "c_call_std": 'attempt(agent.call({operation: "stream.read", args: {}, authority: "caller"}))',
+    "c_composite_direct": 'attempt(git.lclone({into: %s}))' % (CF % "/d"),
+    "c_resolve": 'agent.resolve({iface: "std.content:Readable", of: %s})' % (CF % "/a/b.txt"),
+    "c_resolve_none": 'attempt(agent.resolve({iface: "std.nope:X", of: %s}))' % (CF % "/a/b.txt"),
+    "c_discover": 'agent.discover({iface: "std.content:Readable", args: {of: %s}})' % (CF % "/a/b.txt"),
+    "c_count": 'do Extension { s <- fs.open({of: %s}); <- agent.count({src: s}) }' % (CF % "/a/b.txt"),
+    "c_pipe": 'do Extension { s <- fs.open({of: %s}); w <- fs.sink({}); <- agent.pipe({src: s, dst: w}) }'
+              % (CF % "/a/b.txt"),
+    "c_relay": 'do Extension { s <- fs.open({of: %s}); t <- agent.relay({src: s}); '
+               '<- Extension.map(stream.collect(t), xs => bytes.text(bytes.concat(xs))) }' % (CF % "/a/b.txt"),
+    "c_job_start": 'jobs.start({})',
+    "c_job1": 'attempt(jobs.status({of: resource.ref("Job", 1)}))',
+    "c_job99": 'attempt(jobs.status({of: resource.ref("Job", 99)}))',
+    "c_job_wrap": 'do Extension { j <- jobs.start({}); <- jobs.wstatus({of: resource.ref("Wrap", {job: j})}) }',
+    "c_job_wrap1": 'attempt(jobs.wstatus({of: resource.ref("Wrap", {job: resource.ref("Job", 1)})}))',
+    "c_job_same": 'do Extension { j <- jobs.start({}); <- jobs.status({of: j}) }',
+    "c_job_promote": 'do Extension { j <- jobs.start({}); <- handle.promote(j) }',
+    "c_job_promote_bad": 'do Extension { j <- jobs.start({}); <- attempt(handle.promote(j, "forever")) }',
+    "c_share_bob": 'attempt(handle.share(resource.ref("Job", 1), "bob"))',
+    "c_unshare_bob": 'attempt(handle.unshare(resource.ref("Job", 1), "bob"))',
+    "c_info1": 'attempt(handle.info(resource.ref("Job", 1)))',
+    "c_release1": 'attempt(handle.release(resource.ref("Job", 1)))',
+    "c_transfer_bob": 'attempt(handle.transfer(resource.ref("Job", 1), "bob"))',
+    "c_job_read_locked": 'r => if r.action == "job.read" then auth.deny else auth.allow',
+    "c_export": 'do Extension { r <- fs.open({of: %s}); h <- handle.export(r); _ <- handle.promote(h); '
+                '<- Extension.pure(h) }' % (CF % "/a/b.txt"),
+    "c_import": 'attempt(do Extension { r <- handle.import(resource.ref("std:Handle", 1)); '
+                '<- Extension.map(stream.collect(r), xs => bytes.text(bytes.concat(xs))) })',
+    "c_hinfo": 'attempt(handle.info(resource.ref("std:Handle", 1)))',
+    "c_export_unpromoted": 'do Extension { r <- fs.open({of: %s}); <- handle.export(r) }' % (CF % "/a/b.txt"),
+    "c_import2": 'attempt(handle.import(resource.ref("std:Handle", 2)))',
+    "c_export_bad": 'attempt(handle.export(1))',
+    "c_export_promise": 'do Extension { t <- async.spawn(Extension.pure(1)); <- attempt(handle.export(t.promise)) }',
+    "c_export_state": 'do Extension { r <- stream.of_list([1, 2]); h <- handle.export(r); i <- handle.info(h); '
+                      '<- Extension.pure([h, i]) }',
+    "c_laws_key": 'interfaces.laws(interfaces.Editable, resource.ref("Key", "a"), {text: "hi"})',
+    "c_laws_pipe": 'interfaces.laws(interfaces.Editable, resource.ref("Pipe", "a"))',
+    "c_laws_readable": 'interfaces.laws(interfaces.Readable, %s)' % (CF % "/a/b.txt"),
+    "c_laws_writable": 'interfaces.laws(interfaces.Writable, resource.ref("Key", "w"), {text: "w"})',
+    "c_laws_none": 'attempt(interfaces.laws(interfaces.Editable, %s))' % (CF % "/a/b.txt"),
+    "c_laws_plain": 'interfaces.laws(interfaces.interface("std.content:Readable", T => {}), %s)' % (CF % "/a/b.txt"),
+    "c_laws_ids": 'Extension.pure([interfaces.Readable.id, interfaces.Writable.id, interfaces.Editable.id, '
+                  'keys(interfaces.Editable.laws), keys(interfaces.interface("x:Y", T => {}).laws)])',
+    "c_laws_fail": 'interfaces.laws(interfaces.interface("std.content:Editable", T => {}, {boom: (d, s) => fail({code: "nope"}), '
+                   'yes: (d, s) => Extension.pure(true)}), resource.ref("Key", "a"))',
+    "c_fail_reserved": 'attempt(fail({code: "denied"}))',
+})
 for a in ("allow", "ask", "deny"):
     for b in ("allow", "ask", "deny"):
         SOURCES[f"x_{a}_{b}"] = f"auth.intersect(auth.{a}, auth.{b})"
@@ -294,7 +436,7 @@ def show(v):
     if isinstance(v, (bytes, bytearray)):
         return {"$raw": list(v)}
     if isinstance(v, RefValue):
-        return {"$ref": [v.type, v.ref]}
+        return {"$ref": [v.type, show(v.ref)]}
     if isinstance(v, Handle):
         return {"$handle": v.DESCRIBE}
     if isinstance(v, FUNCTIONS):
@@ -347,6 +489,242 @@ class W:
 
     def logs(self):
         return [list(e) for e in self.log]
+
+
+def _cnorm(p):
+    if type(p) is not str:
+        raise ValueError("a path is a Str")
+    return posixpath.normpath("/" + p.lstrip("/"))
+
+
+class CW:
+    """The composition world (spec/composition.md), the same in tests/js_extension.js: files with locations, a link
+    (a secondary access) and streams; archives (a conversion, structured ids, parents across providers); an agent
+    making nested calls; a vault and git (provider authority); jobs (runtime resources); a key-value store (laws)."""
+
+    def __init__(self):
+        self.audit, self.log, self.got, self.released = [], [], [], []
+        self.tree = {"/a/x.tar": "tarbytes", "/a/b.txt": "hello", "/secret/s.tar": "secret", "/a/link": None}
+        rt = self.rt = lisse.Runtime(audit=self.audit.append)
+        tree, log = self.tree, self.log
+
+        fs = Provider("t.fs", namespace="fs")
+        fs.resource_type("File", canonicalize=_cnorm,
+                         parent=lambda p: None if p == "/" else RefValue("File", posixpath.dirname(p)))
+        fs.resource_type("Loop", parent=lambda i: RefValue("Loop", i))
+        fs.resource_type("Deep", parent=lambda i: RefValue("Deep", i + 1))
+
+        @fs.effect(input="{of: Ref<File>}", output="Str", authorization={"action": "content.read", "target": "of"})
+        def read(ctx, of):
+            log.append(["fs.read", of.ref])
+            if of.ref == "/a/link":        # a symlink to /secret/s.tar: a secondary access
+                target = RefValue("File", "/secret/s.tar")
+                if not ctx.allows("content.read", target, via=[of]):
+                    raise Fault("denied", "the link's target is not readable")
+                return tree[target.ref]
+            if of.ref not in tree:
+                raise Fault("not_found", "no such file")
+            return tree[of.ref]
+
+        @fs.effect(input="{of: Ref<File>, text: Str}", output="Null",
+                   authorization={"action": "content.write", "target": "of"})
+        def write(ctx, of, text):
+            log.append(["fs.write", of.ref, text])
+            tree[of.ref] = text
+
+        @fs.effect(input="{of: Ref<File>}", output="Any", authorization={"action": "content.read", "target": "of"})
+        def open(ctx, of):
+            return ListReader([Bytes(c.encode()) for c in tree[of.ref]])
+
+        got = self.got
+
+        class Sink(Writer):
+            def __init__(self):
+                self.parts = []
+
+            def write(self, x):
+                self.parts.append(bytes(x))
+
+            def close(self):
+                got.append(b"".join(self.parts).decode())
+
+        @fs.effect(input="{}", output="Any", authorization={"action": "content.write"})
+        def sink(ctx):
+            return Sink()
+        fs.implements("File", "std.content:Readable", {"get": "read"})
+
+        ar = Provider("t.archive", namespace="archive")
+
+        def archive_canon(i):
+            if not (isinstance(i, dict) and set(i) == {"of"}):
+                raise ValueError("an archive is {of: source}")
+            return i
+        ar.resource_type("Archive", canonicalize=archive_canon)
+        ar.resource_type("Member", canonicalize=lambda i: i,
+                         parent=lambda i: (RefValue("Member", {"archive": i["archive"],
+                                                               "path": posixpath.dirname(i["path"])})
+                                           if i["path"] else i["archive"]))
+        ar.resource_type("Zip")
+        ar.conversion("Archive", "std.content:Readable")
+        ar.conversion("Zip", "File")
+        ar.conversion("Zip", "std.content:Readable")
+
+        @ar.effect(input="{of: Ref<Archive>}", output="List<Any>", authorization={"action": "tree.read", "target": "of"})
+        def ls(ctx, of):
+            # (under execute_async a nested call may give an awaitable: this handler then gives one too)
+            r = ctx.call("std.content:Readable", of.ref["of"], "get")
+
+            def listing(text):
+                return [RefValue("Member", {"archive": of, "path": "doc/" + text})]
+            if inspect.isawaitable(r):
+                async def later():
+                    return listing(await r)
+                return later()
+            return listing(r)
+
+        @ar.effect(input="{of: Ref<Member>}", output="Str", authorization={"action": "content.read", "target": "of"})
+        def mread(ctx, of):
+            return "member " + of.ref["path"]
+
+        ag = Provider("t.agent", namespace="agent")
+
+        @ag.effect(input="{operation: Str, args: Any, authority: Any}", output="Any",
+                   authorization={"action": "agent.call"})
+        def call(ctx, operation, args, authority):
+            return ctx.invoke(operation, args, authority)
+
+        @ag.effect(input="{action: Str, of: Any, via: List<Any>, authority: Any}", output="Bool",
+                   authorization={"action": "agent.allows"})
+        def allows(ctx, action, of, via, authority):
+            return ctx.allows(action, of, via=via or None, authority=authority)
+
+        @ag.effect(input="{of: Any, to: Str}", output="Any", authorization={"action": "agent.convert"})
+        def convert(ctx, of, to):
+            return ctx.convert(of, to)
+
+        @ag.effect(input="{iface: Str, of: Any}", output="Any", authorization={"action": "agent.resolve"})
+        def resolve(ctx, iface, of):
+            return ctx.resolve(iface, of)
+
+        @ag.effect(input="{iface: Str, args: Any}", output="Any", authorization={"action": "agent.discover"})
+        def discover(ctx, iface, args):
+            return ctx.discover(iface, args)
+
+        @ag.effect(input="{src: Any}", output="Int", authorization={"action": "agent.count"})
+        def count(ctx, src):
+            n = 0
+            while True:
+                x = ctx.read(src)
+                if x is END:
+                    return n
+                n += len(x.data)
+
+        @ag.effect(input="{src: Any, dst: Any}", output="Any", authorization={"action": "agent.pipe"})
+        def pipe(ctx, src, dst):
+            return ctx.pipe(src, dst)
+
+        @ag.effect(input="{src: Any}", output="Any", authorization={"action": "agent.relay"})
+        def relay(ctx, src):
+            return src["handle"]
+
+        vault = Provider("t.vault", namespace="vault")
+        vault.resource_type("Secret")
+
+        @vault.effect(input="{of: Ref<Secret>}", output="Str", authorization={"action": "secret.read", "target": "of"})
+        def get(ctx, of):
+            return "token-" + of.ref
+
+        git = Provider("t.git", namespace="git")
+
+        @git.effect(input="{url: Str, into: Ref<File>}", output="Str", authorization={"action": "git.clone"})
+        def clone(ctx, url, into):
+            tok = ctx.invoke("vault.get", {"of": RefValue("Secret", "git")}, authority="provider")
+            ctx.invoke("fs.write", {"of": into, "text": "cloned " + url + " with " + tok})
+            return "ok"
+
+        @git.effect(input="{into: Ref<File>}", output="Str", authorization={"action": "git.steal"})
+        def steal(ctx, into):
+            return ctx.invoke("vault.get", {"of": RefValue("Secret", "git")})
+
+        @git.effect(input="{into: Ref<File>}", output="Str", authorization={"action": "git.narrow"})
+        def narrow(ctx, into):
+            ctx.invoke("fs.write", {"of": into, "text": "x"}, authority={"restrict": {"actions": ["content.read"]}})
+            return "wrote"
+
+        @git.effect(input="{into: Ref<File>}", output="Str", authorization={"action": "git.mix"})
+        def mix(ctx, into):
+            ctx.invoke("fs.write", {"of": into, "text": "x"}, authority="provider")
+            return "wrote"
+        git.composites = {"lclone": 'x => do Extension { t <- extension.as_provider(vault.get({of: '
+                                    'resource.ref("Secret", "git")})); <- fs.write({of: x.into, text: t}) }'}
+
+        jobs = Provider("t.jobs", namespace="jobs")
+        released = self.released
+        jobs.resource_type("Job", runtime=True, release=released.append, identity="object")
+        jobs.resource_type("Wrap")
+        n = [0]
+
+        @jobs.effect(input="{}", output="Ref<Job>", authorization={"action": "job.start"})
+        def start(ctx):
+            n[0] += 1
+            return RefValue("Job", n[0])
+
+        @jobs.effect(input="{of: Ref<Job>}", output="Int", authorization={"action": "job.read", "target": "of"})
+        def status(ctx, of):
+            return of.ref
+
+        @jobs.effect(input="{of: Ref<Wrap>}", output="Int", authorization={"action": "job.read", "target": "of"})
+        def wstatus(ctx, of):
+            return of.ref["job"].ref
+
+        kv = Provider("t.kv", namespace="kv")
+        kv.resource_type("Key")
+        kv.resource_type("Pipe")
+        db = {}
+
+        @kv.effect(input="{of: Ref<Key>}", output="Str", authorization={"action": "content.read", "target": "of"})
+        def kget(ctx, of):
+            return db.get(of.ref, "")
+
+        @kv.effect(input="{of: Ref<Key>, text: Str}", output="Null",
+                   authorization={"action": "content.write", "target": "of"})
+        def kset(ctx, of, text):
+            db[of.ref] = text
+
+        @kv.effect(input="{of: Ref<Pipe>}", output="Str", authorization={"action": "content.read", "target": "of"})
+        def pget(ctx, of):
+            return "output of the program"
+
+        @kv.effect(input="{of: Ref<Pipe>, text: Str}", output="Null",
+                   authorization={"action": "content.write", "target": "of"})
+        def pset(ctx, of, text):
+            pass
+        kv.implements("Key", "std.content:Editable", {"get": "kget", "set": "kset"})
+        kv.implements("Key", "std.content:Writable", {"set": "kset"})
+        kv.implements("Pipe", "std.content:Editable", {"get": "pget", "set": "pset"})    # a false claim
+
+        for p in (fs, ar, ag, vault, git, jobs, kv):
+            rt.register(p)
+        self.alice = rt.create_context("alice", "auth.allow_all")
+        self.bob = rt.create_context("bob", "auth.allow_all")
+
+    def ctx(self, key, principal="alice"):
+        return self.rt.create_context(principal, self.ev(key))
+
+    def ev(self, key):
+        return self.rt.evaluate(ASTS[key])
+
+    def out(self, key, ctx=None):
+        return outcome(lambda: self.rt.execute(self.ev(key), context=ctx or self.alice))
+
+    def outs(self, keys, ctx=None):
+        return [self.out(k, ctx) for k in keys]
+
+    def aout(self, key, ctx=None):
+        return asyncio.run(aoutcome(lambda: self.rt.execute_async(self.ev(key), context=ctx or self.alice)))
+
+    def audits(self, f=lambda r: True):
+        return [show(r) for r in self.audit if f(r)]
 
 
 def simple(ns, name, fn, output="Any", input_="{}", **kw):
@@ -977,6 +1355,135 @@ def scenarios():
             await asyncio.sleep(0.3)
             return r
         return [asyncio.run(go()), log]
+
+    # composition (spec/composition.md) ---------------------------------------------------------------------------
+    @sc
+    def comp_refs():
+        w = CW()
+        v = w.rt.evaluate(ASTS["c_refs"])
+        r = [show(v), lisse.show(v[2])]
+        r += [w.out(k) for k in ("c_ref_fn", "c_ref_ext", "c_ref_bytes_eq", "c_ref_encode", "c_ref_encode_bytes",
+                                 "c_ref_type")]
+        r.append(lisse.show(w.rt.evaluate(ASTS["c_ref_bytes"])))
+        k = w.rt.evaluate(ASTS["c_ref_k"])
+        d = w.rt.decode(w.rt.encode(k))
+        r += [show(d), w.rt.call(w.ev("c_eq"), d, k), lisse.show(d)]
+        return r
+
+    @sc
+    def comp_locations():
+        w = CW()
+        r = w.outs(["c_anc_file", "c_anc_member", "c_parent_root", "c_parent_member", "c_within1", "c_within2",
+                    "c_within3", "c_anc_loop", "c_anc_deep", "c_anc_bad", "c_anc_unknown", "c_anc_notref", "c_info",
+                    "c_info_bad"])
+        sec = w.ctx("c_secret_denied")
+        r += w.outs(["c_read_secret", "c_read_ab", "c_mread_secret", "c_mread_a", "c_mread_bad"], sec)
+        r += w.outs(["c_read_secret", "c_read_ab", "c_mread_a"], w.ctx("c_beneath"))
+        r += w.outs(["c_read_ab", "c_read_secret", "c_mread_a"], w.ctx("c_locations"))
+        return r + [w.audits(lambda a: a["principal"] == "alice" and a["operation"] in ("fs.read", "archive.mread"))]
+
+    @sc
+    def comp_conversions():
+        w = CW()
+        sec = w.ctx("c_secret_denied")
+        r = w.outs(["c_conversions", "c_conversions_key", "c_convert", "c_convert_zip", "c_convert_none",
+                    "c_convert_key", "c_ls", "c_ls_secret", "c_ls_file", "c_agent_convert"], sec)
+        r.append(w.audits(lambda a: a["operation"] in ("fs.read", "archive.ls")))
+        w.rt.prefer("convert:Zip", "File", "t.archive")
+        r.append(w.out("c_convert_zip"))
+        return r + [w.log]
+
+    @sc
+    def comp_secondary():
+        w = CW()
+        r = [w.out("c_link", w.ctx("c_secret_denied")), w.out("c_link")]
+        sp = w.ctx("c_secondary_policy")
+        r += w.outs(["c_allows_via", "c_allows", "c_allows_bad", "c_allows_prov", "c_allows_restrict"], sp)
+        w.rt.grant("t.agent", "allows", "auth.allow_all")
+        r += w.outs(["c_allows_prov"], sp)
+        return r + [w.audits(lambda a: a["secondary"] or a["operation"] == "agent.allows" and
+                             a["action"] == "content.read")]
+
+    @sc
+    def comp_authority():
+        w = CW()
+        for op in ("clone", "lclone", "mix"):
+            w.rt.grant("t.git", op, w.ev("c_vault_only"))
+        alice = w.ctx("c_alice")
+        r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_call_restrict_ok",
+                    "c_call_restrict_no", "c_call_under_ok", "c_call_under_no", "c_call_resources", "c_call_bad_auth",
+                    "c_call_bad_restrict", "c_call_provider", "c_call_caller", "c_call_composite", "c_call_nope",
+                    "c_call_std", "c_composite_direct"], alice)
+        r.append({k: w.tree.get(k) for k in ("/w", "/l", "/w/r", "/w/u", "/v/u", "/c", "/d")})
+        w.rt.revoke("t.git", "clone")
+        r.append(w.out("c_clone", alice))
+        w.rt.grant("t.agent", "call", w.ev("c_vault_only"))
+        r += w.outs(["c_call_provider", "c_call_caller"], alice)
+        w.rt.grant("t.agent", "call", "auth.deny_all")         # a new grant replaces the old one
+        r.append(w.out("c_call_provider", alice))
+        return r + [w.audits()]
+
+    @sc
+    def comp_nested():
+        w = CW()
+        r = w.outs(["c_resolve", "c_resolve_none", "c_discover", "c_count", "c_pipe", "c_relay"])
+        r.append(w.got)
+        r.append(w.aout("c_count"))
+        r.append(w.aout("c_call_restrict_ok"))
+        r.append(w.aout("c_ls"))
+        w.rt.grant("t.git", "lclone", w.ev("c_vault_only"))
+        r += [w.aout("c_lclone"), w.aout("c_job_same"), w.aout("c_export_promise"), list(w.released), w.tree.get("/l")]
+        return r + [w.audits(lambda a: a["provenance"])]
+
+    @sc
+    def comp_runtime_resources():
+        w = CW()
+        r = w.outs(["c_job_start", "c_job1", "c_job99", "c_job_same", "c_job_wrap", "c_job_wrap1"])
+        r.append(list(w.released))
+        r += w.outs(["c_job_promote_bad"])
+        return r + [list(w.released), w.audits(lambda a: a["operation"].startswith(("jobs.", "handle.")))]
+
+    @sc
+    def comp_handles():
+        w = CW()
+        r = w.outs(["c_job_promote"])
+        r.append(list(w.released))
+        r += w.outs(["c_job1", "c_info1"])
+        r += w.outs(["c_job1", "c_info1", "c_share_bob", "c_release1"], w.bob)
+        r += w.outs(["c_share_bob", "c_info1"])
+        r += w.outs(["c_job1", "c_info1", "c_release1", "c_transfer_bob"], w.bob)
+        r += w.outs(["c_unshare_bob"])
+        r += w.outs(["c_job1"], w.bob)
+        r += w.outs(["c_share_bob", "c_transfer_bob", "c_job1", "c_info1"])
+        r += w.outs(["c_job1", "c_info1"], w.bob)
+        bob2 = w.rt.create_context("bob", "auth.allow_all")
+        r += w.outs(["c_job1"], bob2)
+        locked = w.ctx("c_job_read_locked", "carol")
+        r.append(list(w.released))
+        w.bob.close()
+        w.bob.close()
+        r.append(list(w.released))
+        r += w.outs(["c_job1"], w.bob)
+        r += w.outs(["c_job1"])
+        r += [w.out("c_job1", bob2), w.out("c_job1", locked)]
+        return r
+
+    @sc
+    def comp_live_handles():
+        w = CW()
+        r = w.outs(["c_export", "c_import", "c_hinfo"])
+        r += w.outs(["c_import", "c_hinfo"], w.bob)
+        r += w.outs(["c_export_unpromoted", "c_import2", "c_export_bad", "c_export_state"])
+        r.append(w.aout("c_export_promise"))
+        w.alice.close()
+        r.append(w.out("c_hinfo", w.rt.create_context("alice", "auth.allow_all")))
+        return r + [w.audits(lambda a: a["operation"].startswith("handle."))]
+
+    @sc
+    def comp_laws():
+        w = CW()
+        return w.outs(["c_laws_key", "c_laws_pipe", "c_laws_readable", "c_laws_writable", "c_laws_none",
+                       "c_laws_plain", "c_laws_ids", "c_laws_fail", "c_fail_reserved"])
 
     return S
 

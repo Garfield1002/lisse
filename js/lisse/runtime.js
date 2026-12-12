@@ -22,11 +22,11 @@
   const { Host, HostCall } = L.host;
   const { is_rec, rec_keys, rec_has, rec_get, is_thenable, js_type, lib_has, lib_get } = H;
 
-  /* new Runtime(host = null, {poll, modules} = {}). host: a Host (or null: no commands); its environment
+  /* new Runtime(host = null, {poll, modules, audit} = {}). host: a Host (or null: no commands); its environment
      (namespaces, domain) is read once, here. modules: a loader, name -> source | module envelope | null
      (spec/modules.md), e.g. DictLoader({...}) or DirectoryLoader(path). */
   class Runtime extends L.hosting.Hosting {
-    constructor(host = null, { poll = null, modules = null } = {}) {
+    constructor(host = null, { poll = null, modules = null, audit = null } = {}) {
       super();
       if (host !== null && host !== undefined && !(host instanceof Host)) throw new TypeError("host must be a Lisse Host");
       this.host = host === undefined ? null : host;
@@ -37,6 +37,8 @@
         if (this._env.has(ns)) throw new Error(`the host's ${JSON.stringify(ns)} is a standard namespace of the extension library`);
         this._env.set(ns, rec);
       }
+      this.audit = audit;       // audit(record): every decision (spec/composition.md §4.3)
+      this._env.set("resource", new Map(this._env.get("resource")).set("info", L.hosting._info_native(this)));
       this.machine = L.init.machine(this._env, poll);
       this.modules = modules === null || modules === undefined ? null
         : new L.modules.Modules(modules, name => this._reserved(name), (e, b) => this._eval_module(e, b), poll);
@@ -138,7 +140,8 @@
   /* A fault from host code, rebuilt as a plain Fault of Lisse data: its code a non-empty Str (else `failed`), its
      message a Str. A host may raise `cancelled`; Lisse's own fatal codes become `failed`. */
   function host_fault(f) {
-    if (f.lisse_own && f.constructor === Fault) return f;
+    // (a fault of host code never keeps origin "program": rebuilt below without it, spec/composition.md §7.1)
+    if (f.lisse_own && f.constructor === Fault && (f.origin === null || f.origin === undefined)) return f;
     const code = f.code, msg = f.message;
     if (typeof code !== "string" || !code)
       return new Fault("failed", `the host failed with a malformed fault (${js_type(code)} code)`);

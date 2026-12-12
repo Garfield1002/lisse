@@ -15,7 +15,7 @@
 use lisse_provider::{Ctx, Effect, EffectError, Item, Json, Out, Provider};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -486,7 +486,7 @@ fn main() {
     not_dumpable();
     let repo = std::env::args().nth(1).expect("usage: cu-git REPO");
     let repo = std::fs::canonicalize(&repo).expect("cu-git: no such repository").to_string_lossy().into_owned();
-    let git = Rc::new(Git { repo });
+    let git = Arc::new(Git { repo }); // Arc: its canonicalizers run on the input thread (protocol v1)
     let mut p = Provider::new("org.lisse.coreutils.git", "git", "0.1");
     let g = git.clone();
     p.resource_type("Commit", Some(move |id: &str| g.canon_commit(id)));

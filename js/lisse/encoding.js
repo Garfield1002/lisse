@@ -120,7 +120,7 @@
         throw new Fault("unencodable", `the type constructor ${x.name} can't be encoded`);
       }
       const k = x !== undefined && x !== null && typeof x === "object" ? x.KIND : undefined;
-      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", well_formed(x.ref)], ["type", well_formed(x.type)]])]]);
+      if (k === "ref" && "ref" in x) return obj([["$ref", obj([["ref", L.refs.encode(x.ref)], ["type", well_formed(x.type)]])]]);
       if (k === "function" && typeof x.field_types === "function") return obj([["$command", x.name]]);
       return NOPARTS;
     }
@@ -658,7 +658,7 @@
       this.only(x, ["$ref"], "$ref");
       _need(_plain_json(v) && _same_keys(v, ["type", "ref"]), "$ref has a type and a ref");
       _need(_str(rec_get(v, "type"), "a reference's type") !== "", "a reference's type is a non-empty string");
-      vals.push(new L.host.RefValue(rec_get(v, "type"), _str(rec_get(v, "ref"), "a reference")));
+      vals.push(new L.host.RefValue(rec_get(v, "type"), L.refs.decode(rec_get(v, "ref"), msg => _need(false, msg))));
     }
 
     m_partial(x, v, vals, work) {

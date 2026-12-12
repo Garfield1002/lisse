@@ -44,7 +44,7 @@ class Context:
     Opaque to Lisse: no Lisse value holds one, and none can be decoded (spec/extension.md E2). Made by
     `Runtime.create_context` (administrative). `set_policy` replaces the policy (revocation: it applies from the next
     decision, to handles already handed out too)."""
-    __slots__ = ("principal", "_policy", "approve", "_runtime", "__weakref__")
+    __slots__ = ("principal", "_policy", "approve", "_runtime", "closed", "grant", "__weakref__")
 
     def __init__(self, runtime, principal, policy, approve=None):
         if not isinstance(principal, str) or not principal:
@@ -52,7 +52,14 @@ class Context:
         if approve is not None and not callable(approve):
             raise TypeError("approve is a function (request -> bool) or None (elevation is never approved)")
         self._runtime, self.principal, self.approve = runtime, principal, approve
+        self.closed, self.grant = False, None       # grant: (provider id, operation) for a provider's authority
         self.set_policy(policy)
+
+    def close(self):
+        """End the context (administrative): its context-lifetime handles are released, later executions refused."""
+        if not self.closed:
+            self.closed = True
+            self._runtime._close_context(self)
 
     def set_policy(self, policy):
         _check_policy(policy)
@@ -144,8 +151,16 @@ class Cell:
         self.value, self.revision = value, 0
         self._waiters = []
 
+    on_publish = None           # (serve) sends the value to the host
+
     def publish(self, value):
         self.value, self.revision = value, self.revision + 1
+        hook = self.on_publish
+        if hook is not None:
+            try:
+                hook(value)
+            except Exception:
+                pass
         waiters, self._waiters = self._waiters, []
         for fut in waiters:
             if not fut.done():
@@ -170,6 +185,14 @@ class Watch(Handle):
 
     def __init__(self, cell, auth=None):
         self.cell, self.auth, self.closed = cell, auth, False
+
+    def release(self):
+        f = getattr(self.cell, "on_release", None)
+        if f is not None:
+            try:
+                f()
+            except Exception:
+                pass
 
 
 class Reader:
@@ -343,6 +366,7 @@ class Provider:
         self.pures = {}             # local name -> dict(input, output, handler, doc)
         self.resource_types = {}    # name -> dict(canonicalize, interfaces)
         self.implementations = []   # (resource_type, interface_id, {op: local name})
+        self.conversions = []       # {"to": type, "source": interface id or type}
 
     def effect(self, name=None, input="{}", output="Any", authorization=None, domain=False, doc=""):
         """An operation whose calls build Extensions; the handler `handler(ctx, **args)` runs only when an execution
@@ -370,12 +394,27 @@ class Provider:
             return fn
         return reg
 
-    def resource_type(self, name, canonicalize=None, interfaces=()):
-        """A resource type this provider defines. canonicalize(id) -> the canonical id (raise to refuse it): what
-        policies see and handlers receive, so `a/../b` and `b` can't be told apart by mistake."""
+    def resource_type(self, name, canonicalize=None, interfaces=(), parent=None, runtime=False, release=None,
+                      identity="location"):
+        """A resource type this provider defines (spec/composition.md §1-§2). canonicalize(id) -> the canonical id
+        (raise to refuse it): what policies see and handlers receive, so `a/../b` and `b` can't be told apart by
+        mistake; ids may be structured (their nested references arrive canonical). parent(canonical id) -> a
+        RefValue or None: the location containing it (pure and cheap, like canonicalize). runtime=True: references
+        of this type exist only while the host's handle table has them (made by this provider's results);
+        release(id) is called when one's lifetime ends. identity: "location" | "object" | "content"."""
         if not isinstance(name, str) or not name:
             raise TypeError("a resource type is a non-empty str")
-        self.resource_types[name] = {"canonicalize": canonicalize, "interfaces": list(interfaces)}
+        if identity not in ("location", "object", "content"):
+            raise ValueError("identity is 'location', 'object' or 'content'")
+        self.resource_types[name] = {"canonicalize": canonicalize, "interfaces": list(interfaces), "parent": parent,
+                                     "runtime": bool(runtime), "release": release, "identity": identity}
+
+    def conversion(self, to, source):
+        """Declare that any reference whose type is (or implements the interface) `source` converts to a reference
+        of this provider's type `to`: ref(to, {of: r}) (spec/composition.md §1.5)."""
+        if not isinstance(to, str) or not to or not isinstance(source, str) or not source:
+            raise TypeError("conversion(to, source): a resource type and an interface id (or a type)")
+        self.conversions.append({"to": to, "source": source})
 
     def implements(self, resource_type, interface, operations):
         """Register an implementation of interface (its stable id, "std.content:Readable") for resource_type, which
@@ -396,10 +435,12 @@ class Provider:
                                for n, e in sorted(self.effects.items())]
                 + [{"name": n, "kind": "pure", "input": _src(e["input"]), "output": _src(e["output"]),
                     "doc": e["doc"]} for n, e in sorted(self.pures.items())],
-                "resource_types": [{"name": n, "interfaces": r["interfaces"]}
+                "resource_types": [{"name": n, "interfaces": r["interfaces"], "parent": r.get("parent") is not None,
+                                    "runtime": bool(r.get("runtime")), "identity": r.get("identity", "location")}
                                    for n, r in sorted(self.resource_types.items())],
                 "implements": [{"resource_type": r, "interface": i, "operations": ops}
-                               for r, i, ops in self.implementations]}
+                               for r, i, ops in self.implementations],
+                "conversions": list(self.conversions)}
 
 
 def _src(t):
@@ -408,35 +449,95 @@ def _src(t):
 
 class EffectContext:
     """What a handler receives (trusted, from the runtime, never from the caller): the principal, the operation,
-    `allows(action, ref)` for a domain operation to restrict itself to the authorized domain, and `cancelled`."""
+    `allows(action, ref)` for a domain operation to restrict itself (and for secondary accesses, with `via`),
+    `cancelled`, and the composition API (spec/composition.md §3): `invoke`, `resolve`, `call`, `discover`,
+    `convert`, host streams (`read`, `write`, `close`, `abort`, `pipe`) and watches (`snapshot`, `next`).
+
+    Every call is an invocation of the same execution, decided by the host under `authority`: "caller" (default:
+    the running invocation's own authority), "provider" (the administrator's grant for this operation only:
+    runtime.grant) or {"restrict": {"actions": [glob], "resources": [Ref], "under": [Ref]}} (the caller's authority
+    and that grant). Under execute_async any of them may give an awaitable (an asynchronous handler awaits it)."""
 
     def __init__(self, runtime, execution, op, state):
         self._rt, self._exec, self._op, self._state = runtime, execution, op, state
-        self.principal = execution.context.principal if execution.context is not None else None
+        ctx = (state.authority if state is not None and state.authority is not None else execution.context)
+        self.principal = getattr(ctx, "principal", ctx if type(ctx) is str else None)
         self.operation = op.name
 
-    def allows(self, action, ref, args=None):
-        """Would the current context allow `action` on resource `ref` (a RefValue or (type, id))? A reference to a
+    # authorization ---------------------------------------------------------------------------------------------
+    def allows(self, action, ref, args=None, via=None, authority="caller"):
+        """Would the current authority allow `action` on resource `ref` (a RefValue or (type, id))? A reference to a
         resource type of another provider is canonicalized first (anything that can't be validated is refused); a
         provider's own references are taken as it gives them (it is trusted, and it is the one that canonicalizes
-        them). Under execute_async, a reference a busy provider process would canonicalize is refused (it never
+        them). `via` (references the operation went through) makes it a secondary access (spec/composition.md
+        §4.4). Under execute_async, a reference a busy provider process would canonicalize is refused (it never
         waits: docs/PROTOCOL.md)."""
-        from .host import RefValue
-        if not isinstance(ref, RefValue):
-            ref = RefValue(*ref)
-        try:
-            own = self._rt.rtypes.get(ref.type, (None,))[0] == self._op.provider
-            ref = ref if own else self._rt._canonical(ref)
-            if own and ref.type not in self._rt.rtypes:
-                return False
-        except Fault:
-            return False
-        d = self._rt._decide(self._exec, self._state, self._op, args if args is not None else {}, [ref], action)
-        return d == "allow"
+        return self._rt._ctx_allows(self, action, ref, args, via, authority)
+
+    def allows_each(self, action, rtype, ids, via=None, authority="caller"):
+        return [self.allows(action, (rtype, i), via=via, authority=authority) for i in ids]
 
     @property
     def cancelled(self):
         return self._exec.done
+
+    # composition -----------------------------------------------------------------------------------------------
+    def invoke(self, operation, args=None, authority="caller"):
+        """Invoke any operation (its full name, "ns.op"), as the program would: decided, with this invocation in
+        its provenance. Gives host data, a RefValue, Bytes, a StreamHandle (a live stream) or a Watch."""
+        return self._rt._nested_invoke(self, operation, dict(args or {}), authority)
+
+    def resolve(self, interface, ref):
+        """The implementation of `interface` for `ref`: {name: {"operation": full name, "bind": {arg: ref}}}
+        (invoke one with its bind merged into the arguments, or use `call`)."""
+        return self._rt._nested_resolve(self, interface, ref)
+
+    def call(self, interface, ref, name, args=None, authority="caller"):
+        """resolve + invoke one operation of the implementation, bound to ref."""
+        def go(d):
+            if name not in d:
+                raise Fault("no_implementation", f"{interface} for {getattr(ref, 'type', '?')} has no {name}")
+            return self.invoke(d[name]["operation"], dict(d[name]["bind"], **(args or {})), authority)
+        return _then(self.resolve(interface, ref), go)
+
+    def discover(self, interface, args=None):
+        return self._rt._nested_discover(self, interface, dict(args or {}))
+
+    def convert(self, ref, to):
+        return self._rt._nested_std(self, "resource.convert", {"ref": ref, "to": to})
+
+    def read(self, stream):
+        """The next item of a host stream (a StreamHandle), or END."""
+        return self._rt._nested_stream(self, "read", stream)
+
+    def write(self, stream, item):
+        return self._rt._nested_stream(self, "write", stream, item)
+
+    def close(self, stream):
+        return self._rt._nested_stream(self, "close", stream)
+
+    def abort(self, stream):
+        return self._rt._nested_stream(self, "abort", stream)
+
+    def pipe(self, source, sink):
+        """Copy a host reader into a host writer on the host side (decided per item; closes both); gives the count."""
+        return self._rt._nested_stream(self, "pipe", source, sink)
+
+    def snapshot(self, watch):
+        return self._rt._nested_watch(self, watch, None)
+
+    def next(self, watch, after):
+        return self._rt._nested_watch(self, watch, after)
+
+
+def _then(r, f):
+    """f(r) now, or after awaiting r."""
+    if inspect.isawaitable(r):
+        async def go():
+            x = f(await r)
+            return (await x) if inspect.isawaitable(x) else x
+        return go()
+    return f(r)
 
 
 # Whether the code running now belongs to an asynchronous execution (execute_async): an operation that would block
@@ -453,10 +554,16 @@ class Execution:
         self.context, self.count, self.max = context, 0, max_effects
         self.tasks, self.handles, self.done = [], [], False
         self.waits = []             # asynchronous releases started during the execution, awaited at its end
+        self.imported = []          # live handles of other executions imported here (handle.import)
+        self.wire = {}              # provider id -> {number: handle} given to that provider process
 
     def own(self, h):
         self.handles.append(h)
         return h
+
+    def sees(self, h):
+        """May this execution use live handle h (made here, or imported)?"""
+        return any(x is h for x in self.handles) or any(x is h for x in self.imported)
 
 
 # ------------------------------------------------------------------------------------------------ registry

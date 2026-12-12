@@ -177,3 +177,171 @@ description is identical).
 * Remote providers on other machines: the protocol is transport-agnostic (lines and frames), but only pipes to a
   local process are implemented. Authority never crosses: the provider receives the principal's name, never a
   context.
+
+# Version 1 (2026-12-11): composition
+
+Version 1 extends version 0; a version-0 provider still works unchanged (the host treats it as non-concurrent and
+offers it none of the callbacks below, which it can't send anyway). spec/composition.md is the semantics; this is
+the wire. A provider announces version 1 in its manifest:
+
+```json
+{"protocol": 1, "concurrent": true, "write_frames": true, "cancel": true, ...,
+ "resource_types": [{"name": "Member", "canonicalize": true, "parent": true, "runtime": false,
+                     "identity": "location"}],
+ "conversions": [{"to": "Archive", "source": "cu.content:Openable"}]}
+```
+
+## Values
+
+* A reference id is any wire value (spec/composition.md §1.1): `{"$ref": {"type": T, "ref": W}}`, `W` a string as
+  before, or a number, boolean, null, list, object (escaped with `$record` if it has `$` keys), bytes
+  (`{"$bytes": b64}`) or a nested `$ref`.
+* `{"$stream": n}` / `{"$watch": n}`: a host handle (a live stream or watch) numbered `n` by the host, inside
+  arguments, callback results and provider results. Usable by this provider, through callbacks, for the execution
+  that gave it (any of its requests); anything else is refused (`closed`).
+
+## Concurrency (`"concurrent": true`)
+
+The host may send any number of requests before their answers; the provider answers each (by `id`) in any order,
+and serves them concurrently (both SDKs: a thread per request). Every provider-to-host call carries `"in": id`, the
+request it is made for; the host answers it with `{"reply": k, ...}` (call numbers `k` are unique per connection).
+Cancels are per request: the provider keeps the **set** of cancelled ids it is serving (version 0's "highest id"
+rule applies only to a non-concurrent provider). Streams a provider made are used by one request at a time (the host
+never reads one stream twice at once). To a non-concurrent provider the host sends one request at a time, as in
+version 0; a nested call that would need a second one (reentrancy) is refused (`failed`).
+
+## Host to provider (new)
+
+| message | meaning |
+|---|---|
+| `{"id": n, "method": "canonicalize", "type": T, "ref": W}` | as before; `W` any wire id, its nested references already canonical; the answer is the canonical wire id |
+| `{"id": n, "method": "parent", "type": T, "ref": W}` | the canonical id's parent: a `$ref` or `null` (types with `"parent": true` only) |
+| `{"id": n, "method": "release", "type": T, "ref": W}` | a runtime resource's lifetime ended (types with `"runtime": true`): free it. Answered `null` |
+| `{"id": n, "method": "unwatch", "cell": c}` | the host no longer watches cell `c`: stop publishing it. Answered `null` |
+
+`canonicalize` and `parent` are pure and cheap: a version-1 provider answers them **at any time**, even while it
+serves another request and even when it isn't concurrent (both SDKs answer them on the thread that reads the input).
+The host sends them without waiting for the provider's request slot, for instance to locate a resource while the
+same provider's request waits for the answer to an `allows` call. So they are never refused as busy or reentrant.
+
+## Provider to host (new)
+
+Results: `{"id": n, "cell": c, "value": V}`: the result is a live value (a Watch for the program); later
+`{"publish": c, "value": V}` (no id, any time, never answered) publishes a new value; `{"id": n, "result": {"$stream":
+h}}` returns a host stream the provider was given (the caller gets that stream).
+
+Calls (all `{"call": k, "in": n, "method": M, ...}`; `"authority"` is optional everywhere, default `"caller"`, else
+`"provider"` or `{"restrict": {"actions": [glob], "resources": [ref], "under": [ref]}}`):
+
+| method | fields | reply |
+|---|---|---|
+| `allows` | `action, ref, via?: [ref], authority?` | `{"result": Bool}` (as before; `via` makes it a secondary access) |
+| `allows_each` | `action, type, refs, via?, authority?` | `{"result": [Bool]}` |
+| `invoke` | `operation` (full name `ns.op`), `args`, `authority?` | `{"result": V}`, `{"bytes": k}` + frame, or `{"error": {code, message}}` |
+| `resolve` | `interface, ref` | `{"result": {op: {"operation": full name, "bind": {arg: ref}}}}` (the operations bound to the reference; invoke them with `bind` merged into the arguments) |
+| `discover` | `interface, args` | `{"result": [{op: full name}]}` |
+| `convert` | `ref, to` | `{"result": $ref}` |
+| `read` | `stream: h` | `{"item": V}`, `{"bytes": k}` + frame, or `{"end": true}` |
+| `write` | `stream: h, item` (or `bytes: k` + frame) | `{"result": null}` |
+| `close` / `abort` | `stream: h` | `{"result": null}` |
+| `pipe` | `source: h, sink: h` | `{"result": count}` (host-side copy; bytes never cross this connection) |
+| `snapshot` / `next` | `watch: h`, `after` (next) | `{"result": {"value": V, "revision": Int}}` |
+| `cancel` | `target: k2` | none: the host gives up the provider's outstanding call `k2` if it can (an asynchronous execution: the reply is then an error `cancelled`); a call already being answered synchronously runs to its end and is answered normally, so a provider must accept either reply |
+
+Every reply may be `{"reply": k, "error": {"code": C, "message": M}}` (a nested invocation's fault: the provider
+decides what to do with it; it is not the request's failure unless the provider returns it). A provider's frames
+after a call line (`write` with `bytes`) are read like the host's.
+
+Every call is decided by the host as an invocation of the request's execution (spec/composition.md §4): the
+request's authority (or the one the call names), with the request's invocation appended to the provenance.
+Callbacks are answered only while their request (`in`) is outstanding; after its answer they are refused.
+
+## Wire details the SDKs fix
+
+Points the tables above leave open, as `sdk/rust` implements them (a host must accept them):
+
+* **A provider's `cancel`** is `{"call": k, "in": n, "method": "cancel", "target": k2}`: `k` is a call number of
+  its own (it is never answered), `target` the call to cancel.
+* **References in a call's fields** are values, `{"$ref": {"type": T, "ref": W}}` (`via`, `resolve`'s and
+  `convert`'s `ref`, a restriction's `resources` and `under`), but for `allows`' `ref`, the bare
+  `{"type": T, "ref": W}` it was in version 0. The SDK reads either form in a reply.
+* `allows_each`'s `refs` are wire ids (`W`), possibly structured.
+* A host's reply with `bytes` (`invoke`, `read`) is followed by its frame, as a request's `write` is.
+* `parent` of a type without a parent function, or `canonicalize` of an id a type's canonicalizer can't read (a
+  structured id given to a string-only canonicalizer), is the error `arg`. `release` and `unwatch` are answered
+  `null` whatever the id.
+* A non-concurrent provider that receives a request while its request waits for a reply (reentrancy the host should
+  have refused) answers it at once with the error `failed`, so neither side waits forever (`canonicalize` and
+  `parent` excepted: they are answered at any time).
+* A cell published before the request returning it is answered keeps the latest value and publishes it right after
+  the answer. The `publish` lines of a cell stop once `unwatch` is answered; a cancelled request's cell never starts.
+* A concurrent provider keeps a cancel of an id higher than any request it has read (it can arrive before its request)
+  and ignores a cancel of an id it has already answered.
+
+## Rust SDK
+
+`sdk/rust` (std only) implements version 1; a provider written for version 0 compiles and behaves as before (its
+manifest now says `"protocol": 1`, `"concurrent": false`, and its calls carry `"in"`, which a version-0 host ignores).
+
+```rust
+let mut p = Provider::new("org.example.shout", "shout", "1.0");
+p.concurrent();                                                   // optional: a thread per request
+p.resource(ResourceType::new("Member")                            // version-1 resource types
+    .canonicalize(|id: &Json| canonical(id))                      // any wire id -> canonical id (None refuses)
+    .parent(|id: &Json| parent_of(id))                            // pure: Option<Ref>
+    .identity(Identity::Location));                               // .runtime(|id| free(id)) for runtime types
+p.conversion("Archive", "cu.content:Openable");
+p.effect_concurrent(Effect::new("open", "{of: Ref<Any>}", "Any").action("content.read").target("of"),
+    |ctx, args| {
+        let of = args.get("of")?.to_ref()?;
+        let h = match ctx.open_interface("cu.content:Openable", "open", &of, Json::Null, &Authority::Caller)? {
+            Item::Value(v) => HostStream::from_json(&v)?,
+            Item::Bytes(_) => return Err(EffectError::new("type", "not a stream")),
+        };
+        Ok(Out::Source(Box::new(move |ctx: &Ctx| ctx.read(&h))))  // each read reads h during that read
+    });
+p.serve();
+```
+
+* **Values.** `Ref { rtype, id: Json }` (`Ref::new`, `Ref::str`, `to_json` for `$ref`, `wire` for the bare form,
+  `Ref::from_json` reads both, `id_str`); `Json::reference_to(type, id)`, `Json::to_ref`, `Json::ref_wire_id`,
+  `Json::bytes(&[u8])` / `as_bytes` (`{"$bytes"}`), `Json::record(map)` / `fields()` (`$record` escaping),
+  `base64_encode` / `base64_decode`.
+* **Manifest.** `Provider::concurrent()`, `resource(ResourceType)` (`canonicalize`, `parent`, `runtime(release)`,
+  `identity(Identity::{Location, Object, Content})`), `conversion(to, source)`; `resource_type(name, canonicalize)`
+  is the version-0 form (string ids only).
+* **Calls** (`Ctx`, all blocking until the host replies; a reply's error is the `Err`): `allows(action, type, id)`,
+  `allows_ref(action, &Ref, via: &[Ref], &Authority) -> bool`, `allows_each(action, type, &[String])`,
+  `allows_each_ref(action, type, &[Json], via, &Authority) -> Vec<bool>`, `invoke(op, args, &Authority) ->
+  Result<Item>` (a value, or a frame as `Item::Bytes`), `resolve(interface, &Ref) -> BTreeMap<String, Bound>`,
+  `invoke_bound(&Bound, args, &Authority)` (bind merged in), `open_interface(interface, op, &Ref, args,
+  &Authority)`, `discover(interface, args) -> Vec<BTreeMap<String, String>>`, `convert(&Ref, to) -> Ref`,
+  `read(&HostStream) -> Option<Item>`, `write(&HostStream, Item)` (bytes as a frame), `close`, `abort`,
+  `pipe(&source, &sink) -> i64`, `snapshot(&HostWatch)` / `next(&HostWatch, after) -> Revision {value, revision}`.
+  `Ctx::call(method, fields, frame) -> Pending` is the low-level form: `Pending::wait`, `wait_timeout`, `cancel`
+  (or `canceller()` for another thread). `Authority::{Caller, Provider, Restrict {actions, resources, under}}`.
+* **Host handles.** `HostStream::from_json(&args["s"])` / `HostWatch::from_json`: plain numbers, usable through any
+  later `Ctx` of the provider (the host decides). A handler returns one it was given as `Out::Value(h.to_json())`.
+* **Results.** `Out::Value`, `Bytes`, `Stream`, `Reader`, `Writer` as before; `Out::Source(Box<dyn FnMut(&Ctx) ->
+  Result<Option<Item>, EffectError>>)`: a reader given the context of each `read` request (it may call the host for
+  that read); `Out::Cell(ctx.cell(), first)`: a `Cell` (`Send + Sync + Clone`) whose `publish(v)` sends
+  `{"publish": c, "value": v}` from any thread and returns false once unwatched. `Sink::write_in` / `finish_in` give
+  a writer the context of its `write` / `close` request (they default to `write` / `finish`).
+* **Concurrency.** Without `concurrent()`, requests are served one at a time on the serving thread, with `FnMut`
+  handlers and non-`Send` streams, exactly as in version 0 (cancels: the highest id), and every call above works.
+  With it, one dispatcher thread reads the input, each request runs on a thread of its own, replies are routed to
+  the waiting thread by call number, and cancels are a set of ids. Every operation must then be registered with
+  `effect_concurrent` (`Fn + Send + Sync`; `serve` panics otherwise). A
+  stream a handler returns need not be `Send`: it stays on the thread that made it, which serves its reads and
+  writes one at a time until it ends (a thread per open stream). `Ctx` is `Send + Sync`.
+* **`canonicalize` and `parent` at any time.** The thread that reads the input answers them as soon as they arrive,
+  in both modes, whatever is being served. So canonicalizers and parent functions are `Send`:
+  `ResourceType::canonicalize` / `parent` take `Fn + Send + Sync`, and the version-0 `resource_type(name,
+  canonicalize)` now takes `FnMut(&str) -> Option<String> + Send` (run under a lock of its own). `release` runs where
+  requests run.
+* `serve_io(input, output)` takes a `Write + Send` output (every thread writes through one lock, a line and its
+  frame together). A panic in a handler, a canonicalizer, a parent or release function, or a stream fails that
+  request only.
+
+`sdk/rust/examples/compose.rs` is a complete concurrent provider (an Openable opened through the host and read
+lazily, a host-side `pipe`, a stream returned as is, a cell, a secondary access with `via`).
