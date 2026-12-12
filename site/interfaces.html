@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Write generic code — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="write-generic-code">Write generic code</h1>
+<p class="lead">An interface lets code work with every app that implements it, including apps written later by
+someone else. This is how independent apps compose in Lisse.</p>
+<h2 id="what-an-interface-is">What an interface is</h2>
+<p>An interface is a name and a set of operations. In the <a href="tour.html">tour</a>, <code>tags:Taggable</code> has two:</p>
+<table><thead><tr><th>operation</th><th>does</th></tr></thead><tbody><tr><td><code>find({tag})</code></td><td>everything tagged <code>tag</code></td></tr><tr><td><code>add({tag})</code></td><td>tags one resource</td></tr></tbody></table>
+<p>Nobody has to register the interface itself. It is an agreement: a provider that implements <code>tags:Taggable</code> for its resources promises operations with these shapes. By convention the name is <code>module:Name</code>, after the module that documents it (<code>tags</code> here).</p>
+<h2 id="implementing-one">Implementing one</h2>
+<p>A provider maps the interface's operations to its own, for one of its resource types:</p>
+<pre class="code python"><code>notes_app.implements(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;tags:Taggable&quot;</span>, {<span class="s">&quot;find&quot;</span>: <span class="s">&quot;find&quot;</span>, <span class="s">&quot;add&quot;</span>: <span class="s">&quot;tag&quot;</span>})
+bookmarks_app.implements(<span class="s">&quot;Link&quot;</span>, <span class="s">&quot;tags:Taggable&quot;</span>, {<span class="s">&quot;find&quot;</span>: <span class="s">&quot;tagged&quot;</span>, <span class="s">&quot;add&quot;</span>: <span class="s">&quot;label&quot;</span>})</code></pre>
+<p>The two apps name their operations differently (<code>notes.tag</code>, <code>bookmarks.label</code>). Through the interface, both are simply <code>add</code>. A provider can implement an interface for a resource type it doesn't own too: an adapter for someone else's data.</p>
+<h2 id="using-one-resolve-and-discover">Using one: <code>resolve</code> and <code>discover</code></h2>
+<p>When you <strong>have a reference</strong>, <code>interfaces.resolve</code> gives you its implementation, with the reference already filled in:</p>
+<pre class="code lisse"><code><span class="k">do</span> {
+  t &lt;- interfaces.resolve(<span class="s">&quot;tags:Taggable&quot;</span>, ref(<span class="s">&quot;Link&quot;</span>, <span class="s">&quot;pasta&quot;</span>));
+  _ &lt;- t.add({tag: <span class="s">&quot;dinner&quot;</span>});
+  found &lt;- bookmarks.tagged({tag: <span class="s">&quot;dinner&quot;</span>});
+  found
+}
+<span class="c">// =&gt; [ref(&quot;Link&quot;, &quot;pasta&quot;)]</span></code></pre>
+<p><code>t.add({tag: &quot;dinner&quot;})</code> became <code>bookmarks.label({of: ref(&quot;Link&quot;, &quot;pasta&quot;), tag: &quot;dinner&quot;})</code>. The code would be the same for a note.</p>
+<p>When you <strong>want everything</strong>, <code>interfaces.discover</code> gives every implementation that the client may use with the given arguments:</p>
+<pre class="code lisse"><code><span class="k">do</span> {
+  apps &lt;- interfaces.discover(<span class="s">&quot;tags:Taggable&quot;</span>, {tag: <span class="s">&quot;finance&quot;</span>});
+  found &lt;- traverse(apps, app =&gt; app.find({tag: <span class="s">&quot;finance&quot;</span>}));
+  concat(found)
+}
+<span class="c">// =&gt; [ref(&quot;Link&quot;, &quot;sheet&quot;), ref(&quot;Note&quot;, &quot;q3&quot;)]</span></code></pre>
+<p>Discovery asks the policy. Under a client that may only use the notes app, the bookmarks app isn't skipped after the fact: it is never called at all.</p>
+<pre class="code lisse"><code><span class="k">do</span> {
+  apps &lt;- interfaces.discover(<span class="s">&quot;tags:Taggable&quot;</span>, {tag: <span class="s">&quot;finance&quot;</span>});
+  found &lt;- traverse(apps, app =&gt; app.find({tag: <span class="s">&quot;finance&quot;</span>}));
+  concat(found)
+}
+<span class="c">// =&gt; [ref(&quot;Note&quot;, &quot;q3&quot;)]</span></code></pre>
+<p>Precisely: <code>discover(I, args)</code> keeps the implementations whose operations that accept exactly <code>args</code> the policy allows. Here only <code>find</code> accepts <code>{tag}</code>, so only <code>find</code> is checked. Each later call is decided again.</p>
+<h2 id="ship-generic-code-as-a-module">Ship generic code as a module</h2>
+<p>A module is a file of <code>let</code> declarations that programs use by name. Generic code usually lives in one, written by someone who owns no data at all:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+<span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+tags = <span class="s">&#x27;&#x27;</span>&#x27;
+let tagged = tag =&gt; do {
+  apps &lt;- interfaces.discover(<span class="s">&quot;tags:Taggable&quot;</span>, {tag: tag});
+  found &lt;- traverse(apps, app =&gt; app.find({tag: tag}));
+  concat(found)
+};
+<span class="s">&#x27;&#x27;</span>&#x27;
+rt, clients = runtime(modules=lisse.<span class="y">DictLoader</span>({<span class="s">&quot;tags&quot;</span>: tags}))
+print(lisse.show(rt.execute(rt.run(<span class="s">&#x27;tags.tagged(&quot;recipes&quot;)&#x27;</span>), context=clients[<span class="s">&quot;alice&quot;</span>])))
+<span class="c"># -&gt; [ref(&quot;Link&quot;, &quot;pasta&quot;), ref(&quot;Note&quot;, &quot;pizza&quot;)]</span></code></pre>
+<p><code>lisse.DirectoryLoader(path)</code> reads modules from <code>name.lis</code> files instead. Loading a module never performs an operation.</p>
+<h2 id="when-two-apps-implement-the-same-thing">When two apps implement the same thing</h2>
+<p>If two providers implement one interface for the same resource type, <code>resolve</code> can't guess: it fails with the fault <code>ambiguous</code>. The host chooses, explicitly:</p>
+<pre class="code python"><code>rt.prefer(<span class="s">&quot;tags:Taggable&quot;</span>, <span class="s">&quot;Note&quot;</span>, <span class="s">&quot;org.example.notes&quot;</span>)</code></pre>
+<p>The order in which providers were registered never decides, so installing a new plugin can't silently take over.</p>
+<h2 id="interfaces-with-types-and-laws">Interfaces with types and laws</h2>
+<p>An interface can also be declared as a value, with the types of its operations and <strong>laws</strong>: small Lisse checks that every implementation should pass. The standard library declares three this way:</p>
+<table><thead><tr><th>interface</th><th>operations</th><th>law</th></tr></thead><tbody><tr><td><code>interfaces.Readable</code> (<code>std.content:Readable</code>)</td><td><code>get()</code> gives text</td><td>reading twice gives the same text</td></tr><tr><td><code>interfaces.Writable</code> (<code>std.content:Writable</code>)</td><td><code>set({text})</code></td><td>a set succeeds</td></tr><tr><td><code>interfaces.Editable</code> (<code>std.content:Editable</code>)</td><td>both</td><td>after <code>set({text})</code>, <code>get()</code> gives <code>text</code></td></tr></tbody></table>
+<p>Resolving a typed interface checks the implementation's shape. <code>interfaces.laws(I, ref, sample)</code> runs every law against one implementation, which makes it a shared conformance test. Details are in <a href="https://github.com/Garfield1002/lisse/blob/main/spec/composition.md">spec/composition.md</a> (§5).</p>
+<div class="planned">
+<p>The standard catalogue of interfaces is still provisional: only the three above are in <code>std</code>, and
+which others become standard is an open question (<a href="status.html">what works today</a>).</p>
+</div>
+<h2 id="the-full-story">The full story</h2>
+<p><a href="example.html">The worked example</a> builds this end to end: a notes app, a third-party tagging module, an HTTP server with one endpoint, and a git plugin that joins later without any change to the rest.</p>
+<p>Next: <a href="portable.html">send programs anywhere</a>.</p>
+<nav class="pager"><a class="prev" href="policies.html"><span>Previous</span>Decide what runs</a><a class="next" href="portable.html"><span>Next</span>Send programs anywhere</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html" class=here>Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

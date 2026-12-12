@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The language — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="the-language">The language</h1>
+<p class="lead">The part of Lisse that computes: values, functions, choices and types. No apps are involved, so
+every example here runs anywhere, including the <a href="repl.html">playground</a>.</p>
+<p>Lisse is small on purpose. A program is one expression. It can't change a value once made, and on its own it has no side effects. Anything that touches the outside world goes through operations, which the <a href="tour.html">tour</a> covers.</p>
+<p>To run something from Python:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+print(lisse.show(lisse.<span class="y">Runtime</span>().run(<span class="s">&quot;[1, 2, 3] |&gt; map(_ * 10)&quot;</span>)))     <span class="c"># -&gt; [10, 20, 30]</span></code></pre>
+<h2 id="values">Values</h2>
+<p>Numbers, strings, <code>true</code> and <code>false</code>, <code>null</code>, lists and records. <code>let</code> gives a value a name for the rest of the program.</p>
+<pre class="code lisse"><code><span class="k">let</span> ada = {name: <span class="s">&quot;Ada&quot;</span>, born: <span class="n">1815</span>, langs: [<span class="s">&quot;en&quot;</span>, <span class="s">&quot;fr&quot;</span>]};
+{name: upper(ada.name), age_in_1850: <span class="n">1850</span> - ada.born, langs: len(ada.langs)}
+<span class="c">// =&gt; {age_in_1850: 35, langs: 2, name: &quot;ADA&quot;}</span></code></pre>
+<p>Records show their fields in alphabetical order. Values never change: <code>merge</code> gives a new record and leaves the old one alone.</p>
+<pre class="code lisse"><code><span class="k">let</span> p = {x: <span class="n">1</span>, y: <span class="n">2</span>};
+[merge(p, {y: <span class="n">5</span>}), p]
+<span class="c">// =&gt; [{x: 1, y: 5}, {x: 1, y: 2}]</span></code></pre>
+<p><code>let</code> can also take a value apart:</p>
+<pre class="code lisse"><code><span class="k">let</span> {x, y} = {x: <span class="n">3</span>, y: <span class="n">4</span>};
+<span class="k">let</span> [first, second] = [<span class="s">&quot;a&quot;</span>, <span class="s">&quot;b&quot;</span>];
+[x * y, first + second]
+<span class="c">// =&gt; [12, &quot;ab&quot;]</span></code></pre>
+<h2 id="functions">Functions</h2>
+<p><code>x =&gt; ...</code> is a function. Parameters can have types and default values.</p>
+<pre class="code lisse"><code><span class="k">let</span> greet = (name: <span class="y">Str</span>, greeting = <span class="s">&quot;Hello&quot;</span>) =&gt; greeting + <span class="s">&quot;, &quot;</span> + name + <span class="s">&quot;!&quot;</span>;
+[greet(<span class="s">&quot;Ada&quot;</span>), greet(<span class="s">&quot;Alan&quot;</span>, <span class="s">&quot;Hi&quot;</span>)]
+<span class="c">// =&gt; [&quot;Hello, Ada!&quot;, &quot;Hi, Alan!&quot;]</span></code></pre>
+<p>A function that calls itself is declared with <code>letrec</code>:</p>
+<pre class="code lisse"><code><span class="k">letrec</span> fact = n =&gt; <span class="k">if</span> n &lt;= <span class="n">1</span> <span class="k">then</span> <span class="n">1</span> <span class="k">else</span> n * fact(n - <span class="n">1</span>);
+fact(<span class="n">10</span>)
+<span class="c">// =&gt; 3628800</span></code></pre>
+<h2 id="pipelines">Pipelines</h2>
+<p><code>|&gt;</code> passes a value to the next function: <code>x |&gt; f(a)</code> means <code>f(x, a)</code>. Inside an argument, <code>_</code> stands for "the item": <code>filter(_ % 2 == 0)</code> keeps the even numbers.</p>
+<pre class="code lisse"><code>range(<span class="n">1</span>, <span class="n">11</span>)
+  |&gt; filter(_ % <span class="n">2</span> == <span class="n">0</span>)
+  |&gt; map(_ * _)
+  |&gt; sum
+<span class="c">// =&gt; 220</span></code></pre>
+<p>Both <code>_</code> in <code>_ * _</code> are the same item, so that squares each number. The library has the usual list, record and string functions: <code>map</code>, <code>filter</code>, <code>reduce</code>, <code>sort_by</code>, <code>group_by</code>, <code>find</code>, <code>keys</code>, <code>merge</code>, <code>split</code>, <code>join</code>, <code>upper</code> and more (see <a href="reference.html#the-standard-library">the reference</a>).</p>
+<pre class="code lisse"><code><span class="k">let</span> orders = [{who: <span class="s">&quot;ada&quot;</span>, total: <span class="n">30</span>}, {who: <span class="s">&quot;alan&quot;</span>, total: <span class="n">12</span>}, {who: <span class="s">&quot;ada&quot;</span>, total: <span class="n">5</span>}];
+orders |&gt; filter(_.total &gt; <span class="n">10</span>) |&gt; map(_.who)
+<span class="c">// =&gt; [&quot;ada&quot;, &quot;alan&quot;]</span></code></pre>
+<h2 id="choices">Choices</h2>
+<p><code>if ... then ... else</code> chooses between two values. For more shapes, use <strong>tagged values</strong>: a name with an optional payload, like <code>#circle(2)</code> or <code>#empty</code>. <code>match</code> picks the arm that fits.</p>
+<pre class="code lisse"><code><span class="k">let</span> area = shape =&gt; <span class="k">match</span> shape {
+  <span class="t">#circle</span>(r) =&gt; <span class="n">3.14</span> * r * r,
+  <span class="t">#rect</span>({w, h}) =&gt; w * h,
+  <span class="t">#empty</span> =&gt; <span class="n">0</span>
+};
+[<span class="t">#circle</span>(<span class="n">1</span>), <span class="t">#rect</span>({w: <span class="n">2</span>, h: <span class="n">3</span>}), <span class="t">#empty</span>] |&gt; map(area)
+<span class="c">// =&gt; [3.14, 6, 0]</span></code></pre>
+<h2 id="missing-values-and-failures">Missing values and failures</h2>
+<p>Lisse keeps three situations apart, each with its own tagged values:</p>
+<table><thead><tr><th>situation</th><th>values</th><th>example</th></tr></thead><tbody><tr><td>there may be no value</td><td><code>some(x)</code> or <code>none</code></td><td><code>find(xs, _ &gt; 5)</code></td></tr><tr><td>something succeeded or failed</td><td><code>ok(x)</code> or <code>err(reason)</code></td><td>parsing, validating</td></tr><tr><td>the information isn't available</td><td><code>known(x)</code> or <code>unknown(reason)</code></td><td>a sensor that is offline</td></tr></tbody></table>
+<p><code>??</code> gives a default for a missing value. <code>?.</code> reads a field that may not be there.</p>
+<pre class="code lisse"><code><span class="k">let</span> xs = [<span class="n">3</span>, <span class="n">9</span>, <span class="n">4</span>];
+[find(xs, _ &gt; <span class="n">5</span>), find(xs, _ &gt; <span class="n">50</span>), max(xs) ?? <span class="n">0</span>, {a: <span class="n">1</span>}?.b ?? <span class="s">&quot;none here&quot;</span>]
+<span class="c">// =&gt; [some(9), none, 9, &quot;none here&quot;]</span></code></pre>
+<h2 id="steps-that-may-stop">Steps that may stop</h2>
+<p>A <code>do</code> block runs steps in order and stops at the first one that fails. With <code>ok</code> and <code>err</code>, the block stops at the first <code>err</code>:</p>
+<pre class="code lisse"><code><span class="k">let</span> half = n =&gt; <span class="k">if</span> n % <span class="n">2</span> == <span class="n">0</span> <span class="k">then</span> ok(n / <span class="n">2</span>) <span class="k">else</span> err(str(n) + <span class="s">&quot; is odd&quot;</span>);
+[
+  <span class="k">do</span> { a &lt;- half(<span class="n">20</span>); b &lt;- half(a); b },
+  <span class="k">do</span> { a &lt;- half(<span class="n">20</span>); b &lt;- half(a); c &lt;- half(b); c }
+]
+<span class="c">// =&gt; [ok(5), err(&quot;5 is odd&quot;)]</span></code></pre>
+<p><code>a &lt;- half(20)</code> means "do <code>half(20)</code>; if it worked, call the result <code>a</code> and go on". This is the same <code>do</code> that chains operations in the <a href="tour.html">tour</a>. There, each step is an operation run by the host, and a step that fails (a refused operation, for example) stops the program.</p>
+<h2 id="types">Types</h2>
+<p>Types are ordinary values. <code>check(v, T)</code> returns <code>v</code> if it fits <code>T</code> and fails otherwise. Annotations on parameters and results check the same way.</p>
+<pre class="code lisse"><code><span class="k">let</span> <span class="y">Point</span> = {x: <span class="y">Num</span>, y: <span class="y">Num</span>};
+<span class="k">let</span> norm2 = (p: <span class="y">Point</span>): <span class="y">Num</span> =&gt; p.x * p.x + p.y * p.y;
+<span class="k">let</span> <span class="y">Age</span> = refine(<span class="y">Int</span>, n =&gt; n &gt;= <span class="n">0</span>);
+[norm2({x: <span class="n">3</span>, y: <span class="n">4</span>}), check(<span class="n">30</span>, <span class="y">Age</span>), check([<span class="n">1</span>, <span class="n">2</span>], <span class="y">List</span>&lt;<span class="y">Int</span>&gt;)]
+<span class="c">// =&gt; [25, 30, [1, 2]]</span></code></pre>
+<pre class="code lisse"><code>check([<span class="n">1</span>, <span class="s">&quot;two&quot;</span>], <span class="y">List</span>&lt;<span class="y">Int</span>&gt;)
+<span class="c">// =&gt; fault contract</span></code></pre>
+<p>Record types can have optional fields (<code>{name: Str, email?: Str}</code>) or accept extra ones (<code>{name: Str, ...}</code>). <code>A | B</code> is either type. Operations declare their inputs and outputs with these same types, and the host checks them on every call.</p>
+<h2 id="errors">Errors</h2>
+<p>A mistake stops the program with a <strong>fault</strong>: a code and a message, like <code>div_zero</code> or <code>contract</code>. The host receives it as an exception. Inside a program, failures you expect should be values (<code>err(...)</code>, <code>none</code>) rather than faults.</p>
+<pre class="code lisse"><code><span class="n">1</span> / <span class="n">0</span>
+<span class="c">// =&gt; fault div_zero</span></code></pre>
+<p><code>fail({code: &quot;not_found&quot;, message: &quot;no such user&quot;})</code> raises a fault of your own. When a program calls operations, <code>attempt(step)</code> runs a step and gives <code>err({code, message})</code> if it fails, instead of stopping (see <a href="policies.html#when-a-step-is-refused">deciding what runs</a>). The <a href="reference.html#faults">reference</a> lists every code.</p>
+<h2 id="where-to-go-from-here">Where to go from here</h2>
+<ul><li>Try anything above in the <a href="repl.html">playground</a>.</li><li>The exact grammar: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/syntax.md">spec/syntax.md</a>. Types in depth: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/types.md">spec/types.md</a>.</li><li>Next guide: <a href="providers.html">expose your operations</a>.</li></ul>
+<nav class="pager"><a class="prev" href="concepts.html"><span>Previous</span>How Lisse works</a><a class="next" href="providers.html"><span>Next</span>Expose your operations</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html" class=here>The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

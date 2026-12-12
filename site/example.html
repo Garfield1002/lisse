@@ -3,14 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Example: a notes app as a functional API — Lisse</title>
+<title>Worked example: a notes API — Lisse</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="page">
-<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html" class=here>Example</a><a href="python.html">Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
 <main>
-<h1 id="example-a-notes-app-as-a-functional-api">Example: a notes app as a functional API</h1>
-<p>A notes app exposes a few operations. A client doesn't call them one by one: it sends one Lisse program, and the server runs it under the client's policy. Then a git plugin, written separately, joins in without any change to the app or the client.</p>
+<h1 id="worked-example-a-notes-api">Worked example: a notes API</h1>
+<p class="lead">Everything from the guides, end to end, over HTTP: an app, a third-party module, a server with one
+endpoint, a client, and a plugin that joins later.</p>
+<p>A notes app exposes a few operations. A client doesn't call them one by one. It sends one Lisse program, and the server runs it under the client's policy. Then a git plugin, written separately, joins in without any change to the app or the client.</p>
+<ol class="flow">
+<li><strong>notes.py</strong>the app: operations on notes</li>
+<li><strong>tags.lis</strong>generic tagging code, by a third party</li>
+<li class="key"><strong>server.py</strong>one endpoint; policies decide</li>
+<li><strong>client.py</strong>one request</li>
+<li><strong>git.py</strong>a plugin that joins later</li>
+</ol>
 <p>All the code is in <a href="https://github.com/Garfield1002/lisse/blob/main/examples/notes/run.py"><code>examples/notes</code></a> and runs with the standard library only:</p>
 <pre class="code sh"><code><span class="k">python3</span> examples/notes/run.py                   <span class="c"># the whole story, printed</span>
 <span class="k">python3</span> examples/notes/server.py &amp;               <span class="c"># the HTTP server ...</span>
@@ -248,8 +258,11 @@
 <p>And under the <code>notes_only</code> policy it returns only the notes, while the git plugin's log of calls stays empty: discovery skipped the plugin, rather than calling it and filtering the results.</p>
 <h2 id="what-to-take-from-it">What to take from it</h2>
 <ul><li>The client composed <code>search</code> and <code>tag</code> into a task the server never had an endpoint for.</li><li>The server decided every step: the policy allowed tagging and refused deleting, whatever the program said.</li><li>Generic code (<code>search_tags</code>) worked with a provider installed after it was written.</li></ul>
-<p>Next: <a href="python.html">embed Lisse in Python</a>, or read about <a href="extensions.html">the extension environment</a>.</p>
+<p>Next: <a href="advanced.html">tasks, streams and composition</a>, or <a href="python.html">embed Lisse in Python</a>.</p>
+<nav class="pager"><a class="prev" href="portable.html"><span>Previous</span>Send programs anywhere</a><a class="next" href="advanced.html"><span>Next</span>Tasks, streams and composition</a></nav>
 </main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html" class=here>Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
 <footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
 </body>
 </html>

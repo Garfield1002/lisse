@@ -1,6 +1,9 @@
 title: Python — Lisse
 # Lisse in Python
 
+<p class="lead">The Python API in one place: evaluating, providers, running and sending programs. New to Lisse?
+Start with the <a href="tour.html">tour</a> and the <a href="providers.html">guides</a>.</p>
+
 Standard library only; tested with Python 3.13.
 
 ```sh

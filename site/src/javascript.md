@@ -1,6 +1,9 @@
 title: JavaScript — Lisse
 # Lisse in JavaScript
 
+<p class="lead">The same language and library as in Python, for Node and browsers. The
+<a href="repl.html">playground</a> is built on it.</p>
+
 The same language and library as in Python, in plain JavaScript: no dependencies, no build step. It runs in Node 18+
 and in browsers.
 

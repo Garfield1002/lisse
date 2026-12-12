@@ -1,42 +1,76 @@
-title: REPL — Lisse
-<h1>REPL</h1>
-<p>Lisse running in your browser: nothing is sent anywhere. Write an expression and run it with the button or
-<kbd>Ctrl</kbd>+<kbd>Enter</kbd>. The <a href="quickstart.html">quickstart</a> has more to try; operations of an
-<a href="extensions.html">extension environment</a> need a host, so here Extensions show as values.</p>
+title: Playground — Lisse
+<h1>Playground</h1>
+<p class="lead">Lisse running in your browser; nothing is sent anywhere.</p>
+<p>The demo apps from the <a href="tour.html">tour</a> are loaded: a <strong>notes app</strong> (notes
+<code>q3</code>, <code>offsite</code>, <code>pizza</code>) and a <strong>bookmarks app</strong> (links
+<code>sheet</code>, <code>pasta</code>). Choose who runs the program to see their policy at work. Run with the
+button or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
 
 <div class="repl">
 <p class="examples" id="examples"></p>
-<textarea id="src" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Lisse source">range(1, 11)
-  |> filter(_ % 2 == 0)
-  |> map(_ * _)
-  |> sum</textarea>
-<p class="bar"><button class="run" id="run">Run</button><button id="share">Copy link</button><button id="clear">Clear</button><span id="status"></span></p>
+<textarea id="src" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Lisse source">do {
+  hits <- notes.search({query: "budget"});
+  titles <- traverse(hits, h => notes.title({of: h}));
+  titles
+}</textarea>
+<p class="bar"><label for="as">Run as</label><select id="as">
+<option value="alice">alice: may do anything</option>
+<option value="reader">reader: may only read</option>
+<option value="private">private: can't see the offsite note</option>
+<option value="notes_only">notes_only: notes app only</option>
+<option value="careful">careful: writes need approval</option>
+</select></p>
+<p class="policy"><code id="policy"></code></p>
+<p class="bar"><button class="run" id="run">Run</button><button id="share">Copy link</button><button id="reset">Reset demo data</button><button id="clear">Clear</button><span id="status"></span></p>
 <div class="history" id="history"></div>
 </div>
 
+<p>Changes such as tags stay until you reset the demo data. Approval for <code>extension.sudo</code> is asked
+with your browser's confirmation dialog. The demo's source is
+<a href="https://github.com/Garfield1002/lisse/blob/main/examples/tour/demo.js">examples/tour/demo.js</a>.</p>
+
 <script src="../js/lisse.bundle.js"></script>
+<script src="../examples/tour/demo.js"></script>
 <script>
 "use strict";
 (function () {
-  const L = globalThis.Lisse;
+  const L = globalThis.Lisse, Demo = globalThis.LisseDemo;
   const $ = id => document.getElementById(id);
-  const EXAMPLES = {
-    "pipes": "range(1, 11)\n  |> filter(_ % 2 == 0)\n  |> map(_ * _)\n  |> sum",
-    "records": 'let ada = {name: "Ada", born: 1815, langs: ["en", "fr"]};\n{name: upper(ada.name), langs: len(ada.langs)}',
-    "match": "let area = shape => match shape {\n  #circle(r) => 3.14 * r * r,\n  #rect({w, h}) => w * h\n};\n[#circle(1), #rect({w: 2, h: 3})] |> map(area)",
-    "do": 'let half = n => if n % 2 == 0 then ok(n / 2) else err(str(n) + " is odd");\ndo { a <- half(20); b <- half(a); c <- half(b); c }',
-    "types": "let Point = {x: Num, y: Num};\nlet norm2 = (p: Point): Num => p.x * p.x + p.y * p.y;\nnorm2({x: 3, y: 4})",
-    "recursion": "letrec fib = n => if n < 2 then n else fib(n - 1) + fib(n - 2);\nrange(0, 15) |> map(fib)",
-  };
+  const EXAMPLES = [
+    ["search", "alice", 'notes.search({query: "budget"})'],
+    ["combine", "alice", 'do {\n  hits <- notes.search({query: "budget"});\n  titles <- traverse(hits, h => notes.title({of: h}));\n  titles\n}'],
+    ["tag", "alice", 'do {\n  hits <- notes.search({query: "budget"});\n  _ <- traverse(hits, h => notes.tag({of: h, tag: "money"}));\n  tagged <- notes.find({tag: "money"});\n  tagged\n}'],
+    ["every app", "alice", 'do {\n  apps <- interfaces.discover("tags:Taggable", {tag: "finance"});\n  found <- traverse(apps, app => app.find({tag: "finance"}));\n  concat(found)\n}'],
+    ["refused", "reader", 'notes.tag({of: ref("Note", "pizza"), tag: "dinner"})'],
+    ["hidden", "private", 'notes.search({query: "budget"})'],
+    ["ask", "careful", 'extension.sudo(notes.tag({of: ref("Note", "pizza"), tag: "dinner"}))'],
+    ["pipes", "alice", "range(1, 11)\n  |> filter(_ % 2 == 0)\n  |> map(_ * _)\n  |> sum"],
+    ["records", "alice", 'let ada = {name: "Ada", born: 1815, langs: ["en", "fr"]};\n{name: upper(ada.name), langs: len(ada.langs)}'],
+    ["match", "alice", "let area = shape => match shape {\n  #circle(r) => 3.14 * r * r,\n  #rect({w, h}) => w * h\n};\n[#circle(1), #rect({w: 2, h: 3})] |> map(area)"],
+    ["types", "alice", "let Point = {x: Num, y: Num};\nlet norm2 = (p: Point): Num => p.x * p.x + p.y * p.y;\nnorm2({x: 3, y: 4})"],
+  ];
 
-  function entry(src, text, fault) {
+  function approve(request) {
+    const known = request instanceof Map ? request.get("effects").get("known") : [];
+    const steps = known.map(e => e.get("cmd")).join(", ") || "(only known while it runs)";
+    return typeof confirm === "function" ? confirm(`Approve this computation?\nIt starts with: ${steps}`) : true;
+  }
+
+  let world, deadline = Infinity;
+  const poll = () => { if (Date.now() > deadline) throw new L.values.Fault("cancelled", "stopped after 3 seconds"); };
+  function reset() { world = Demo.runtime(L, approve, { poll }); }
+
+  function client() { return $("as").value || "alice"; }
+  function showPolicy() { $("policy").textContent = Demo.POLICIES[client()]; }
+
+  function entry(src, who, text, fault) {
     const e = document.createElement("div");
     e.className = "entry";
     const i = document.createElement("pre");
     i.className = "in";
     i.textContent = src;
     i.title = "Edit this again";
-    i.onclick = () => { $("src").value = src; $("src").focus(); };
+    i.onclick = () => { $("src").value = src; $("as").value = who; showPolicy(); $("src").focus(); };
     const o = document.createElement("pre");
     o.className = "out" + (fault ? " fault" : "");
     o.textContent = text;
@@ -45,20 +79,21 @@ title: REPL — Lisse
   }
 
   function run() {
-    const src = $("src").value;
+    const src = $("src").value, who = client();
     if (!src.trim()) return;
-    const deadline = Date.now() + 3000;
-    const poll = () => { if (Date.now() > deadline) throw new L.values.Fault("cancelled", "stopped after 3 seconds"); };
     const t = performance.now();
+    const [rt, clients] = world;
+    deadline = Date.now() + 3000;
     try {
-      const rt = new L.Runtime(null, { poll });
-      const v = rt.evaluate(L.parser.parse(src));
-      entry(src, L.show(v, 100000) + (v instanceof L.values.Extension ? "    (an Extension: running it needs a host)" : ""), false);
+      let v = rt.evaluate(L.parser.parse(src));
+      if (v instanceof L.values.Extension) v = rt.execute(v, clients[who], 1000);
+      entry(src, who, `${L.show(v, 100000)}    (as ${who})`, false);
     } catch (e) {
-      if (e instanceof L.parser.ParseError) entry(src, `syntax: ${e.line}:${e.col}: ${e.message}`, true);
-      else if (e instanceof L.values.Fault) entry(src, `${e.code}: ${e.message}`, true);
-      else entry(src, `internal error: ${e && e.message || e}`, true);
+      if (e instanceof L.parser.ParseError) entry(src, who, `syntax: ${e.line}:${e.col}: ${e.message}`, true);
+      else if (e instanceof L.values.Fault) entry(src, who, `${e.code}: ${e.message}    (as ${who})`, true);
+      else entry(src, who, `internal error: ${e && e.message || e}`, true);
     }
+    deadline = Infinity;
     $("status").textContent = `${Math.round(performance.now() - t)} ms`;
   }
 
@@ -67,30 +102,35 @@ title: REPL — Lisse
     let bin = "";
     for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
     const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    history.replaceState(null, "", "#code=" + b64);
+    history.replaceState(null, "", "#code=" + b64 + "&as=" + client());
     navigator.clipboard?.writeText(location.href).then(() => { $("status").textContent = "link copied"; },
       () => { $("status").textContent = "link in the address bar"; });
   }
 
   function load() {
-    const m = location.hash.match(/^#code=([A-Za-z0-9_-]*)$/);
+    const m = location.hash.match(/^#code=([A-Za-z0-9_-]*)(?:&as=(\w+))?$/);
     if (!m) return;
     try {
       const s = atob(m[1].replace(/-/g, "+").replace(/_/g, "/"));
       $("src").value = new TextDecoder().decode(Uint8Array.from(s, c => c.charCodeAt(0)));
+      if (m[2] && Object.prototype.hasOwnProperty.call(Demo.POLICIES, m[2])) $("as").value = m[2];
     } catch (e) { /* a bad link: keep the default */ }
   }
 
-  for (const [name, code] of Object.entries(EXAMPLES)) {
+  for (const [name, who, code] of EXAMPLES) {
     const b = document.createElement("button");
     b.textContent = name;
-    b.onclick = () => { $("src").value = code; run(); };
+    b.onclick = () => { $("src").value = code; $("as").value = who; showPolicy(); reset(); run(); };
     $("examples").append(b);
   }
+  reset();
   $("run").onclick = run;
   $("share").onclick = share;
+  $("reset").onclick = () => { reset(); $("status").textContent = "demo data reset"; };
   $("clear").onclick = () => { $("history").replaceChildren(); $("status").textContent = ""; };
+  $("as").onchange = showPolicy;
   $("src").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
   load();
+  showPolicy();
 })();
 </script>

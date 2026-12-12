@@ -7,9 +7,12 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="page">
-<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html">Python</a><a href="javascript.html" class=here>JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html">Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
 <main>
 <h1 id="lisse-in-javascript">Lisse in JavaScript</h1>
+<p class="lead">The same language and library as in Python, for Node and browsers. The
+<a href="repl.html">playground</a> is built on it.</p>
 <p>The same language and library as in Python, in plain JavaScript: no dependencies, no build step. It runs in Node 18+ and in browsers.</p>
 <h2 id="install">Install</h2>
 <p>One file, <code>js/lisse.bundle.js</code>. In a page:</p>
@@ -71,7 +74,10 @@ console.log(<span class="y">L</span>.show(rt.execute(m, alice)));               
 <p><a href="https://github.com/Garfield1002/lisse/blob/main/docs/PORTABILITY.md">docs/PORTABILITY.md</a> lists every difference between the two implementations; the tests run the same programs in both and compare.</p>
 <h2 id="reference">Reference</h2>
 <table><thead><tr><th>call</th><th>does</th></tr></thead><tbody><tr><td><code>new L.Runtime(host, {poll, modules})</code></td><td>a runtime</td></tr><tr><td><code>rt.parse(src)</code>, <code>rt.evaluate(ast, values)</code>, <code>rt.run(src, values)</code></td><td>parse, evaluate, both</td></tr><tr><td><code>rt.call(fn, args)</code>, <code>rt.encode(v)</code>, <code>rt.decode(data)</code></td><td>call a function; portable JSON form of a value</td></tr><tr><td><code>rt.register(p)</code>, <code>rt.prefer(...)</code>, <code>rt.create_context(principal, policy, approve)</code></td><td>providers and contexts</td></tr><tr><td><code>rt.inspect(m)</code>, <code>rt.execute(m, ctx)</code>, <code>rt.execute_async(m, ctx, max, {signal})</code></td><td>look at, run an Extension</td></tr><tr><td><code>L.show(v)</code>, <code>L.parse(src)</code>, <code>L.ParseError</code>, <code>L.Fault</code></td><td>text of a value, parsing, errors</td></tr></tbody></table>
+<nav class="pager"><a class="prev" href="python.html"><span>Previous</span>Python</a><a class="next" href="rust.html"><span>Next</span>Rust providers</a></nav>
 </main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html" class=here>JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
 <footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
 </body>
 </html>

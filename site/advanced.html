@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tasks, streams and composition — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="tasks-streams-and-composition">Tasks, streams and composition</h1>
+<p class="lead">Beyond request and response: programs that wait, data that flows, values that change, and
+providers that use other providers. None of this is needed to start. It is here when you need it.</p>
+<p>Each section is a short introduction. The exact rules are in <a href="https://github.com/Garfield1002/lisse/blob/main/spec/extension.md">spec/extension.md</a> (§7) and <a href="https://github.com/Garfield1002/lisse/blob/main/spec/composition.md">spec/composition.md</a>.</p>
+<h2 id="waiting-tasks-and-timeouts">Waiting: tasks and timeouts</h2>
+<p>Anything that waits needs the asynchronous driver, <code>await rt.execute_async(plan, context=...)</code>. The <code>async</code> module then runs computations concurrently and bounds them in time:</p>
+<pre class="code python"><code><span class="k">import</span> asyncio, lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+ctx = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&quot;auth.allow_all&quot;</span>)
+
+<span class="k">async</span> <span class="k">def</span> main():
+    both = rt.run(<span class="s">&quot;async.all([async.sleep(0.01), async.sleep(0.01)])&quot;</span>)         <span class="c"># run side by side</span>
+    print(lisse.show(<span class="k">await</span> rt.execute_async(both, context=ctx)))                <span class="c"># -&gt; [null, null]</span>
+    slow = rt.run(<span class="s">&quot;attempt(async.timeout(async.sleep(5), 0.05))&quot;</span>)               <span class="c"># give up after 0.05 s</span>
+    print(lisse.show(<span class="k">await</span> rt.execute_async(slow, context=ctx)))
+    <span class="c"># -&gt; err({code: &quot;timeout&quot;, message: &quot;the computation took more than 0.05 s&quot;})</span>
+
+asyncio.run(main())</code></pre>
+<table><thead><tr><th>operation</th><th>does</th></tr></thead><tbody><tr><td><code>async.spawn(m)</code></td><td>starts <code>m</code>, gives a task <code>{promise, cancel}</code></td></tr><tr><td><code>async.await(p)</code>, <code>async.poll(p)</code></td><td>waits for a promise; checks it without waiting</td></tr><tr><td><code>async.all(ms)</code>, <code>async.race(ms)</code></td><td>every result, in order; the first to finish, cancelling the rest</td></tr><tr><td><code>async.timeout(m, seconds)</code>, <code>async.sleep(seconds)</code></td><td>a deadline; a pause</td></tr></tbody></table>
+<p>Tasks end with the execution that started them, and keep its restrictions. A task can't outlive a <code>sudo</code>.</p>
+<h2 id="data-that-flows-streams">Data that flows: streams</h2>
+<p>A provider can return a <strong>stream</strong>, a reader or a writer, instead of a whole value. Programs then process it item by item, so a large file is never loaded at once:</p>
+<pre class="code python"><code><span class="k">import</span> asyncio, lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+ctx = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&quot;auth.allow_all&quot;</span>)
+plan = rt.run(<span class="s">&quot;do { r &lt;- stream.of_list([1, 2, 3, 4]); xs &lt;- stream.collect(stream.map(r, _ * 10)); xs }&quot;</span>)
+print(lisse.show(asyncio.run(rt.execute_async(plan, context=ctx))))        <span class="c"># -&gt; [10, 20, 30, 40]</span></code></pre>
+<p><code>stream.map</code>, <code>filter</code>, <code>take</code>, <code>concat</code>, <code>fold</code>, <code>collect</code> and <code>copy</code> work on any stream. A provider makes one by returning a <code>lisse.Reader</code> or <code>lisse.Writer</code> (Python), an iterator (Rust's <code>Out::Stream</code>), or a <code>lisse.RetainedLog</code> reader for logs with offsets. The interfaces <code>stream.Replayable</code>, <code>stream.Seekable</code> and <code>stream.Retained</code> say what else a stream supports.</p>
+<p><strong>Every read and write is decided again.</strong> Revoking a policy stops a stream that is already open.</p>
+<h2 id="values-that-change-watches">Values that change: watches</h2>
+<p>A provider can publish a changing value, a <code>lisse.Cell</code>. A program reads it with <code>watch.snapshot(w)</code> and waits for the next change with <code>watch.next(w, revision)</code>. When information may be unavailable (a sensor offline), values are <code>known(x)</code> or <code>unknown(reason)</code>, never a silent stale value.</p>
+<h2 id="providers-that-use-other-providers">Providers that use other providers</h2>
+<p>An operation can, while it runs, call other operations through the host, just as a Lisse program does. Every such call is decided by the host, by default <strong>for the original caller</strong>:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+<span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+stats = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.stats&quot;</span>, namespace=<span class="s">&quot;stats&quot;</span>)
+
+@stats.effect(input=<span class="s">&quot;{tag: Str}&quot;</span>, output=<span class="s">&quot;Int&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>})
+<span class="k">def</span> count(ctx, tag):
+    <span class="k">return</span> len(ctx.invoke(<span class="s">&quot;notes.find&quot;</span>, {<span class="s">&quot;tag&quot;</span>: tag}))      <span class="c"># a nested call, decided for the caller</span>
+
+rt, clients = runtime()
+rt.register(stats)
+print(rt.execute(rt.run(<span class="s">&#x27;stats.count({tag: &quot;finance&quot;})&#x27;</span>), context=clients[<span class="s">&quot;alice&quot;</span>]))    <span class="c"># -&gt; 1</span>
+
+no_notes = rt.create_context(<span class="s">&quot;eve&quot;</span>, <span class="s">&#x27;r =&gt; if r.provider == &quot;org.example.notes&quot; then auth.deny else auth.allow&#x27;</span>)
+<span class="k">try</span>:
+    rt.execute(rt.run(<span class="s">&#x27;stats.count({tag: &quot;finance&quot;})&#x27;</span>), context=no_notes)
+<span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
+    print(f.code)                                                                      <span class="c"># -&gt; denied</span></code></pre>
+<p><code>eve</code> may call <code>stats.count</code>, but not the notes app. Going through <code>stats</code> doesn't change that. The nested call's request records the chain that led to it (<code>provenance: [{operation: &quot;stats.count&quot;, ...}]</code>), so a policy or an audit log can see it.</p>
+<p>A handler has the whole host API: <code>ctx.invoke</code>, <code>ctx.resolve</code> and <code>ctx.open_interface</code> (reach a resource through its interface), <code>ctx.discover</code>, <code>ctx.convert</code>, stream reads and writes, and <code>ctx.pipe</code> (a copy that stays inside the host). The same calls exist over the process protocol, so a Rust provider composes the same way (<a href="rust.html#composition-protocol-version-1">Rust</a>).</p>
+<h3 id="whose-authority">Whose authority?</h3>
+<table><thead><tr><th>mode</th><th>decided by</th><th>use it for</th></tr></thead><tbody><tr><td><code>&quot;caller&quot;</code> (default)</td><td>the caller's policy and restrictions</td><td>acting on the caller's behalf</td></tr><tr><td><code>{&quot;restrict&quot;: grant}</code></td><td>the caller's policy <strong>and</strong> a narrower grant</td><td>doing less than the caller could</td></tr><tr><td><code>&quot;provider&quot;</code></td><td>the provider's own grant, set by the administrator with <code>rt.grant(provider, operation, policy)</code></td><td>using the provider's own credentials, never the caller's</td></tr></tbody></table>
+<p>Provider authority is never passed on implicitly, and an operation without a grant can't use it.</p>
+<h2 id="resources-that-exist-only-at-run-time">Resources that exist only at run time</h2>
+<p>Some resources live only while something runs: a job a program started, an archive being built. A provider declares such a type with <code>runtime=True</code>. The host tracks each one in a <strong>handle table</strong>: who owns it, how long it lives (the execution, or the whole context), and who it is shared with. The <code>handle</code> module (<code>promote</code>, <code>share</code>, <code>transfer</code>, <code>release</code>, <code>info</code>) manages them, and every use is still decided by the policy.</p>
+<p>Resource types can also declare a <strong>parent</strong> (<code>resource.parent</code>, <code>resource.ancestors</code>), so a policy can grant a whole subtree with <code>auth.beneath(root, auth.allow)</code>. They can declare an identity guarantee (a location, an object, or content-addressed) and conversions between types.</p>
+<h2 id="fast-pure-functions-intrinsics">Fast pure functions: intrinsics</h2>
+<p>Executors can provide optional, pure, typed functions for work that is slow in an interpreter: digests (sha256, crc32), linear-time regular expressions and glob matching. A program checks what is available and falls back:</p>
+<pre class="code lisse"><code><span class="k">match</span> intrinsic.get(<span class="s">&quot;regex.test&quot;</span>) {
+  some(test) =&gt; test(<span class="s">&quot;b+&quot;</span>, <span class="s">&quot;abbbc&quot;</span>),
+  none =&gt; contains(<span class="s">&quot;abbbc&quot;</span>, <span class="s">&quot;b&quot;</span>)
+}
+<span class="c">// =&gt; true</span></code></pre>
+<p><code>intrinsic.names()</code> lists them. They are pure, with no effects and no authority, so they change nothing about what a program may do.</p>
+<p>Next: embed Lisse in <a href="python.html">Python</a>.</p>
+<nav class="pager"><a class="prev" href="example.html"><span>Previous</span>Worked example: a notes API</a><a class="next" href="python.html"><span>Next</span>Python</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html" class=here>Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

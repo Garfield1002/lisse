@@ -8,10 +8,11 @@ client's policy.
 
 ```lisse
 // one request: find the notes about the budget, tag them, list everything tagged "finance"
-do Extension {
+do {
   hits <- notes.search({query: "budget"});
-  _ <- traverse(hits, h => notes.tag({of: h.ref, tag: "finance"}), Extension);
-  <- tags.search_tags("finance")
+  _ <- traverse(hits, h => notes.tag({of: h, tag: "finance"}));
+  tagged <- notes.find({tag: "finance"});
+  tagged
 }
 ```
 
@@ -26,9 +27,11 @@ result = rt.execute(m, context=alice)
 ```
 
 - **Documentation**: https://garfield1002.github.io/lisse/ (the same pages are in [`site/src`](site/src)):
-  [why](site/src/why.md), [quickstart](site/src/quickstart.md), [the extension environment](site/src/extensions.md),
-  [an example](site/src/example.md), [Python](site/src/python.md), [JavaScript](site/src/javascript.md),
-  [Rust](site/src/rust.md).
+  [a five-minute tour](site/src/tour.md), [how Lisse works](site/src/concepts.md), guides
+  ([the language](site/src/language.md), [providers](site/src/providers.md), [policies](site/src/policies.md),
+  [interfaces](site/src/interfaces.md), [sending programs](site/src/portable.md), [an example](site/src/example.md)),
+  [Python](site/src/python.md), [JavaScript](site/src/javascript.md), [Rust](site/src/rust.md),
+  [reference](site/src/reference.md) and [what works today](site/src/status.md).
 - **Install**: `pip install git+https://github.com/Garfield1002/lisse` (Python), `js/lisse.bundle.js` (JavaScript, one
   file, Node or a browser), `lisse-provider = { git = "https://github.com/Garfield1002/lisse" }` (Rust providers).
 - **Specifications**: [`spec/`](spec) ([syntax](spec/syntax.md), [core](spec/core.md),

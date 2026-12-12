@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Lisse works — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html" class=here>Concepts</a><a href="language.html">Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="how-lisse-works">How Lisse works</h1>
+<p class="lead">Lisse rests on a few simple principles. Together they make it reasonable to run a program someone
+else wrote on your server, next to your data.</p>
+<h2 id="the-problem">The problem</h2>
+<p>A typical API exposes <strong>data</strong>: endpoints that return records and endpoints that change them. Anything more involved is the client's job. The client fetches, loops, decides and sends more requests. This has costs:</p>
+<ul><li><strong>Round trips.</strong> A task with ten steps takes ten requests, and every intermediate result crosses the network so the client can make a decision the server could have made.</li><li><strong>Endpoint sprawl.</strong> Each new combination that should run in one request ("tag all search results") becomes a new endpoint, written and maintained by the server's team.</li><li><strong>Blind servers.</strong> The server sees a stream of small requests and can't tell what the client is trying to do, so it can't show a user "this integration wants to tag 12 notes" before it happens.</li></ul>
+<p>The obvious alternative, letting clients upload scripts, is worse. A script in a general-purpose language can do anything the server can.</p>
+<p>Lisse sits between the two. Clients send <strong>programs</strong>, but a program can only use the operations you chose to expose, and <strong>each step is checked</strong> against the client's policy before it runs.</p>
+<h2 id="the-four-parts">The four parts</h2>
+<div class="stack">
+<div class="row"><div class="box"><strong>Program</strong>written by the client: what to do</div></div>
+<div class="arrow">sent to</div>
+<div class="row"><div class="box"><strong>Host</strong>your application, running Lisse: it runs the program in a context</div></div>
+<div class="arrow">before every step, asks</div>
+<div class="row"><div class="box key"><strong>Policy</strong>of the client's context: allow, ask or deny</div></div>
+<div class="arrow">if allowed, calls</div>
+<div class="row"><div class="box"><strong>notes app</strong>provider</div><div class="box"><strong>bookmarks app</strong>provider</div><div class="box"><strong>git plugin</strong>provider</div></div>
+</div>
+<ul><li><strong>Providers</strong> expose operations, such as <code>notes.search</code> or <code>notes.tag</code>. A provider is ordinary code (Python, JavaScript or Rust) that declares each operation with its types and says what it does to which resources.</li><li><strong>Programs</strong> combine operations. They are written in Lisse, a small language designed for this job.</li><li><strong>The host</strong> is your application. It registers providers and creates a <strong>context</strong> for each client: who the client is, and its policy. It runs programs in a context.</li><li><strong>Policies</strong> decide each step. A policy is a function from a request to <code>allow</code>, <code>ask</code> or <code>deny</code>.</li></ul>
+<p>The sections below explain the principles that tie these together.</p>
+<h2 id="1-a-program-is-a-plan">1. A program is a plan</h2>
+<p>Running a Lisse program doesn't perform anything. Its result is a <strong>plan</strong>: a description of the operations to call and of what to do with their results. Only the host can carry a plan out.</p>
+<p>Think of a recipe and the act of cooking. A recipe can be read, checked, approved, copied and sent before anyone turns on the stove. This is what lets the host:</p>
+<ul><li><strong>inspect</strong> a plan before running it (<code>rt.inspect(plan)</code> lists the first operations it will call);</li><li><strong>ask a user</strong> to approve a computation as a whole, showing what it will do;</li><li><strong>store</strong> a plan, or <strong>send</strong> it to run somewhere else.</li></ul>
+<p>In the API and the specifications, a plan is called an <strong>Extension</strong>: <code>do Extension { ... }</code>, <code>rt.execute(extension, ...)</code>.</p>
+<h2 id="2-authority-comes-from-the-context-not-from-the-program">2. Authority comes from the context, not from the program</h2>
+<p>A program is data. It contains no keys, no tokens and no permissions. When the host runs it, the host chooses the <strong>context</strong>, typically from the client's credentials, and that context's policy is the only source of authority. The same program run in two contexts can have two different outcomes, and that is intended.</p>
+<p>There is also nothing ambient. A program has no file system, network or clock unless some provider exposes them as operations, and then each use goes through the policy like any other step.</p>
+<h2 id="3-every-step-is-decided-when-it-happens">3. Every step is decided when it happens</h2>
+<p>Before each operation runs, the host builds a <strong>request</strong> and asks the context's policy:</p>
+<pre class="code lisse"><code>{principal: <span class="s">&quot;alice&quot;</span>, operation: <span class="s">&quot;notes.tag&quot;</span>, action: <span class="s">&quot;tag&quot;</span>,
+ resources: [ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;q3&quot;</span>)], args: {of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;q3&quot;</span>), tag: <span class="s">&quot;money&quot;</span>}, ...}</code></pre>
+<p>The policy answers <code>allow</code>, <code>ask</code> or <code>deny</code>. Because the decision happens at that moment, it sees the real arguments, including ones computed from earlier results that nobody could have known in advance. A few rules keep this predictable:</p>
+<ul><li><strong>Deny wins.</strong> A program can narrow its own authority (<code>extension.restrict</code>). It can ask the user to approve a computation (<code>extension.sudo</code>), which turns <code>ask</code> into <code>allow</code> for that computation. Nothing turns a <code>deny</code> into an <code>allow</code>.</li><li><strong>Failure is refusal.</strong> A policy that fails, or answers anything else, counts as <code>deny</code>.</li><li><strong>Revocation is immediate.</strong> Changing a context's policy applies from the next step, including in programs that are already running.</li></ul>
+<h2 id="4-searches-only-see-what-you-may-see">4. Searches only see what you may see</h2>
+<p>Some operations work over "everything": a search, a listing, a count. In Lisse these are <strong>domain operations</strong>. A domain operation asks the policy about each resource <em>before</em> it opens it. Anything the client may not read is never read, counted or ranked. Nothing is fetched and then filtered out, so results can't leak through counts, timing or ordering.</p>
+<h2 id="5-write-against-interfaces-not-apps">5. Write against interfaces, not apps</h2>
+<p>An <strong>interface</strong> is a named set of operations, such as <code>tags:Taggable</code> with <code>find</code> and <code>add</code>. Any provider can implement any interface for its own resource types, without coordinating with anyone else.</p>
+<div class="stack">
+<div class="row"><div class="box"><strong>generic code</strong><code>tagged("finance")</code></div></div>
+<div class="arrow">uses</div>
+<div class="row"><div class="box key"><strong>an interface</strong><code>tags:Taggable</code>: find, add</div></div>
+<div class="arrow">implemented by</div>
+<div class="row"><div class="box"><strong>notes app</strong>Note</div><div class="box"><strong>bookmarks app</strong>Link</div><div class="box ghost"><strong>an app installed later</strong>anything</div></div>
+</div>
+<p>Generic code finds implementations with <code>interfaces.discover</code>, or the one for a given reference with <code>interfaces.resolve</code>. Discovery is itself policy-aware: it only returns implementations the client may call. If two providers implement the same interface for the same type, the host decides which one wins; the order in which they were registered never does.</p>
+<p>This is how independent apps compose. A tagging module, a notes app and a git plugin written by three different people work together without any of them knowing about the others.</p>
+<h2 id="6-one-small-language-one-portable-form">6. One small language, one portable form</h2>
+<p>Programs are written in Lisse: values, records, functions, <code>match</code>, <code>do</code> blocks, and types that are ordinary values. The language is pure, so evaluating a program never has a side effect by itself.</p>
+<p>Every program has a <strong>canonical JSON form</strong>. There are two implementations, Python and JavaScript, and tests check that they give the same results on the same JSON. A program written in a browser runs on a Python server, and any value, functions included, can be encoded and sent. Providers run in the host's process (Python, JavaScript) or in their own process, speaking a small protocol over stdin and stdout (Python, Rust).</p>
+<p>Lisse is a library, not a platform: there is no server to run and nothing to install beyond the library itself.</p>
+<h2 id="vocabulary">Vocabulary</h2>
+<table><thead><tr><th>on this site</th><th>in the API and specifications</th></tr></thead><tbody><tr><td>app, plugin</td><td><strong>provider</strong>: registers operations under a namespace</td></tr><tr><td>operation</td><td><strong>effect</strong> (<code>@app.effect</code>), invoked as <code>namespace.name({...})</code></td></tr><tr><td>plan</td><td><strong>Extension</strong>: the value a program builds; <code>rt.execute</code> runs it</td></tr><tr><td>client</td><td><strong>principal</strong>, with a <strong>context</strong>: <code>rt.create_context(principal, policy)</code></td></tr><tr><td>permission check</td><td>a <strong>request</strong> given to the <strong>policy</strong>, which returns a <strong>decision</strong></td></tr><tr><td>reference</td><td><code>ref(type, id)</code>, a <code>Ref&lt;T&gt;</code>: names a <strong>resource</strong>, grants nothing</td></tr></tbody></table>
+<h2 id="when-to-use-lisse">When to use Lisse</h2>
+<p>Lisse earns its place when clients need to <strong>combine</strong> operations:</p>
+<ul><li>scripts and automations written by users;</li><li>AI agents that call tools, where you want every call checked and a plan you can show before it runs;</li><li>integrations between apps that don't know each other;</li><li>any API where you keep adding endpoints for new combinations.</li></ul>
+<p>If clients only ever read and write single records, plain endpoints are simpler.</p>
+<p>Next: <a href="language.html">the language</a>, or straight to <a href="providers.html">exposing your own operations</a>.</p>
+<nav class="pager"><a class="prev" href="repl.html"><span>Previous</span>Playground</a><a class="next" href="language.html"><span>Next</span>The language</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html" class=here>How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

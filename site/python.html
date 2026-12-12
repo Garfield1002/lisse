@@ -7,9 +7,12 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="page">
-<header class="top"><nav><a href="index.html">Lisse</a><a href="why.html">Why</a><a href="quickstart.html">Quickstart</a><a href="repl.html">REPL</a><a href="extensions.html">Extensions</a><a href="example.html">Example</a><a href="python.html" class=here>Python</a><a href="javascript.html">JavaScript</a><a href="rust.html">Rust</a><a href="reference.html">Reference</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html">Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
 <main>
 <h1 id="lisse-in-python">Lisse in Python</h1>
+<p class="lead">The Python API in one place: evaluating, providers, running and sending programs. New to Lisse?
+Start with the <a href="tour.html">tour</a> and the <a href="providers.html">guides</a>.</p>
 <p>Standard library only; tested with Python 3.13.</p>
 <pre class="code sh"><code><span class="k">pip</span> install <span class="k">git</span>+https://github.com/<span class="y">Garfield1002</span>/lisse</code></pre>
 <p>Or copy the <code>lisse/</code> folder into your project.</p>
@@ -99,7 +102,10 @@ rt.register(<span class="y">ProcessProvider</span>([<span class="s">&quot;python
 <h2 id="reference">Reference</h2>
 <table><thead><tr><th>call</th><th>does</th></tr></thead><tbody><tr><td><code>lisse.Runtime(host=None, poll=None, modules=None)</code></td><td>a runtime</td></tr><tr><td><code>rt.parse(src)</code>, <code>rt.evaluate(ast, values)</code>, <code>rt.run(src, values)</code></td><td>parse, evaluate, both</td></tr><tr><td><code>rt.evaluate_program(envelope, values)</code></td><td>evaluate <code>{&quot;lisse&quot;: 1, &quot;expr&quot;: ast}</code></td></tr><tr><td><code>rt.call(fn, *args)</code></td><td>call a Lisse function</td></tr><tr><td><code>rt.encode(v)</code>, <code>rt.decode(data)</code></td><td>portable JSON form of any value</td></tr><tr><td><code>rt.register(provider)</code>, <code>rt.prefer(interface, type, provider_id)</code></td><td>install providers, choose between them</td></tr><tr><td><code>rt.create_context(principal, policy, approve=None)</code></td><td>an execution context</td></tr><tr><td><code>rt.inspect(m)</code>, <code>rt.execute(m, context, max_effects)</code>, <code>rt.execute_async(...)</code></td><td>look at, run an Extension</td></tr><tr><td><code>lisse.show(v)</code></td><td>a value as Lisse source text</td></tr><tr><td><code>lisse.Provider(id, namespace)</code></td><td><code>.effect</code>, <code>.pure</code>, <code>.resource_type</code>, <code>.implements</code></td></tr><tr><td><code>lisse.DictLoader</code>, <code>lisse.DirectoryLoader</code></td><td>module loaders</td></tr><tr><td><code>lisse.Fault(code, message)</code>, <code>lisse.ParseError</code></td><td>errors</td></tr></tbody></table>
 <p>The full rules: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/embedding.md">spec/embedding.md</a> and <a href="https://github.com/Garfield1002/lisse/blob/main/spec/extension.md">spec/extension.md</a>.</p>
+<nav class="pager"><a class="prev" href="advanced.html"><span>Previous</span>Tasks, streams and composition</a><a class="next" href="javascript.html"><span>Next</span>JavaScript</a></nav>
 </main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html" class=here>Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
 <footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
 </body>
 </html>

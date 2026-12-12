@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decide what runs — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="decide-what-runs">Decide what runs</h1>
+<p class="lead">Every operation a program reaches is decided by the client's policy, just before it runs. This
+guide covers writing policies, asking the user, and the limits a host can set.</p>
+<h2 id="contexts">Contexts</h2>
+<p>A <strong>context</strong> is one client as the host sees it: a name (the <strong>principal</strong>) and a <strong>policy</strong>. The host creates one per client, typically after checking the client's credentials, and runs that client's programs in it:</p>
+<pre class="code python"><code>alice = rt.create_context(<span class="s">&quot;alice&quot;</span>, <span class="s">&#x27;r =&gt; if r.action == &quot;read&quot; then auth.allow else auth.deny&#x27;</span>)
+rt.execute(plan, context=alice)</code></pre>
+<p>The policy can be Lisse source text (as above), a Lisse function value, a module name such as <code>&quot;policies.client&quot;</code>, or a Python function of the request that returns <code>&quot;allow&quot;</code>, <code>&quot;ask&quot;</code> or <code>&quot;deny&quot;</code>.</p>
+<h2 id="the-request">The request</h2>
+<p>Before each operation, the host builds a request and passes it to the policy:</p>
+<table><thead><tr><th>field</th><th>example</th><th>meaning</th></tr></thead><tbody><tr><td><code>principal</code></td><td><code>&quot;alice&quot;</code></td><td>who is asking: the context's name</td></tr><tr><td><code>operation</code></td><td><code>&quot;notes.tag&quot;</code></td><td>the operation being called</td></tr><tr><td><code>provider</code></td><td><code>&quot;org.example.notes&quot;</code></td><td>the provider that serves it</td></tr><tr><td><code>action</code></td><td><code>&quot;tag&quot;</code></td><td>what it does, as the provider declared it</td></tr><tr><td><code>resources</code></td><td><code>[ref(&quot;Note&quot;, &quot;q3&quot;)]</code></td><td>what it targets, in canonical form</td></tr><tr><td><code>args</code></td><td><code>{of: ref(&quot;Note&quot;, &quot;q3&quot;), tag: &quot;money&quot;}</code></td><td>the actual arguments</td></tr><tr><td><code>elevated</code></td><td><code>false</code></td><td>whether an approved <code>sudo</code> is in effect</td></tr></tbody></table>
+<p>Requests carry a few more fields (<code>locations</code>, <code>authority</code>, <code>provenance</code>, <code>secondary</code>, <code>via</code>) for providers that call other providers; see <a href="reference.html#the-request">the reference</a>.</p>
+<h2 id="writing-a-policy">Writing a policy</h2>
+<p>A policy is a plain function from a request to <code>auth.allow</code>, <code>auth.ask</code> or <code>auth.deny</code>. Anything else, or a policy that fails, counts as <code>deny</code>.</p>
+<pre class="code lisse"><code><span class="k">let</span> policy = r =&gt;
+  <span class="k">if</span> r.action == <span class="s">&quot;read&quot;</span> <span class="k">then</span> auth.allow
+  <span class="k">else</span> <span class="k">if</span> r.action == <span class="s">&quot;tag&quot;</span> <span class="k">then</span> auth.ask
+  <span class="k">else</span> auth.deny;
+[policy({action: <span class="s">&quot;read&quot;</span>}), policy({action: <span class="s">&quot;tag&quot;</span>}), policy({action: <span class="s">&quot;delete&quot;</span>})]
+<span class="c">// =&gt; [#allow, #ask, #deny]</span></code></pre>
+<p>The <code>auth</code> module has helpers for common shapes. <code>auth.rules</code> takes the first rule that matches, and denies if none does:</p>
+<pre class="code lisse"><code><span class="k">let</span> policy = auth.rules([
+  [r =&gt; r.action == <span class="s">&quot;delete&quot;</span>, auth.deny],
+  [r =&gt; r.provider == <span class="s">&quot;org.example.notes&quot;</span>, auth.allow]
+]);
+[policy({action: <span class="s">&quot;read&quot;</span>, provider: <span class="s">&quot;org.example.notes&quot;</span>}), policy({action: <span class="s">&quot;read&quot;</span>, provider: <span class="s">&quot;org.example.git&quot;</span>})]
+<span class="c">// =&gt; [#allow, #deny]</span></code></pre>
+<table><thead><tr><th>helper</th><th>gives</th></tr></thead><tbody><tr><td><code>auth.allow_all</code>, <code>auth.deny_all</code></td><td>a policy that always allows, or always denies</td></tr><tr><td><code>auth.when(pred, d)</code></td><td><code>d</code> when <code>pred(request)</code> holds, otherwise deny</td></tr><tr><td><code>auth.rules([[pred, d], ...])</code></td><td>the first rule whose predicate holds decides; none: deny</td></tr><tr><td><code>auth.both(p, q)</code>, <code>auth.all_of([p, ...])</code></td><td>every policy must agree: the strictest answer wins</td></tr><tr><td><code>auth.on_resources(pred)</code></td><td>a predicate: the request has resources, and all satisfy <code>pred</code></td></tr><tr><td><code>auth.beneath(root, d)</code></td><td><code>d</code> for requests whose resources all lie under <code>root</code> (in a hierarchy), else deny</td></tr></tbody></table>
+<p>For example, read-only access to public files:</p>
+<pre class="code lisse"><code><span class="k">let</span> public = auth.when(auth.on_resources(f =&gt; starts_with(f.ref, <span class="s">&quot;/public/&quot;</span>)), auth.allow);
+[public({resources: [ref(<span class="s">&quot;File&quot;</span>, <span class="s">&quot;/public/a.txt&quot;</span>)]}), public({resources: [ref(<span class="s">&quot;File&quot;</span>, <span class="s">&quot;/home/a.txt&quot;</span>)]})]
+<span class="c">// =&gt; [#allow, #deny]</span></code></pre>
+<p>Policies are ordinary Lisse, so you can keep them in a module file and test them like any other function.</p>
+<h2 id="ask-the-user-ask-and-sudo">Ask the user: <code>ask</code> and <code>sudo</code></h2>
+<p><code>auth.ask</code> means "allowed, if the user approves". A program asks for approval by wrapping a computation in <code>extension.sudo</code>. The host calls the context's <code>approve</code> function once, with a description of what the computation will do. If it returns <code>True</code>, every <code>ask</code> inside that computation is allowed.</p>
+<pre class="code python"><code><span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+<span class="k">def</span> approve(request):              <span class="c"># your UI: show the user what will happen, and ask</span>
+    print(<span class="s">&quot;approve?&quot;</span>, [step[<span class="s">&quot;cmd&quot;</span>] <span class="k">for</span> step <span class="k">in</span> request[<span class="s">&quot;effects&quot;</span>][<span class="s">&quot;known&quot;</span>]])
+    <span class="k">return</span> <span class="k">True</span>
+
+rt, clients = runtime(approve=approve)
+plan = rt.run(<span class="s">&#x27;&#x27;</span>&#x27;extension.sudo(do {
+  hits &lt;- notes.search({query: <span class="s">&quot;budget&quot;</span>});
+  _ &lt;- traverse(hits, h =&gt; notes.tag({of: h, tag: <span class="s">&quot;money&quot;</span>}));
+  tagged &lt;- notes.find({tag: <span class="s">&quot;money&quot;</span>});
+  tagged
+})<span class="s">&#x27;&#x27;</span>&#x27;)
+print(len(rt.execute(plan, context=clients[<span class="s">&quot;careful&quot;</span>])))   <span class="c"># -&gt; approve? [&#x27;notes.search&#x27;]</span>
+<span class="c"># -&gt; 2</span></code></pre>
+<p>The approval lists only <code>notes.search</code>: the tags depend on the search's results, so they aren't known before it runs (<code>request[&quot;effects&quot;][&quot;dynamic&quot;]</code> is <code>True</code>). One approval still covers them. The rules:</p>
+<ul><li>A <code>deny</code> stays a <code>deny</code> inside <code>sudo</code>.</li><li>Outside an approved <code>sudo</code>, <code>ask</code> is refused.</li><li>The approval ends when the computation ends, whether it succeeds or fails. Nothing started inside it keeps it.</li></ul>
+<h2 id="narrow-a-computation-restrict">Narrow a computation: <code>restrict</code></h2>
+<p>A program can run part of itself with less authority, for example to run someone else's code read-only:</p>
+<pre class="code lisse"><code>extension.restrict(
+  r =&gt; <span class="k">if</span> r.action == <span class="s">&quot;read&quot;</span> <span class="k">then</span> auth.allow <span class="k">else</span> auth.deny,
+  notes.tag({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;pizza&quot;</span>), tag: <span class="s">&quot;dinner&quot;</span>}))
+<span class="c">// =&gt; fault denied</span></code></pre>
+<p>Decisions combine by <strong>intersection</strong>: deny beats ask, and ask beats allow. A restriction can only remove authority. Here <code>alice</code> may do anything, yet the tag is refused.</p>
+<h2 id="when-a-step-is-refused">When a step is refused</h2>
+<p>A refused step stops the program with the fault <code>denied</code>, and the operation never runs. To handle the refusal instead, wrap the step in <code>attempt</code>:</p>
+<pre class="code lisse"><code><span class="k">do</span> {
+  result &lt;- attempt(notes.tag({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;pizza&quot;</span>), tag: <span class="s">&quot;dinner&quot;</span>}));
+  <span class="k">match</span> result { ok(_) =&gt; <span class="s">&quot;tagged&quot;</span>, err(e) =&gt; <span class="s">&quot;skipped: &quot;</span> + e.code }
+}
+<span class="c">// =&gt; &quot;skipped: denied&quot;</span></code></pre>
+<h2 id="change-your-mind-revoking">Change your mind: revoking</h2>
+<p><code>context.set_policy(new_policy)</code> applies from the next decision, including steps of programs already running, streams already open and nested calls in flight.</p>
+<h2 id="limits">Limits</h2>
+<p>A policy decides <em>what</em> runs. The host also controls <em>how much</em>:</p>
+<ul><li><code>rt.execute(plan, context=ctx, max_effects=1000)</code> caps the number of operations one execution calls (the fault <code>effects</code>).</li><li><code>lisse.Runtime(poll=f)</code>: <code>f</code> is called regularly while Lisse computes. Raise <code>lisse.Fault(&quot;cancelled&quot;, ...)</code> from it to stop a program that runs too long. Lisse has no built-in step limit.</li></ul>
+<p>Neither fault can be caught by the program.</p>
+<h2 id="seeing-every-decision">Seeing every decision</h2>
+<p><code>lisse.Runtime(audit=f)</code> calls <code>f</code> with every decision: who, which operation, which resources, and the answer. Use it for logs, or to show a user what an integration did.</p>
+<p>Next: <a href="interfaces.html">write generic code</a>.</p>
+<nav class="pager"><a class="prev" href="providers.html"><span>Previous</span>Expose your operations</a><a class="next" href="interfaces.html"><span>Next</span>Write generic code</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html" class=here>Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Expose your operations — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="expose-your-operations">Expose your operations</h1>
+<p class="lead">A <strong>provider</strong> is how your application offers operations to Lisse programs. This
+guide builds one in Python, step by step.</p>
+<p>The same ideas apply in <a href="javascript.html">JavaScript</a> and <a href="rust.html">Rust</a>; only the syntax changes.</p>
+<h2 id="the-smallest-provider">The smallest provider</h2>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+notes = {<span class="s">&quot;a&quot;</span>: <span class="s">&quot;Q3 budget&quot;</span>, <span class="s">&quot;b&quot;</span>: <span class="s">&quot;Pizza dough&quot;</span>}
+
+app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
+
+@app.effect(input=<span class="s">&quot;{id: Str}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>)
+<span class="k">def</span> read(ctx, id):
+    <span class="k">return</span> notes[id]
+
+rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)
+anyone = rt.create_context(<span class="s">&quot;anyone&quot;</span>, <span class="s">&quot;auth.allow_all&quot;</span>)
+
+print(rt.execute(rt.run(<span class="s">&#x27;notes.read({id: &quot;a&quot;})&#x27;</span>), context=anyone))     <span class="c"># -&gt; Q3 budget</span></code></pre>
+<p>Three things happened:</p>
+<ol><li><code>lisse.Provider(id, namespace)</code> made a provider. Its operations appear to programs under the namespace, as <code>notes.read</code>.</li><li><code>@app.effect</code> declared an operation with Lisse types for its input and output. A program calls it with one record, <code>notes.read({id: &quot;a&quot;})</code>, and your function receives the fields as keyword arguments. The host checks both types on every call.</li><li>The host registered the provider, made a context for a client, and ran a program in it. <code>rt.run</code> built the plan; <code>rt.execute</code> carried it out.</li></ol>
+<p>The policy <code>auth.allow_all</code> lets everything through. The rest of this guide gives the policy something to decide on.</p>
+<h2 id="say-what-each-operation-does">Say what each operation does</h2>
+<p>A policy decides on a <strong>request</strong>. To make useful decisions it needs to know what kind of thing an operation does (its <strong>action</strong>) and to what (its <strong>resources</strong>). You declare both:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+notes = {<span class="s">&quot;a&quot;</span>: <span class="s">&quot;Q3 budget&quot;</span>, <span class="s">&quot;b&quot;</span>: <span class="s">&quot;Pizza dough&quot;</span>}
+app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
+app.resource_type(<span class="s">&quot;Note&quot;</span>)                       <span class="c"># this provider&#x27;s resources are Notes</span>
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> read(ctx, of):
+    <span class="k">return</span> notes[of.ref]
+
+@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;, text: Str}&quot;</span>, output=<span class="s">&quot;Null&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;write&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> write(ctx, of, text):
+    notes[of.ref] = text
+
+rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)
+reader = rt.create_context(<span class="s">&quot;bob&quot;</span>, <span class="s">&#x27;r =&gt; if r.action == &quot;read&quot; then auth.allow else auth.deny&#x27;</span>)
+
+print(rt.execute(rt.run(<span class="s">&#x27;notes.read({of: ref(&quot;Note&quot;, &quot;a&quot;)})&#x27;</span>), context=reader))     <span class="c"># -&gt; Q3 budget</span>
+<span class="k">try</span>:
+    rt.execute(rt.run(<span class="s">&#x27;notes.write({of: ref(&quot;Note&quot;, &quot;a&quot;), text: &quot;gone&quot;})&#x27;</span>), context=reader)
+<span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
+    print(f.code, <span class="s">&quot;/&quot;</span>, notes[<span class="s">&quot;a&quot;</span>])                                                 <span class="c"># -&gt; denied / Q3 budget</span></code></pre>
+<ul><li><code>app.resource_type(&quot;Note&quot;)</code> declares a kind of resource this provider owns. Programs name one with <code>ref(&quot;Note&quot;, &quot;a&quot;)</code>, and your handler receives a <code>lisse.RefValue</code> (<code>.type</code>, <code>.ref</code>).</li><li><code>authorization={&quot;action&quot;: &quot;write&quot;, &quot;target&quot;: &quot;of&quot;}</code> says that this operation writes, and that the resource it writes is the argument <code>of</code>. The policy sees <code>action: &quot;write&quot;</code> and <code>resources: [ref(&quot;Note&quot;, &quot;a&quot;)]</code>.</li><li>The write was refused <strong>before</strong> <code>write</code> ran: the note is unchanged.</li></ul>
+<p>Name actions however suits your policies. Plain verbs (<code>read</code>, <code>write</code>) let one policy cover many providers; qualified names (<code>notes.read</code>) let it single one out. The request also carries the provider id and the full operation name, so a policy can always be precise. See <a href="policies.html">deciding what runs</a>.</p>
+<h2 id="operations-over-everything-domains">Operations over everything: domains</h2>
+<p>A search looks at many resources, none of them named in its arguments. Declare it as a <strong>domain</strong> operation, and ask the host about each resource <strong>before</strong> opening it:</p>
+<pre class="code python"><code>@app.effect(input=<span class="s">&quot;{query: Str}&quot;</span>, output=<span class="s">&quot;List&lt;Ref&lt;Note&gt;&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>}, domain=<span class="k">True</span>)
+<span class="k">def</span> search(ctx, query):
+    <span class="k">return</span> [lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i) <span class="k">for</span> i <span class="k">in</span> notes
+            <span class="k">if</span> ctx.allows(<span class="s">&quot;read&quot;</span>, lisse.<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i)) <span class="k">and</span> query <span class="k">in</span> notes[i]]</code></pre>
+<p><code>ctx.allows(action, ref)</code> asks the client's policy. A note the client may not read is skipped before it is opened, so it can't show up in the results, in a count or in the ranking. The <a href="tour.html#5-the-host-decides-every-step">tour</a> shows this from the client's side.</p>
+<h2 id="canonical-references">Canonical references</h2>
+<p>A reference is just data, and anyone can write one, including tricky ones like <code>ref(&quot;File&quot;, &quot;/public/../private&quot;)</code>. Give the resource type a <strong>canonicalizer</strong>, and the policy always sees the one true id:</p>
+<pre class="code python"><code>app.resource_type(<span class="s">&quot;File&quot;</span>, canonicalize=<span class="k">lambda</span> path: os.path.normpath(<span class="s">&quot;/&quot;</span> + path))</code></pre>
+<p>The canonicalizer runs before the policy decides, even for calls the policy then refuses. Keep it cheap and free of side effects, and raise to reject an id outright.</p>
+<h2 id="failing">Failing</h2>
+<p>Raise <code>lisse.Fault(code, message)</code> to fail an operation with a meaningful code:</p>
+<pre class="code python"><code>@app.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+<span class="k">def</span> read(ctx, of):
+    <span class="k">if</span> of.ref <span class="k">not</span> <span class="k">in</span> notes:
+        <span class="k">raise</span> lisse.<span class="y">Fault</span>(<span class="s">&quot;not_found&quot;</span>, f<span class="s">&quot;no note {of.ref}&quot;</span>)
+    <span class="k">return</span> notes[of.ref]</code></pre>
+<p>Any other exception becomes the fault <code>failed</code>, and its text stays on the host. A program can catch a failure with <code>attempt</code>.</p>
+<h2 id="join-an-interface">Join an interface</h2>
+<p>If your operations fit an interface someone else defined, say so, and generic code will find your provider:</p>
+<pre class="code python"><code>app.implements(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;tags:Taggable&quot;</span>, {<span class="s">&quot;find&quot;</span>: <span class="s">&quot;find&quot;</span>, <span class="s">&quot;add&quot;</span>: <span class="s">&quot;tag&quot;</span>})</code></pre>
+<p>This maps the interface's operations (<code>find</code>, <code>add</code>) to yours (<code>find</code>, <code>tag</code>) for your <code>Note</code> resources. <a href="interfaces.html">Write generic code</a> explains interfaces from both sides.</p>
+<h2 id="pure-helpers">Pure helpers</h2>
+<p><code>@app.pure</code> adds a function with no effects. It runs while the program is evaluated, with no policy involved, so use it only for computations that touch nothing:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+app = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.money&quot;</span>, namespace=<span class="s">&quot;money&quot;</span>)
+
+@app.pure(input=<span class="s">&quot;{cents: Int}&quot;</span>, output=<span class="s">&quot;Str&quot;</span>)
+<span class="k">def</span> fmt(cents):
+    <span class="k">return</span> f<span class="s">&quot;${cents / 100:.2f}&quot;</span>
+
+rt = lisse.<span class="y">Runtime</span>()
+rt.register(app)
+print(rt.run(<span class="s">&quot;money.fmt(1999)&quot;</span>))           <span class="c"># -&gt; $19.99</span></code></pre>
+<h2 id="where-providers-can-live">Where providers can live</h2>
+<table><thead><tr><th>where</th><th>how</th><th>languages</th></tr></thead><tbody><tr><td>in the host's process</td><td><code>rt.register(provider)</code></td><td>Python, JavaScript</td></tr><tr><td>in their own process</td><td><code>rt.register(ProcessProvider([...]))</code>; the provider calls <code>serve</code></td><td>Python, Rust (any language that speaks <a href="https://github.com/Garfield1002/lisse/blob/main/docs/PROTOCOL.md">the protocol</a>)</td></tr></tbody></table>
+<p>To programs and policies, both look the same. Details: <a href="python.html#providers-in-other-processes">Python</a>, <a href="rust.html">Rust</a>.</p>
+<p>Next: <a href="policies.html">decide what runs</a>.</p>
+<nav class="pager"><a class="prev" href="language.html"><span>Previous</span>The language</a><a class="next" href="policies.html"><span>Next</span>Decide what runs</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html" class=here>Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

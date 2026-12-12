@@ -18,6 +18,19 @@ site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
 
+def run_lisse(code, client=None):
+    """A sample's value as Lisse text (or "fault CODE"): in a plain runtime, or in the tour's demo as client."""
+    from examples.tour import demo
+    rt, clients = demo.runtime() if client else (lisse.Runtime(), {})
+    try:
+        v = rt.run(code)
+        if client and isinstance(v, lisse.values.Extension):
+            v = rt.execute(v, context=clients[client])
+        return lisse.show(v)
+    except lisse.Fault as f:
+        return f"fault {f.code}"
+
+
 class Site(unittest.TestCase):
     def test_pages_are_current(self):
         for out, page in site.pages():
@@ -26,15 +39,11 @@ class Site(unittest.TestCase):
 
     def test_samples_give_what_they_show(self):
         n = 0
-        for page, lang, code, expected in site.samples():
+        for page, lang, code, expected, client in site.samples():
             n += 1
             with self.subTest(page=page, code=code[:60]):
                 if lang == "lisse":
-                    try:
-                        got = lisse.show(lisse.Runtime().run(code))
-                    except lisse.Fault as f:
-                        got = f"fault {f.code}"
-                    self.assertEqual(got, expected)
+                    self.assertEqual(run_lisse(code, client), expected)
                     continue
                 if lang == "js" and not shutil.which("node"):
                     continue
@@ -44,6 +53,33 @@ class Site(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr[-2000:])
                 self.assertEqual(r.stdout.splitlines(), expected)
         self.assertGreater(n, 10)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_demo_samples_agree_in_javascript(self):
+        """The playground runs the tour's demo in JavaScript (examples/tour/demo.js): every demo sample gives
+        there what it shows."""
+        cases = [(code, client, expected) for _, lang, code, expected, client in site.samples()
+                 if lang == "lisse" and client]
+        self.assertGreater(len(cases), 5)
+        script = """
+const L = require("./js/lisse.bundle.js"), { runtime } = require("./examples/tour/demo.js");
+const out = [];
+for (const [code, client] of JSON.parse(require("fs").readFileSync(0, "utf8"))) {
+  const [rt, clients] = runtime(L);
+  try {
+    let v = rt.run(code);
+    if (v instanceof L.values.Extension) v = rt.execute(v, clients[client]);
+    out.push(L.show(v));
+  } catch (e) { out.push(e instanceof L.values.Fault ? "fault " + e.code : "error " + e); }
+}
+console.log(JSON.stringify(out));
+"""
+        r = subprocess.run(["node", "-e", script], cwd=ROOT, input=json.dumps([c[:2] for c in cases]),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        for (code, client, expected), got in zip(cases, json.loads(r.stdout)):
+            with self.subTest(code=code[:60]):
+                self.assertEqual(got, expected)
 
     def test_links_lead_somewhere(self):
         for out, page in site.pages():
@@ -55,7 +91,8 @@ class Site(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_the_repl_runs_its_examples(self):
-        """repl.html's script, in Node with a tiny fake DOM: every example button gives a value, not an error."""
+        """repl.html's script, in Node with a tiny fake DOM, the tour's demo loaded: every example button gives a
+        value, except the one that shows a refusal (the fault denied)."""
         page = open(os.path.join(site.OUT, "repl.html"), encoding="utf-8").read()
         script = re.findall(r"<script>(.*?)</script>", page, re.S)[-1]
         harness = """
@@ -71,6 +108,7 @@ const ctx = { document, location: { hash: "", href: "" }, history: { replaceStat
   performance, TextEncoder, TextDecoder, btoa, atob, console };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync("js/lisse.bundle.js", "utf8"), ctx);
+vm.runInContext(fs.readFileSync("examples/tour/demo.js", "utf8"), ctx);
 vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
 const out = [];
 for (const b of els.examples.children) {
@@ -85,7 +123,11 @@ console.log(JSON.stringify(out));
         results = json.loads(r.stdout)
         self.assertGreater(len(results), 3)
         for name, cls, text in results:
-            self.assertEqual(cls, "out", f"{name}: {text}")
+            if name == "refused":
+                self.assertTrue(cls == "out fault" and text.startswith("denied:"), text)
+            else:
+                self.assertEqual(cls, "out", f"{name}: {text}")
+        self.assertIn('[ref("Note", "q3")]', dict((n, t) for n, _, t in results)["hidden"])
 
     def test_markdown_edge_cases(self):
         import signal

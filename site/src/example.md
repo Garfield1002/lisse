@@ -1,9 +1,20 @@
-title: Example: a notes app as a functional API — Lisse
-# Example: a notes app as a functional API
+title: Worked example: a notes API — Lisse
+# Worked example: a notes API
 
-A notes app exposes a few operations. A client doesn't call them one by one: it sends one Lisse program, and the
+<p class="lead">Everything from the guides, end to end, over HTTP: an app, a third-party module, a server with one
+endpoint, a client, and a plugin that joins later.</p>
+
+A notes app exposes a few operations. A client doesn't call them one by one. It sends one Lisse program, and the
 server runs it under the client's policy. Then a git plugin, written separately, joins in without any change to
 the app or the client.
+
+<ol class="flow">
+<li><strong>notes.py</strong>the app: operations on notes</li>
+<li><strong>tags.lis</strong>generic tagging code, by a third party</li>
+<li class="key"><strong>server.py</strong>one endpoint; policies decide</li>
+<li><strong>client.py</strong>one request</li>
+<li><strong>git.py</strong>a plugin that joins later</li>
+</ol>
 
 All the code is in [`examples/notes`](../examples/notes/run.py) and runs with the standard library only:
 
@@ -84,4 +95,4 @@ discovery skipped the plugin, rather than calling it and filtering the results.
 - The server decided every step: the policy allowed tagging and refused deleting, whatever the program said.
 - Generic code (`search_tags`) worked with a provider installed after it was written.
 
-Next: [embed Lisse in Python](python.md), or read about [the extension environment](extensions.md).
+Next: [tasks, streams and composition](advanced.md), or [embed Lisse in Python](python.md).

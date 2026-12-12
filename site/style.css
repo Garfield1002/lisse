@@ -41,11 +41,89 @@ header.top { border-bottom: 1px solid var(--line); background: var(--bg); positi
 header.top nav { max-width: 64rem; margin: 0 auto; padding: 0.6rem 1rem; display: flex; gap: 0.2rem 1rem;
   flex-wrap: wrap; font-size: 0.93rem; }
 header.top a { color: var(--muted); text-decoration: none; white-space: nowrap; }
-header.top a:first-child { color: var(--fg); font-weight: 700; letter-spacing: 0.02em; }
+header.top a.home { color: var(--accent); font-weight: 700; letter-spacing: 0.2em; margin-right: 0.5rem; }
 header.top a.here { color: var(--accent); }
 header.top a.gh { margin-left: auto; }
 footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 0.85rem; text-align: center; padding: 1.5rem 1rem; }
 footer p { margin: 0; }
+
+/* a documentation page: the content, then (wide screens: on the left) the list of all pages */
+.layout { max-width: 72rem; margin: 0 auto; display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0 2rem; }
+.layout main { grid-column: 2; grid-row: 1; margin: 0; padding-left: 0.5rem; }
+.side { grid-column: 1; grid-row: 1; padding: 1.75rem 0 2rem 1.25rem; }
+.side nav { position: sticky; top: 4rem; max-height: calc(100vh - 5rem); overflow-y: auto; }
+.side h4 { margin: 1.2rem 0 0.3rem; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
+.side h4:first-child { margin-top: 0; }
+.side ul { list-style: none; padding: 0; margin: 0; }
+.side li { margin: 0; }
+.side a { display: block; padding: 0.2rem 0.6rem; border-left: 2px solid var(--line); color: var(--fg);
+  text-decoration: none; font-size: 0.92rem; }
+.side a:hover { border-left-color: var(--muted); }
+.side a.here { border-left-color: var(--accent); color: var(--accent); font-weight: 600; }
+.pager { display: flex; gap: 1rem; margin-top: 3rem; border-top: 1px solid var(--line); padding-top: 1.25rem; }
+.pager a { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 0.6rem 0.9rem; text-decoration: none;
+  font-weight: 600; }
+.pager a span { display: block; font-size: 0.78rem; font-weight: 400; color: var(--muted); }
+.pager .next { text-align: right; margin-left: auto; }
+@media (max-width: 900px) {
+  .layout { display: block; }
+  .layout main { padding-left: 1.25rem; }
+  .side { border-top: 1px solid var(--line); padding: 1.5rem 1.25rem 2rem; max-width: 46rem; margin: 0 auto; }
+  .side nav { position: static; max-height: none; columns: 2; column-gap: 1.5rem; }
+  .side h4 { break-after: avoid; }
+  .side ul { break-inside: avoid; }
+}
+
+/* callouts: a lead paragraph, a note, and "not yet" for what is planned but not implemented */
+.lead { font-size: 1.15rem; color: var(--muted); }
+.note, .planned { border: 1px solid var(--line); border-radius: 8px; padding: 0.7rem 1rem; margin: 0 0 1rem;
+  font-size: 0.95rem; }
+.note { background: var(--accent-soft); border-color: transparent; }
+.planned { border-style: dashed; }
+.planned::before { content: "Not yet implemented · "; font-weight: 700; color: var(--t); }
+.note p:last-child, .planned p:last-child { margin: 0; }
+
+/* diagrams, in HTML: a flow of steps (left to right, top to bottom on phones), and boxes grouped in rows */
+.flow { list-style: none; padding: 0; margin: 1.5rem 0; display: flex; align-items: stretch; }
+.flow li { flex: 1; min-width: 0; position: relative; margin: 0; padding: 0.6rem 0.75rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--code-bg); font-size: 0.88rem; line-height: 1.4; }
+.flow li strong { display: block; font-size: 0.95rem; margin-bottom: 0.15rem; }
+.flow li.key { border-color: var(--accent); background: var(--accent-soft); }
+.flow li + li { margin-left: 1.75rem; }
+.flow li + li::before { content: "→"; position: absolute; left: -1.4rem; top: 50%; transform: translateY(-50%);
+  color: var(--muted); font-size: 1.1rem; }
+.stack { margin: 1.5rem 0; display: flex; flex-direction: column; align-items: center; gap: 0; }
+.stack .row { display: flex; gap: 0.6rem; justify-content: center; flex-wrap: wrap; width: 100%; }
+.stack .box { border: 1px solid var(--line); border-radius: 8px; background: var(--code-bg); padding: 0.5rem 0.8rem;
+  font-size: 0.88rem; text-align: center; line-height: 1.35; min-width: 8rem; }
+.stack .box strong { display: block; font-size: 0.95rem; }
+.stack .box.key { border-color: var(--accent); background: var(--accent-soft); }
+.stack .box.ghost { border-style: dashed; background: none; color: var(--muted); }
+.stack .arrow { color: var(--muted); font-size: 0.85rem; padding: 0.3rem 0; text-align: center; }
+.stack .arrow::before { content: "↓ "; }
+figure { margin: 1.5rem 0; }
+figcaption { color: var(--muted); font-size: 0.88rem; text-align: center; margin-top: 0.5rem; }
+.seq { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; margin: 2rem 0 0.5rem; }
+.seq > div { border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1rem 0.5rem; min-width: 0; }
+.seq > div.lisse { border-color: var(--accent); background: var(--accent-soft); }
+.seq h3 { margin: 0 0 0.25rem; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.seq .lisse h3 { color: var(--accent); }
+.seq svg { width: 100%; height: auto; display: block; }
+.seq svg text { font: 12px var(--sans); fill: var(--fg); }
+.seq svg text.m { fill: var(--muted); font-size: 11px; }
+.seq svg text.h { font-weight: 700; }
+.seq svg line, .seq svg path { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+.seq svg line.lane { stroke: var(--line); stroke-width: 2; }
+.seq svg .back { stroke-dasharray: 4 3; }
+.seq svg rect { fill: var(--bg); stroke: var(--accent); stroke-width: 1.2; }
+.seq svg marker path { fill: var(--muted); stroke: none; }
+.seq svg .ok { fill: var(--accent); font-weight: 700; }
+@media (max-width: 760px) {
+  .flow { flex-direction: column; }
+  .flow li + li { margin: 1.6rem 0 0; }
+  .flow li + li::before { content: "↓"; left: 50%; top: -1.45rem; transform: translateX(-50%); }
+  .seq { grid-template-columns: 1fr; }
+}
 
 /* the front page */
 body.front main { max-width: 64rem; }
@@ -71,22 +149,40 @@ body.front main { max-width: 64rem; }
 .points h2 { border: 0; margin: 0 0 0.4rem; padding: 0; font-size: 1.15rem; }
 .points p { color: var(--muted); font-size: 0.95rem; }
 .points pre.code { font-size: 12.5px; }
+.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.25rem; margin: 1rem 0 3rem; }
+.cards > div { border: 1px solid var(--line); border-radius: 10px; padding: 1.1rem 1.2rem 0.4rem; min-width: 0; }
+.cards h3 { margin: 0 0 0.35rem; font-size: 1.1rem; }
+.cards p { color: var(--muted); font-size: 0.95rem; }
+.cards pre.code { font-size: 13px; }
+.paths { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin: 1rem 0 3rem; }
+.paths a { display: block; border: 1px solid var(--line); border-radius: 10px; padding: 0.9rem 1rem; text-decoration: none;
+  color: var(--fg); }
+.paths a strong { display: block; color: var(--accent); margin-bottom: 0.2rem; }
+.paths a span { color: var(--muted); font-size: 0.9rem; line-height: 1.45; display: block; }
+.paths a:hover { border-color: var(--accent); }
+section > h2 { border: 0; padding: 0; margin: 3rem 0 0.75rem; }
 .install { border-top: 1px solid var(--line); padding-top: 1.5rem; }
 .install h2 { border: 0; padding: 0; margin: 0 0 1rem; }
 @media (max-width: 760px) {
-  .compare, .points { grid-template-columns: 1fr; }
+  .compare, .points, .cards { grid-template-columns: 1fr; }
+  .paths { grid-template-columns: 1fr 1fr; }
   .compare pre.code { font-size: 12px; }
   .hero { padding-top: 2rem; }
 }
 
 /* the REPL */
 .repl { display: flex; flex-direction: column; gap: 0.75rem; }
-.repl textarea { width: 100%; min-height: 7rem; font: 15px/1.5 var(--mono); color: var(--fg); background: var(--code-bg);
+.repl textarea { width: 100%; min-height: 10rem; font: 15px/1.5 var(--mono); color: var(--fg); background: var(--code-bg);
   border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem; resize: vertical; }
 .repl textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .repl .bar { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 0.85rem; }
 .repl button { font: 600 0.9rem var(--sans); padding: 0.45rem 1rem; border-radius: 999px; cursor: pointer;
   border: 1.5px solid var(--accent); background: var(--bg); color: var(--accent); }
+.repl select { font: 0.9rem var(--sans); color: var(--fg); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 0.3rem 0.5rem; }
+.repl .bar label { color: var(--fg); font-weight: 600; }
+.repl .policy { margin: -0.4rem 0 0; font-size: 0.85rem; color: var(--muted); }
+.repl .policy::before { content: "policy: "; }
 .repl button.run { background: var(--accent); color: var(--bg); }
 .history { display: flex; flex-direction: column; gap: 0.6rem; }
 .entry { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }

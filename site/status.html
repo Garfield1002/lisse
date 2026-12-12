@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What works today — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html">Guides</a><a href="reference.html" class=here>Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="what-works-today">What works today</h1>
+<p class="lead">Lisse is young. This page separates what is implemented and tested from what is planned or still
+being decided. The rest of the site only documents what is implemented, and marks the exceptions.</p>
+<h2 id="implemented">Implemented</h2>
+<table><thead><tr><th></th><th>Python</th><th>JavaScript</th><th>Rust</th></tr></thead><tbody><tr><td>the language: parser, evaluator, types, modules</td><td>yes</td><td>yes</td><td>no interpreter</td></tr><tr><td>canonical JSON form, encoding any value</td><td>yes</td><td>yes</td><td></td></tr><tr><td>providers in the host's process</td><td>yes</td><td>yes</td><td></td></tr><tr><td>contexts, policies, <code>restrict</code>, <code>sudo</code>, audit</td><td>yes</td><td>yes</td><td></td></tr><tr><td>interfaces: <code>implements</code>, <code>resolve</code>, <code>discover</code>, <code>prefer</code>, laws</td><td>yes</td><td>yes</td><td>implements, over the protocol</td></tr><tr><td>async tasks, streams, watches</td><td>yes</td><td>yes</td><td>serves streams and cells</td></tr><tr><td>providers that call other providers, authority modes, grants</td><td>yes</td><td>yes</td><td>yes, protocol version 1</td></tr><tr><td>runtime resources and handles, resource hierarchies, conversions</td><td>yes</td><td>yes</td><td>declares them</td></tr><tr><td>intrinsics (digests, regular expressions, globs)</td><td>yes</td><td>yes (sha1 and sha256 where the platform has them)</td><td></td></tr><tr><td>hosting providers in other processes (<code>ProcessProvider</code>)</td><td>yes</td><td><strong>no</strong></td><td></td></tr><tr><td>writing a provider that runs in its own process</td><td>yes (<code>lisse.sdk.serve</code>)</td><td>no</td><td>yes (<code>lisse-provider</code>)</td></tr></tbody></table>
+<p>The Python and JavaScript implementations are checked against each other. A shared conformance suite runs the same programs in both, <code>tests/test_js_extension.py</code> compares the extension libraries, and this site's tests run every tour example in both. <a href="https://github.com/Garfield1002/lisse/blob/main/docs/PORTABILITY.md">docs/PORTABILITY.md</a> lists the remaining differences, none of which affects a result.</p>
+<p><strong>How this site is checked.</strong> Every Lisse example that shows a result (<code>// =&gt; ...</code>) and every Python or JavaScript block marked as runnable is executed by <code>tests/test_site.py</code> and compared with what the page shows. The tour's examples also run in JavaScript, as in the <a href="repl.html">playground</a>. Fragments without a shown result, such as the snippets of host code on the guide pages, are excerpts and are not run by themselves.</p>
+<h2 id="not-yet">Not yet</h2>
+<p>These are known gaps. Each is planned or under discussion; none is implemented.</p>
+<div class="planned">
+<p><strong>A JavaScript host for out-of-process providers.</strong> JavaScript runs in-process providers only, so
+Rust providers need a Python host for now.</p>
+</div>
+<div class="planned">
+<p><strong>Packages.</strong> Lisse isn't published on PyPI, npm or crates.io. Install it from the Git
+repository, or copy the files.</p>
+</div>
+<div class="planned">
+<p><strong>Stream and watch types.</strong> There is no <code>Stream&lt;T&gt;</code> or
+<code>Watch&lt;T&gt;</code> type yet. Operations that return a live value declare their output as
+<code>Any</code>.</p>
+</div>
+<div class="planned">
+<p><strong>Encoding bytes and live values.</strong> <code>Bytes</code>, streams, tasks and other live handles
+can't be encoded (<code>unencodable</code>). A reference whose id contains bytes is valid, but can't cross a value
+envelope.</p>
+</div>
+<div class="planned">
+<p><strong>Approving nested calls.</strong> A <code>sudo</code> approval shows what the program will do. It can't
+show the calls a provider makes on the program's behalf, because those are only known at run time. How an approval
+UI should present them is undecided.</p>
+</div>
+<div class="planned">
+<p><strong>Caching decisions.</strong> Nothing caches a policy's answer, so every step and every
+<code>ctx.allows</code> runs the policy. Canonical references and ancestor chains are cached, decisions are not,
+because caching them needs an invalidation story for revocation.</p>
+</div>
+<div class="planned">
+<p><strong>A standard catalogue of interfaces.</strong> Only <code>std.content:Readable</code>,
+<code>Writable</code> and <code>Editable</code> are standard. Which other interfaces become standard is open.</p>
+</div>
+<div class="planned">
+<p><strong>Deciding composite operations as a whole.</strong> A provider can register operations written in Lisse.
+They are discoverable, but each call inside them is decided separately, never the composite as one step.</p>
+</div>
+<div class="planned">
+<p><strong>A compiler.</strong> Python and JavaScript interpret Lisse. The intrinsics are designed so that a
+compiled executor could provide them too, but no compiler exists.</p>
+</div>
+<h2 id="limits-that-are-by-design">Limits that are by design</h2>
+<ul><li><strong>One request at a time per provider process</strong>, unless the provider declares itself concurrent (<code>p.concurrent()</code> in Rust). A non-concurrent provider refuses a nested call back into itself rather than deadlock.</li><li><strong>No step limit in the language.</strong> Hosts bound programs with <code>poll</code> (time) and <code>max_effects</code> (operations).</li><li><strong>Resource hierarchies are at most 64 levels deep.</strong></li></ul>
+<h2 id="where-the-details-are">Where the details are</h2>
+<ul><li>Open design questions and decisions taken provisionally: <a href="https://github.com/Garfield1002/lisse/blob/main/docs/dev/OPEN-QUESTIONS.md">docs/dev/OPEN-QUESTIONS.md</a>.</li><li>What the composition work built and left open: <a href="https://github.com/Garfield1002/lisse/blob/main/docs/dev/COMPOSITION-REPORT.md">docs/dev/COMPOSITION-REPORT.md</a>.</li><li>Deviations from the plan: <a href="https://github.com/Garfield1002/lisse/blob/main/spec/extension.md">spec/extension.md</a> §10.</li></ul>
+<nav class="pager"><a class="prev" href="reference.html"><span>Previous</span>Reference</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html">Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html" class=here>What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

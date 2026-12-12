@@ -1,83 +1,132 @@
-title: Lisse — expose capabilities, not just data
+title: Lisse — composable APIs, under your control
 <section class="hero">
 <p class="wordmark"><svg viewBox="0 0 48 20" aria-hidden="true"><path d="M2 14 C 12 14, 14 4, 24 4 S 36 14, 46 6" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>lisse</p>
-<h1>Expose capabilities, not just data.</h1>
-<p class="sub">Clients send computations; your policy decides every step. Lisse is a small functional language
-for APIs: your app exposes operations, a client composes them into one program, and the program runs next to the
-data, under the rules you set.</p>
-<p class="buttons"><a class="button primary" href="quickstart.html">Get started</a><a class="button" href="repl.html">Try it in the browser</a></p>
+<h1>Let clients compose your API. Keep control of every step.</h1>
+<p class="sub">With Lisse, an application exposes <strong>operations</strong> instead of endpoints. A client, such as a
+script, an integration or an AI agent, combines them into one small program and sends it. The program runs next to
+the data, and your policy decides each step it takes.</p>
+<p class="buttons"><a class="button primary" href="tour.html">Take the five-minute tour</a><a class="button" href="repl.html">Try it in your browser</a></p>
 </section>
 
-<section class="compare">
+<section>
+<h2>One request for the whole task</h2>
+<p>Task: <em>tag every note that mentions the budget, then list everything tagged “finance”.</em></p>
+<div class="seq">
 <div>
-<h3>The usual API</h3>
-```js
-// one request per step; the data comes to the client
-const hits = await get("/notes?q=budget");
-for (const h of hits)
-  await post(`/notes/${h.id}/tags`,
-             { tag: "finance" });
-const tagged = await get("/tags/finance");
-```
+<h3>An endpoint per step</h3>
+<svg viewBox="0 0 300 250" role="img" aria-label="Four round trips between client and server: search, tag, tag, list">
+<defs><marker id="ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z"/></marker></defs>
+<text x="40" y="14" text-anchor="middle" class="h">client</text><text x="260" y="14" text-anchor="middle" class="h">server</text>
+<line class="lane" x1="40" y1="22" x2="40" y2="242"/><line class="lane" x1="260" y1="22" x2="260" y2="242"/>
+<text x="150" y="40" text-anchor="middle">GET /notes?q=budget</text><line x1="44" y1="45" x2="255" y2="45" marker-end="url(#ar1)"/>
+<text x="150" y="59" text-anchor="middle" class="m">2 notes</text><line class="back" x1="256" y1="64" x2="45" y2="64" marker-end="url(#ar1)"/>
+<text x="150" y="92" text-anchor="middle">POST /notes/q3/tags</text><line x1="44" y1="97" x2="255" y2="97" marker-end="url(#ar1)"/>
+<text x="150" y="111" text-anchor="middle" class="m">ok</text><line class="back" x1="256" y1="116" x2="45" y2="116" marker-end="url(#ar1)"/>
+<text x="150" y="144" text-anchor="middle">POST /notes/offsite/tags</text><line x1="44" y1="149" x2="255" y2="149" marker-end="url(#ar1)"/>
+<text x="150" y="163" text-anchor="middle" class="m">ok</text><line class="back" x1="256" y1="168" x2="45" y2="168" marker-end="url(#ar1)"/>
+<text x="150" y="196" text-anchor="middle">GET /tags/finance</text><line x1="44" y1="201" x2="255" y2="201" marker-end="url(#ar1)"/>
+<text x="150" y="215" text-anchor="middle" class="m">the answer</text><line class="back" x1="256" y1="220" x2="45" y2="220" marker-end="url(#ar1)"/>
+</svg>
 </div>
 <div class="lisse">
-<h3>With Lisse</h3>
+<h3>One Lisse program</h3>
+<svg viewBox="0 0 300 250" role="img" aria-label="One program sent to the server, which runs every step after checking it with the policy, and one answer back">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z"/></marker></defs>
+<text x="40" y="14" text-anchor="middle" class="h">client</text><text x="260" y="14" text-anchor="middle" class="h">server</text>
+<line class="lane" x1="40" y1="22" x2="40" y2="242"/><line class="lane" x1="260" y1="22" x2="260" y2="242"/>
+<text x="150" y="40" text-anchor="middle">one program</text><line x1="44" y1="45" x2="255" y2="45" marker-end="url(#ar2)"/>
+<rect x="128" y="60" width="160" height="134" rx="6"/>
+<text x="208" y="80" text-anchor="middle" class="m">runs next to the data</text>
+<text x="145" y="104">search</text><text x="272" y="104" text-anchor="end" class="ok">✓</text>
+<text x="145" y="128">tag q3</text><text x="272" y="128" text-anchor="end" class="ok">✓</text>
+<text x="145" y="152">tag offsite</text><text x="272" y="152" text-anchor="end" class="ok">✓</text>
+<text x="145" y="176">find “finance”</text><text x="272" y="176" text-anchor="end" class="ok">✓</text>
+<text x="150" y="215" text-anchor="middle" class="m">the answer</text><line class="back" x1="256" y1="220" x2="45" y2="220" marker-end="url(#ar2)"/>
+</svg>
+</div>
+</div>
+<p class="caption">✓ means the client's policy allowed that step, checked just before it ran.</p>
+
 ```lisse
-// the whole task, sent once, run by the server
-do Extension {
+do {
   hits <- notes.search({query: "budget"});
-  _ <- traverse(hits, h => notes.tag(
-         {of: h.ref, tag: "finance"}), Extension);
-  <- tags.search_tags("finance")
+  _ <- traverse(hits, h => notes.tag({of: h, tag: "finance"}));
+  tagged <- notes.find({tag: "finance"});
+  tagged
+}
+```
+<p>That is the whole program. <code>x &lt;- step</code> runs a step and names its result; <code>traverse</code>
+runs a step for each item of a list; the last line is the answer. The server never needed a “tag all search
+results” endpoint.</p>
+</section>
+
+<section>
+<h2>What Lisse gives you</h2>
+<div class="cards">
+<div>
+<h3>Composition</h3>
+<p>Clients combine your operations into the task they need. You stop adding an endpoint for every new
+combination.</p>
+```lisse
+do {
+  hits <- notes.search({query: "budget"});
+  titles <- traverse(hits, h => notes.title({of: h}));
+  titles
 }
 ```
 </div>
-</section>
-<p class="caption">The computation goes to the data. The server checks every step against the client's policy.</p>
-
-<section class="points">
 <div>
-<h2>Compose</h2>
-<p>Write generic code once. Any app that implements an interface joins in: install a git plugin and the same
-search also finds tagged commits.</p>
+<h3>Extensibility</h3>
+<p>Apps that don't know each other implement shared <em>interfaces</em>. Code written once for an interface works
+with every app that implements it, including apps installed later.</p>
 ```lisse
-let search_tags = tag =>
-  do Extension {
-    found <- interfaces.discover(
-      "tags:Taggable", {tag: tag});
-    rs <- traverse(found,
-      t => t.find({tag: tag}),
-      Extension);
-    <- Extension.pure(
-         flat_map(rs, r => r))
-  };
+interfaces.discover("tags:Taggable",
+                    {tag: "finance"})
+// the notes app, the bookmarks app, ...
 ```
 </div>
 <div>
-<h2>Inspect</h2>
-<p>A program is a value. Building it does nothing; you can look at what it will do, show it to a user, store it or
-send it, and run it later.</p>
+<h3>Control</h3>
+<p>A program carries no permissions of its own. Before each step, the client's policy answers <em>allow</em>,
+<em>ask</em> or <em>deny</em>, seeing the real arguments.</p>
+```lisse
+r => if r.action == "read" then auth.allow
+     else if r.action == "tag" then auth.ask
+     else auth.deny
+```
+</div>
+<div>
+<h3>Inspectable, portable programs</h3>
+<p>A program is a plan, not an action. You can look at what it will do before running it, store it, or send it as
+JSON and run it somewhere else, in Python or JavaScript.</p>
 ```python
-m = rt.run(source)  # does nothing
-rt.inspect(m)
-# {'known': [{'cmd':
-#     'notes.search', ...}],
-#  'dynamic': True}
-rt.execute(m, context=alice)
+plan = rt.run(source)   # nothing has run yet
+rt.inspect(plan)        # what it will call first
+rt.execute(plan, context=alice)
 ```
 </div>
-<div>
-<h2>Control</h2>
-<p>Every call is decided by a policy, a plain Lisse function: allow, ask or deny. <code>sudo</code> asks the user
-once for a whole computation; deny always wins.</p>
-```lisse
-let client = r =>
-  if r.action == "notes.delete"
-    then auth.deny
-  else if r.action == "notes.tag"
-    then auth.ask
-  else auth.allow;
-```
+</div>
+</section>
+
+<section>
+<h2>How a program runs</h2>
+<ol class="flow">
+<li><strong>1. Send</strong>A client writes a program and sends it, as text or as JSON.</li>
+<li><strong>2. Plan</strong>The host turns it into a plan. Nothing has happened yet.</li>
+<li class="key"><strong>3. Check</strong>Before each step, the client's policy decides: allow, ask or deny.</li>
+<li><strong>4. Run</strong>The app's operation runs next to the data. Its result feeds the next step.</li>
+</ol>
+<p class="caption">Steps 3 and 4 repeat for every operation the program actually reaches, with the arguments it
+actually uses.</p>
+</section>
+
+<section>
+<h2>Read on</h2>
+<div class="paths">
+<a href="tour.html"><strong>Tour</strong><span>Every idea in five minutes, one tiny example at a time.</span></a>
+<a href="concepts.html"><strong>Concepts</strong><span>Why Lisse is built this way, and when you need it.</span></a>
+<a href="providers.html"><strong>Guides</strong><span>Expose operations, write policies, send programs, embed Lisse.</span></a>
+<a href="reference.html"><strong>Reference</strong><span>The library, the request a policy sees, faults, limits, specifications.</span></a>
 </div>
 </section>
 
@@ -89,7 +138,7 @@ pip install git+https://github.com/Garfield1002/lisse
 ```html
 <script src="https://cdn.jsdelivr.net/gh/Garfield1002/lisse@main/js/lisse.bundle.js"></script>
 ```
-<p>Standard library only, no build step, no dependencies. Rust writes providers with a small SDK.
-Start with the <a href="quickstart.html">quickstart</a>, see <a href="why.html">why it exists</a>, or read the
-<a href="example.html">full example</a>.</p>
+<p>No dependencies and no build step. Python and JavaScript run programs; Rust writes providers, which are apps that
+expose operations. Lisse is young, and <a href="status.html">what works today</a> lists what is implemented and what
+is still planned.</p>
 </section>

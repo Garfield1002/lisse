@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Send programs anywhere — Lisse</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="page">
+<header class="top"><nav><a class="home" href="index.html">lisse</a><a href="tour.html">Tour</a><a href="concepts.html">Concepts</a><a href="language.html" class=here>Guides</a><a href="reference.html">Reference</a><a href="repl.html">Playground</a><a class="gh" href="https://github.com/Garfield1002/lisse">GitHub</a></nav></header>
+<div class="layout">
+<main>
+<h1 id="send-programs-anywhere">Send programs anywhere</h1>
+<p class="lead">A Lisse program is data. A client can build it in a browser and send it to a server, which runs it
+under its own rules. This guide covers the JSON form, inspecting programs before running them, and a minimal
+server.</p>
+<h2 id="a-program-is-json">A program is JSON</h2>
+<p>Every program has one <strong>canonical JSON form</strong>. Here a browser (JavaScript) builds a program:</p>
+<pre class="code js"><code><span class="k">const</span> <span class="y">L</span> = require(<span class="s">&quot;./js/lisse.bundle.js&quot;</span>);
+
+<span class="k">const</span> program = { lisse: <span class="n">1</span>, expr: <span class="k">new</span> <span class="y">L</span>.<span class="y">Runtime</span>().parse(<span class="s">&#x27;notes.search({query: &quot;budget&quot;})&#x27;</span>) };
+console.log(<span class="y">L</span>.dumps(program));
+<span class="c">// -&gt; {&quot;expr&quot;:[[&quot;get&quot;,&quot;notes&quot;,[&quot;quote&quot;,&quot;search&quot;]],{&quot;query&quot;:[&quot;quote&quot;,&quot;budget&quot;]}],&quot;lisse&quot;:1}</span></code></pre>
+<p>And a server (Python) runs it, in the client's context:</p>
+<pre class="code python"><code><span class="k">import</span> json, lisse
+<span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+body = <span class="s">&#x27;{&quot;expr&quot;:[[&quot;get&quot;,&quot;notes&quot;,[&quot;quote&quot;,&quot;search&quot;]],{&quot;query&quot;:[&quot;quote&quot;,&quot;budget&quot;]}],&quot;lisse&quot;:1}&#x27;</span>
+rt, clients = runtime()
+plan = rt.evaluate_program(json.loads(body))                  <span class="c"># evaluate: builds the plan, runs nothing</span>
+print(lisse.show(rt.execute(plan, context=clients[<span class="s">&quot;alice&quot;</span>])))
+<span class="c"># -&gt; [ref(&quot;Note&quot;, &quot;q3&quot;), ref(&quot;Note&quot;, &quot;offsite&quot;)]</span></code></pre>
+<p><code>{&quot;lisse&quot;: 1, &quot;expr&quot;: ...}</code> is the envelope: a version and the program. Python and JavaScript produce and accept the same JSON, and the conformance tests check that they evaluate it the same way.</p>
+<p>The JSON carries <strong>no authority</strong>. It names operations, but whether any of them runs is decided by the context the server picks, usually from the client's credentials and never from the program.</p>
+<h2 id="look-before-you-run">Look before you run</h2>
+<p>Because evaluating a program only builds a plan, a server can examine it first:</p>
+<pre class="code python"><code><span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+rt, clients = runtime()
+plan = rt.run(<span class="s">&#x27;&#x27;</span>&#x27;do {
+  hits &lt;- notes.search({query: <span class="s">&quot;budget&quot;</span>});
+  _ &lt;- traverse(hits, h =&gt; notes.tag({of: h, tag: <span class="s">&quot;money&quot;</span>}));
+  tagged &lt;- notes.find({tag: <span class="s">&quot;money&quot;</span>});
+  tagged
+}<span class="s">&#x27;&#x27;</span>&#x27;)
+info = rt.inspect(plan)
+print([step[<span class="s">&quot;cmd&quot;</span>] <span class="k">for</span> step <span class="k">in</span> info[<span class="s">&quot;known&quot;</span>]], info[<span class="s">&quot;dynamic&quot;</span>])     <span class="c"># -&gt; [&#x27;notes.search&#x27;] True</span></code></pre>
+<p><code>known</code> lists the operations the plan will call first, with their arguments. <code>dynamic</code> is <code>True</code> when later steps depend on earlier results and so can't be known yet. Use it to log intent, to show a user what is about to happen (this is what <code>sudo</code> approval shows), or to reject a program outright.</p>
+<h2 id="any-value-travels-functions-too">Any value travels: functions too</h2>
+<p><code>rt.encode(value)</code> turns any value into JSON, including functions and plans, and <code>rt.decode(data)</code> turns it back.</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+
+rt = lisse.<span class="y">Runtime</span>()
+data = rt.encode(rt.run(<span class="s">&quot;x =&gt; x + 1&quot;</span>))
+print(data)                                    <span class="c"># -&gt; {&#x27;lisse&#x27;: 1, &#x27;value&#x27;: {&#x27;$fn&#x27;: {&#x27;body&#x27;: [&#x27;add&#x27;, &#x27;x&#x27;, 1], &#x27;captures&#x27;: {}, &#x27;params&#x27;: [&#x27;x&#x27;]}}}</span>
+print(rt.call(rt.decode(data), <span class="n">41</span>))           <span class="c"># -&gt; 42</span></code></pre>
+<p>So a client can send a callback, or a server can return a plan for later. What can't travel is anything <strong>live</strong>: an open stream, a running task, raw bytes. Encoding one gives the fault <code>unencodable</code>.</p>
+<h2 id="a-server-with-one-endpoint">A server with one endpoint</h2>
+<p>The <a href="example.html">worked example</a> has a complete HTTP server. Its core is a few lines:</p>
+<pre class="code python"><code>ctx = contexts[token]                                       <span class="c"># who the client is: from its credentials</span>
+plan = rt.evaluate_program(json.loads(body))                <span class="c"># the program: data, no authority</span>
+result = rt.execute(plan, context=ctx, max_effects=<span class="n">1000</span>)    <span class="c"># every step decided by ctx&#x27;s policy</span>
+reply({<span class="s">&quot;result&quot;</span>: rt.encode(result)})</code></pre>
+<p>Before exposing it, also:</p>
+<ul><li><strong>cap the request size</strong> (source is at most 65536 characters anyway);</li><li><strong>bound the time</strong>, with <code>lisse.Runtime(poll=...)</code> raising <code>lisse.Fault(&quot;cancelled&quot;, ...)</code> past a deadline;</li><li><strong>bound the work</strong>, with <code>max_effects</code>;</li><li><strong>keep provider errors private</strong>: the fault <code>failed</code> means a provider broke, and its message is for your logs.</li></ul>
+<h2 id="across-languages">Across languages</h2>
+<table><thead><tr><th></th><th>Python</th><th>JavaScript</th></tr></thead><tbody><tr><td>parse source into JSON</td><td><code>rt.parse(src)</code></td><td><code>rt.parse(src)</code>, then <code>L.dumps(...)</code></td></tr><tr><td>run a JSON program</td><td><code>rt.evaluate_program(envelope)</code></td><td><code>rt.evaluate_program(envelope)</code></td></tr><tr><td>encode and decode values</td><td><code>rt.encode(v)</code>, <code>rt.decode(d)</code></td><td><code>rt.encode(v)</code>, <code>rt.decode(d)</code></td></tr></tbody></table>
+<p><a href="https://github.com/Garfield1002/lisse/blob/main/docs/PORTABILITY.md">docs/PORTABILITY.md</a> lists the few places where the two implementations differ, none of them in results. The JSON form itself is specified in <a href="https://github.com/Garfield1002/lisse/blob/main/spec/core.md">spec/core.md</a>, and encoded values in <a href="https://github.com/Garfield1002/lisse/blob/main/spec/values.md">spec/values.md</a>.</p>
+<p>Next: <a href="example.html">the worked example</a>.</p>
+<nav class="pager"><a class="prev" href="interfaces.html"><span>Previous</span>Write generic code</a><a class="next" href="example.html"><span>Next</span>Worked example: a notes API</a></nav>
+</main>
+<aside class="side"><nav aria-label="All pages"><h4>Start here</h4><ul><li><a href="index.html">Home</a></li><li><a href="tour.html">A five-minute tour</a></li><li><a href="repl.html">Playground</a></li></ul><h4>Concepts</h4><ul><li><a href="concepts.html">How Lisse works</a></li></ul><h4>Guides</h4><ul><li><a href="language.html">The language</a></li><li><a href="providers.html">Expose your operations</a></li><li><a href="policies.html">Decide what runs</a></li><li><a href="interfaces.html">Write generic code</a></li><li><a href="portable.html" class=here>Send programs anywhere</a></li><li><a href="example.html">Worked example: a notes API</a></li><li><a href="advanced.html">Tasks, streams and composition</a></li></ul><h4>Embedding</h4><ul><li><a href="python.html">Python</a></li><li><a href="javascript.html">JavaScript</a></li><li><a href="rust.html">Rust providers</a></li></ul><h4>Reference</h4><ul><li><a href="reference.html">Reference</a></li><li><a href="status.html">What works today</a></li></ul></nav></aside>
+</div>
+<footer><p>Lisse · <a href="https://github.com/Garfield1002/lisse">source</a> · MIT licence · no tracking, no cookies</p></footer>
+</body>
+</html>

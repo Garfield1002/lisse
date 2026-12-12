@@ -8,7 +8,8 @@ current and runs the samples).
 A small Markdown: headings, paragraphs, lists (two levels), tables, block quotes, fenced code, `code`, **bold**,
 *italic*, [links](url) and raw HTML lines. Code is highlighted here, so pages need no JavaScript (the REPL aside).
 A page starts with a front matter line `title: ...`. A ```lisse block whose last line is `// => value` is a
-runnable sample: the test evaluates it and compares.
+runnable sample: the test evaluates it and compares. ```lisse demo [CLIENT] runs it in the tour's demo
+(examples/tour/demo.py: two small apps), as CLIENT (default alice), in Python and in JavaScript.
 """
 import html
 import os
@@ -17,9 +18,21 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC, OUT = os.path.join(ROOT, "site", "src"), os.path.join(ROOT, "site")
-NAV = [("index.html", "Lisse"), ("why.html", "Why"), ("quickstart.html", "Quickstart"), ("repl.html", "REPL"),
-       ("extensions.html", "Extensions"), ("example.html", "Example"), ("python.html", "Python"),
-       ("javascript.html", "JavaScript"), ("rust.html", "Rust"), ("reference.html", "Reference")]
+# The pages, in reading order, by section: the sidebar, the previous/next links and the top bar come from here.
+SECTIONS = [
+    ("Start here", [("index.html", "Home"), ("tour.html", "A five-minute tour"), ("repl.html", "Playground")]),
+    ("Concepts", [("concepts.html", "How Lisse works")]),
+    ("Guides", [("language.html", "The language"), ("providers.html", "Expose your operations"),
+                ("policies.html", "Decide what runs"), ("interfaces.html", "Write generic code"),
+                ("portable.html", "Send programs anywhere"), ("example.html", "Worked example: a notes API"),
+                ("advanced.html", "Tasks, streams and composition")]),
+    ("Embedding", [("python.html", "Python"), ("javascript.html", "JavaScript"), ("rust.html", "Rust providers")]),
+    ("Reference", [("reference.html", "Reference"), ("status.html", "What works today")]),
+]
+TOP = [("tour.html", "Tour", "Start here"), ("concepts.html", "Concepts", "Concepts"),
+       ("language.html", "Guides", "Guides"), ("reference.html", "Reference", "Reference"),
+       ("repl.html", "Playground", None)]
+ORDER = [page for _, pages in SECTIONS for page in pages]
 REPO = "https://github.com/Garfield1002/lisse"
 
 PAGE = """<!DOCTYPE html>
@@ -31,10 +44,8 @@ PAGE = """<!DOCTYPE html>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="{cls}">
-<header class="top"><nav>{nav}<a class="gh" href="{repo}">GitHub</a></nav></header>
-<main>
+<header class="top"><nav><a class="home" href="index.html">lisse</a>{nav}<a class="gh" href="{repo}">GitHub</a></nav></header>
 {body}
-</main>
 <footer><p>Lisse · <a href="{repo}">source</a> · MIT licence · no tracking, no cookies</p></footer>
 </body>
 </html>
@@ -229,9 +240,30 @@ def render(name, text):
     content = markdown(body) if name.endswith(".md") else re.sub(      # HTML pages may hold fenced code too
         r"```(\w*)\n(.*?)\n```", lambda m: f'<pre class="code {m.group(1)}"><code>{highlight(m.group(2), m.group(1))}'
         f'</code></pre>', body.strip(), flags=re.S)
-    nav = "".join(f'<a href="{href}"{" class=here" if href == out else ""}>{label}</a>' for href, label in NAV)
-    cls = "front" if out == "index.html" else "page"
-    return out, PAGE.format(title=html.escape(title), nav=nav, body=content, repo=REPO, cls=cls)
+    section = next((name for name, pages in SECTIONS for href, _ in pages if href == out), None)
+    nav = "".join(f'<a href="{href}"{" class=here" if href == out or sec == section and out != "index.html" else ""}'
+                  f'>{label}</a>' for href, label, sec in TOP)
+    if out == "index.html":
+        return out, PAGE.format(title=html.escape(title), nav=nav, body=f"<main>\n{content}\n</main>", repo=REPO,
+                                cls="front")
+    return out, PAGE.format(title=html.escape(title), nav=nav, body=layout(out, content), repo=REPO, cls="page")
+
+
+def layout(out, content):
+    """A page's content, its previous and next pages in reading order, and the list of all pages."""
+    side = "".join(f"<h4>{name}</h4><ul>" + "".join(
+        f'<li><a href="{href}"{" class=here" if href == out else ""}>{label}</a></li>' for href, label in pages)
+        + "</ul>" for name, pages in SECTIONS)
+    hrefs = [href for href, _ in ORDER]
+    pager = ""
+    if out in hrefs:
+        i = hrefs.index(out)
+        prev = f'<a class="prev" href="{ORDER[i - 1][0]}"><span>Previous</span>{ORDER[i - 1][1]}</a>' if i else ""
+        nxt = (f'<a class="next" href="{ORDER[i + 1][0]}"><span>Next</span>{ORDER[i + 1][1]}</a>'
+               if i + 1 < len(ORDER) else "")
+        pager = f'<nav class="pager">{prev}{nxt}</nav>'
+    return (f'<div class="layout">\n<main>\n{content}\n{pager}\n</main>\n'
+            f'<aside class="side"><nav aria-label="All pages">{side}</nav></aside>\n</div>')
 
 
 def pages():
@@ -241,21 +273,23 @@ def pages():
 
 
 def samples():
-    """The runnable samples: (page, language, code, expected). A ```lisse block whose last line is `// => value`
-    must evaluate to value (`// => fault code` to that fault); a ```python run or ```js run block must run, and
-    print, in order, what its `# -> text` (`// -> text`) comments show."""
+    """The runnable samples: (page, language, code, expected, client). A ```lisse block whose last line is
+    `// => value` must evaluate to value (`// => fault code` to that fault); with ```lisse demo CLIENT it runs in
+    the tour's demo as CLIENT (client "alice" by default; None: a plain runtime). A ```python run or ```js run block
+    must run, and print, in order, what its `# -> text` (`// -> text`) comments show."""
     for name in sorted(os.listdir(SRC)):
         if not name.endswith(".md"):
             continue
         text = read(os.path.join(SRC, name))
-        for m in re.finditer(r"```(lisse|python run|js run)\n(.*?)\n```", text, re.S):
-            lang, code = m.group(1).split()[0], m.group(2).rstrip()
-            if lang == "lisse":
+        for m in re.finditer(r"```(lisse(?: demo(?: \w+)?)?|python run|js run)\n(.*?)\n```", text, re.S):
+            info, code = m.group(1).split(), m.group(2).rstrip()
+            if info[0] == "lisse":
                 lines = code.split("\n")
+                client = (info[2] if len(info) > 2 else "alice") if len(info) > 1 else None
                 if lines[-1].startswith("// => "):
-                    yield name, lang, "\n".join(lines[:-1]), lines[-1][len("// => "):]
+                    yield name, "lisse", "\n".join(lines[:-1]), lines[-1][len("// => "):], client
             else:
-                yield name, lang, code, [x.group(1) for x in re.finditer(r"(?:#|//) -> (.*)$", code, re.M)]
+                yield name, info[0], code, [x.group(1) for x in re.finditer(r"(?:#|//) -> (.*)$", code, re.M)], None
 
 
 def main():
