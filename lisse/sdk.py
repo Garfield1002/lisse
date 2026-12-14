@@ -312,6 +312,7 @@ class ProcessProvider(Provider):
                     self.effects[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
                                                 "action": op.get("action", f"{self.id}/{op['name']}"),
                                                 "targets": list(op.get("targets", [])), "domain": bool(op.get("domain")),
+                                                "readonly": op.get("readonly") is True,
                                                 "handler": self._effect_handler(op["name"]), "doc": op.get("doc", "")}
             for rt in man.get("resource_types", []):
                 canon = self._canonicalizer(rt["name"]) if rt.get("canonicalize") else None

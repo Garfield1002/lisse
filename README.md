@@ -35,7 +35,7 @@ result = rt.execute(m, context=alice)
 - **Install**: `pip install git+https://github.com/Garfield1002/lisse` (Python), `js/lisse.bundle.js` (JavaScript, one
   file, Node or a browser), `lisse-provider = { git = "https://github.com/Garfield1002/lisse" }` (Rust providers).
 - **Specifications**: [`spec/`](spec) ([syntax](spec/syntax.md), [core](spec/core.md),
-  [extension library](spec/extension.md), ...).
+  [extension library](spec/extension.md), [UX](spec/ux.md), ...).
 
 No dependencies and no build step: Python's and JavaScript's standard libraries only. MIT licence.
 

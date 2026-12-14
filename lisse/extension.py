@@ -325,12 +325,15 @@ class StreamHandle(Handle):
 class Operation:
     """What the runtime knows of an operation besides its Command: who provides it, what it does (action), which
     arguments name the resources it targets, whether it is a domain operation, and its handler."""
-    __slots__ = ("name", "provider", "action", "targets", "domain", "handler", "command", "version", "doc", "local")
+    __slots__ = ("name", "provider", "action", "targets", "domain", "handler", "command", "version", "doc", "local",
+                 "readonly")
 
-    def __init__(self, name, provider, action, targets, domain, handler, command, version="", doc="", local=None):
+    def __init__(self, name, provider, action, targets, domain, handler, command, version="", doc="", local=None,
+                 readonly=False):
         self.name, self.provider, self.action, self.targets = name, provider, action, tuple(targets)
         self.domain, self.handler, self.command, self.version, self.doc = domain, handler, command, version, doc
         self.local = local              # the name inside its provider
+        self.readonly = bool(readonly)  # declared by its provider: it changes nothing
 
 
 class Auth:
@@ -368,11 +371,13 @@ class Provider:
         self.implementations = []   # (resource_type, interface_id, {op: local name})
         self.conversions = []       # {"to": type, "source": interface id or type}
 
-    def effect(self, name=None, input="{}", output="Any", authorization=None, domain=False, doc=""):
+    def effect(self, name=None, input="{}", output="Any", authorization=None, domain=False, readonly=False, doc=""):
         """An operation whose calls build Extensions; the handler `handler(ctx, **args)` runs only when an execution
         reaches the invocation and the context allows it. authorization: {"action": str, "target": arg name or list
         of them} (targets name the resources the operation acts on: they must be Refs, validated before any policy
-        sees them). domain=True marks a domain operation: it receives ctx.allows to restrict itself."""
+        sees them). domain=True marks a domain operation: it receives ctx.allows to restrict itself. readonly=True
+        declares that it changes nothing (policies see request.readonly; experiences read only such operations,
+        spec/ux.md §1); installed providers are trusted to keep it, as for pure."""
         def reg(fn):
             n = name or fn.__name__
             auth = dict(authorization or {})
@@ -380,7 +385,8 @@ class Provider:
             targets = [targets] if isinstance(targets, str) else list(targets)
             self._new(n)
             self.effects[n] = {"input": input, "output": output, "action": auth.get("action", f"{self.id}/{n}"),
-                               "targets": targets, "domain": bool(domain), "handler": fn, "doc": doc}
+                               "targets": targets, "domain": bool(domain), "readonly": bool(readonly), "handler": fn,
+                               "doc": doc}
             return fn
         return reg
 
@@ -431,7 +437,8 @@ class Provider:
         """The provider's portable description (the provider protocol's `describe`)."""
         return {"id": self.id, "version": self.version, "namespace": self.namespace,
                 "operations": [{"name": n, "kind": "effect", "input": _src(e["input"]), "output": _src(e["output"]),
-                                "action": e["action"], "targets": e["targets"], "domain": e["domain"], "doc": e["doc"]}
+                                "action": e["action"], "targets": e["targets"], "domain": e["domain"],
+                                "readonly": e.get("readonly", False), "doc": e["doc"]}
                                for n, e in sorted(self.effects.items())]
                 + [{"name": n, "kind": "pure", "input": _src(e["input"]), "output": _src(e["output"]),
                     "doc": e["doc"]} for n, e in sorted(self.pures.items())],

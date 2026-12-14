@@ -41,7 +41,7 @@ endpoint, a client, and a plugin that joins later.</p>
         <span class="k">return</span> [i <span class="k">for</span> i <span class="k">in</span> sorted(notes) <span class="k">if</span> ctx.allows(<span class="s">&quot;notes.read&quot;</span>, <span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i))]
 
     @p.effect(input=<span class="s">&quot;{query: Str}&quot;</span>, output=<span class="s">&quot;List&lt;{ref: Ref&lt;Note&gt;, title: Str}&gt;&quot;</span>,
-              authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>}, domain=<span class="k">True</span>)
+              authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>}, domain=<span class="k">True</span>, readonly=<span class="k">True</span>)
     <span class="k">def</span> search(ctx, query):
         log.append(f<span class="s">&quot;notes.search {query!r}&quot;</span>)
         q = query.casefold()
@@ -49,7 +49,7 @@ endpoint, a client, and a plugin that joins later.</p>
                 <span class="k">if</span> q <span class="k">in</span> (notes[i][<span class="s">&quot;title&quot;</span>] + <span class="s">&quot; &quot;</span> + notes[i][<span class="s">&quot;text&quot;</span>]).casefold()]
 
     @p.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;{title: Str, text: Str, tags: List&lt;Str&gt;}&quot;</span>,
-              authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+              authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>}, readonly=<span class="k">True</span>)
     <span class="k">def</span> read(ctx, of):
         log.append(f<span class="s">&quot;notes.read {of.ref}&quot;</span>)
         n = note(of)
@@ -66,12 +66,12 @@ endpoint, a client, and a plugin that joins later.</p>
         note(of)
         del notes[of.ref]
 
-    @p.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;List&lt;Str&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>})
+    @p.effect(input=<span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, output=<span class="s">&quot;List&lt;Str&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>, <span class="s">&quot;target&quot;</span>: <span class="s">&quot;of&quot;</span>}, readonly=<span class="k">True</span>)
     <span class="k">def</span> tags(ctx, of):
         log.append(f<span class="s">&quot;notes.tags {of.ref}&quot;</span>)
         <span class="k">return</span> sorted(note(of)[<span class="s">&quot;tags&quot;</span>])
 
-    @p.effect(input=<span class="s">&quot;{tag: Str}&quot;</span>, output=<span class="s">&quot;List&lt;Ref&lt;Note&gt;&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>}, domain=<span class="k">True</span>)
+    @p.effect(input=<span class="s">&quot;{tag: Str}&quot;</span>, output=<span class="s">&quot;List&lt;Ref&lt;Note&gt;&gt;&quot;</span>, authorization={<span class="s">&quot;action&quot;</span>: <span class="s">&quot;notes.read&quot;</span>}, domain=<span class="k">True</span>, readonly=<span class="k">True</span>)
     <span class="k">def</span> find(ctx, tag):
         log.append(f<span class="s">&quot;notes.find {tag!r}&quot;</span>)
         <span class="k">return</span> [<span class="y">RefValue</span>(<span class="s">&quot;Note&quot;</span>, i) <span class="k">for</span> i <span class="k">in</span> readable(ctx) <span class="k">if</span> tag <span class="k">in</span> notes[i][<span class="s">&quot;tags&quot;</span>]]
@@ -161,7 +161,13 @@ endpoint, a client, and a plugin that joins later.</p>
   <span class="k">else</span> auth.deny;
 
 <span class="c">// the same, for the notes app only: every git operation is refused</span>
-<span class="k">let</span> notes_only = r =&gt; <span class="k">if</span> r.provider == <span class="s">&quot;org.example.notes&quot;</span> <span class="k">then</span> client(r) <span class="k">else</span> auth.deny;</code></pre>
+<span class="k">let</span> notes_only = r =&gt; <span class="k">if</span> r.provider == <span class="s">&quot;org.example.notes&quot;</span> <span class="k">then</span> client(r) <span class="k">else</span> auth.deny;
+
+<span class="c">// the notes&#x27; owner (examples/notes/app.py): reads and tags; deleting needs approval (sudo)</span>
+<span class="k">let</span> owner = r =&gt;
+  <span class="k">if</span> r.action == <span class="s">&quot;notes.read&quot;</span> || r.action == <span class="s">&quot;notes.tag&quot;</span> <span class="k">then</span> auth.allow
+  <span class="k">else</span> <span class="k">if</span> r.action == <span class="s">&quot;notes.delete&quot;</span> <span class="k">then</span> auth.ask
+  <span class="k">else</span> auth.deny;</code></pre>
 <h2 id="4-the-client-one-request">4. The client: one request</h2>
 <p>The client writes what it wants done, parses it into canonical JSON, and sends it once:</p>
 <pre class="code python"><code><span class="c"># find the notes mentioning &quot;budget&quot;, tag each one &quot;finance&quot;, then list everything tagged &quot;finance&quot;</span>

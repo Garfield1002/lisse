@@ -366,7 +366,8 @@
   /* What the runtime knows of an operation besides its Command: who provides it, what it does (action), which
      arguments name the resources it targets, whether it is a domain operation, and its handler. */
   class Operation {
-    constructor(name, provider, action, targets, domain, handler, command, version = "", doc = "", local = null) {
+    constructor(name, provider, action, targets, domain, handler, command, version = "", doc = "", local = null,
+      readonly = false) {
       this.name = name;
       this.provider = provider;
       this.action = action;
@@ -377,6 +378,7 @@
       this.version = version;
       this.doc = doc;
       this.local = local;       // the name inside its provider
+      this.readonly = !!readonly;   // declared by its provider: it changes nothing
     }
   }
 
@@ -419,12 +421,14 @@
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the
        invocation and the context allows it (args: a Map). authorization: {action, target: arg name or a list of
-       them}. domain: true marks a domain operation (it receives ctx.allows to restrict itself). With no handler,
+       them}. domain: true marks a domain operation (it receives ctx.allows to restrict itself). readonly: true
+       declares that it changes nothing (policies see request.readonly; experiences read only such operations,
+       spec/ux.md §1). With no handler,
        returns a function taking it. */
-    effect(name, { input = new Map(), output = T.ANY, authorization = null, domain = false, doc = "" } = {},
-      handler = null) {
+    effect(name, { input = new Map(), output = T.ANY, authorization = null, domain = false, readonly = false,
+      doc = "" } = {}, handler = null) {
       if (handler === null || handler === undefined)
-        return fn => (this.effect(name, { input, output, authorization, domain, doc }, fn), fn);
+        return fn => (this.effect(name, { input, output, authorization, domain, readonly, doc }, fn), fn);
       if (typeof handler !== "function") throw new TypeError("a handler is a function");
       const n = name || handler.name;
       const auth = authorization || {};
@@ -433,7 +437,7 @@
       const action = rec_get(auth, "action");
       this._new(n);
       this.effects.set(n, { input, output, action: action !== undefined ? action : `${this.id}/${n}`, targets,
-        domain: !!domain, handler, doc });
+        domain: !!domain, readonly: !!readonly, handler, doc });
       return handler;
     }
 

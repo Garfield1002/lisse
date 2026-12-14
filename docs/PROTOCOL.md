@@ -150,7 +150,8 @@ and non-waiting reads mostly cover. Not done.
 ```json
 {"id": "org.example.notes", "namespace": "notes", "version": "1.0",
  "operations": [{"name": "read", "kind": "effect", "input": "{of: Ref<Note>}", "output": "Str",
-                 "action": "content.read", "targets": ["of"], "domain": false, "doc": "A note's text."}],
+                 "action": "content.read", "targets": ["of"], "domain": false, "readonly": true,
+                 "doc": "A note's text."}],
  "resource_types": [{"name": "Note", "canonicalize": true, "interfaces": []}],
  "implements": [{"resource_type": "Note", "interface": "std.content:Readable", "operations": {"get": "read"}}]}
 ```
@@ -164,6 +165,9 @@ and non-waiting reads mostly cover. Not done.
   provider without it, the host sends no cancel (it waits for the answer, within `cancel_grace`).
 * `domain: true` marks an operation that processes "what is available": it must touch only resources `allows`
   approves, never filter afterwards, and decline (an error) if it can't restrict itself.
+* `readonly: true` (optional, default false) declares that the operation changes nothing: policies see
+  `request.readonly`, and Lisse UX experiences read only such operations (spec/ux.md). Both SDKs emit it
+  (`readonly=True` in Python, `.readonly()` in Rust).
 
 Python and Rust providers produce the same manifest shape (`tests/test_providers.py` checks one operation's
 description is identical).

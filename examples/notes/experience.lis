@@ -1,0 +1,20 @@
+// The notes app's experience (spec/ux.md): what a user can see and do, for any frontend. `app.py` interprets it as
+// a command line and as an interactive CLI; the same value could drive a TUI or a web page.
+
+let tag_choices = ["planning", "recipes", "finance", "travel"];
+
+// one note: its text and tags, and what can be done to it
+let note = n => ux.group({id: n.ref.ref, title: n.title, icon: "note", children: [
+  ux.information({title: "Text", value: Extension.map(notes.read({of: n.ref}), r => r.text)}),
+  ux.information({title: "Tags", value: notes.tags({of: n.ref})}),
+  ux.action({title: "Tag", description: "add a tag to this note", effect: notes.tag @ {of: n.ref},
+             inputs: {tag: {title: "Tag", options: tag_choices}}}),
+  ux.action({title: "Delete", effect: notes.delete @ {of: n.ref}, confirm: true})
+]});
+
+let app = ux.group({id: "notes", title: "Notes", icon: "notebook", children: [
+  ux.collection({id: "all", title: "All notes", items: notes.search({query: ""}), key: n => n.ref.ref, item: note}),
+  ux.action({title: "Search", effect: (query: Str) => Extension.map(notes.search({query: query}), hs => map(hs, h => h.title))}),
+  ux.action({id: "tagged", title: "Tagged with", effect: (tag: Str) => tags.search_tags(tag),
+             inputs: {tag: {options: tag_choices}}})
+]});

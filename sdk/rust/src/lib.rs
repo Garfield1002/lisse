@@ -584,13 +584,14 @@ pub struct Effect {
     action: Option<String>,
     targets: Vec<String>,
     domain: bool,
+    readonly: bool,
     doc: String,
 }
 
 impl Effect {
     pub fn new(name: &str, input: &str, output: &str) -> Effect {
         Effect { name: name.into(), input: input.into(), output: output.into(), action: None, targets: vec![],
-                 domain: false, doc: String::new() }
+                 domain: false, readonly: false, doc: String::new() }
     }
     pub fn action(mut self, a: &str) -> Effect {
         self.action = Some(a.into());
@@ -604,6 +605,11 @@ impl Effect {
     /// A domain operation: it processes what is available, and must restrict itself with `ctx.allows`.
     pub fn domain(mut self) -> Effect {
         self.domain = true;
+        self
+    }
+    /// A read-only operation: it changes nothing (policies see `readonly: true`; experiences read only these).
+    pub fn readonly(mut self) -> Effect {
+        self.readonly = true;
         self
     }
     pub fn doc(mut self, d: &str) -> Effect {
@@ -770,6 +776,7 @@ impl Provider {
                 ("action", Json::str(e.action.as_deref().unwrap_or(&format!("{}/{}", self.id, e.name)))),
                 ("targets", Json::Arr(e.targets.iter().map(|t| Json::str(t)).collect())),
                 ("domain", Json::Bool(e.domain)),
+                ("readonly", Json::Bool(e.readonly)),
                 ("doc", Json::str(&e.doc)),
             ])
         });

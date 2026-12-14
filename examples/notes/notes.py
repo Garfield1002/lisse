@@ -23,7 +23,7 @@ def provider(notes, log):
         return [i for i in sorted(notes) if ctx.allows("notes.read", RefValue("Note", i))]
 
     @p.effect(input="{query: Str}", output="List<{ref: Ref<Note>, title: Str}>",
-              authorization={"action": "notes.read"}, domain=True)
+              authorization={"action": "notes.read"}, domain=True, readonly=True)
     def search(ctx, query):
         log.append(f"notes.search {query!r}")
         q = query.casefold()
@@ -31,7 +31,7 @@ def provider(notes, log):
                 if q in (notes[i]["title"] + " " + notes[i]["text"]).casefold()]
 
     @p.effect(input="{of: Ref<Note>}", output="{title: Str, text: Str, tags: List<Str>}",
-              authorization={"action": "notes.read", "target": "of"})
+              authorization={"action": "notes.read", "target": "of"}, readonly=True)
     def read(ctx, of):
         log.append(f"notes.read {of.ref}")
         n = note(of)
@@ -48,12 +48,12 @@ def provider(notes, log):
         note(of)
         del notes[of.ref]
 
-    @p.effect(input="{of: Ref<Note>}", output="List<Str>", authorization={"action": "notes.read", "target": "of"})
+    @p.effect(input="{of: Ref<Note>}", output="List<Str>", authorization={"action": "notes.read", "target": "of"}, readonly=True)
     def tags(ctx, of):
         log.append(f"notes.tags {of.ref}")
         return sorted(note(of)["tags"])
 
-    @p.effect(input="{tag: Str}", output="List<Ref<Note>>", authorization={"action": "notes.read"}, domain=True)
+    @p.effect(input="{tag: Str}", output="List<Ref<Note>>", authorization={"action": "notes.read"}, domain=True, readonly=True)
     def find(ctx, tag):
         log.append(f"notes.find {tag!r}")
         return [RefValue("Note", i) for i in readable(ctx) if tag in notes[i]["tags"]]

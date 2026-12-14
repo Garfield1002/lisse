@@ -100,7 +100,7 @@ function files_provider(tree, log) {
   const p = new Provider("org.example.files", { namespace: "files" });
   p.resource_type("File", { canonicalize: normpath });
   p.effect("read", { input: ty("{of: Ref<File>}"), output: ty("Str"),
-    authorization: { action: "content.read", target: "of" } }, (ctx, a) => {
+    authorization: { action: "content.read", target: "of" }, readonly: true }, (ctx, a) => {
     const of = a.get("of");
     log.push(["files.read", of.ref]);
     if (!(of.ref in tree)) throw new Fault("not_found", `no file ${of.ref}`);
@@ -113,7 +113,7 @@ function files_provider(tree, log) {
     return null;
   });
   p.effect("search", { input: ty("{query: Str}"), output: ty("List<{ref: Any, title: Str}>"),
-    authorization: { action: "search" }, domain: true }, (ctx, a) => {
+    authorization: { action: "search" }, domain: true, readonly: true }, (ctx, a) => {
     const out = [];
     for (const path of Object.keys(tree).sort(L.values.cp_compare)) {
       if (!ctx.allows("content.read", new RefValue("File", path))) continue;
@@ -1080,6 +1080,16 @@ S.comp_live_handles = async () => {
   w.alice.close();
   r.push(w.out("c_hinfo", w.rt.create_context("alice", "auth.allow_all")));
   return r.concat([w.audits(a => a.get("operation").startsWith("handle."))]);
+};
+
+S.ux_experience = async () => {
+  const w = new W();
+  let r = ["ux_view", "ux_view0", "ux_overwrite_ask"].map(k => w.out(k));
+  r = r.concat([w.out("ux_overwrite"), w.tree["/public/a.md"], w.approvals.length]);
+  r = r.concat(["ux_upper", "ux_missing", "ux_unknown_input", "ux_bad_path", "ux_bad_path2", "ux_custom", "ux_kinds",
+    "ux_dup", "ux_typo", "ux_not_ext", "ux_dup_keys", "ux_bad_override", "ux_read_write", "ux_avail_inputs",
+    "ux_avail_fn", "ux_pos_keys", "ux_inputs_typo", "ux_dup_override", "ux_bad_insert"].map(k => w.out(k)));
+  return r.concat([w.logs()]);
 };
 
 S.comp_laws = async () => {

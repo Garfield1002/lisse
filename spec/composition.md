@@ -255,7 +255,8 @@ by a nested call is re-decided under the authority it was obtained with, and the
 ### 4.3 Audit
 
 `Runtime(audit=f)` (or `rt.audit = f`) is called with every decision: `{principal, operation, action, resources,
-decision, authority, provenance, secondary, via}`. Revocation (`ctx.set_policy`, `rt.revoke`) applies from the next
+decision, authority, provenance, secondary, via, hypothetical}` (`hypothetical`: the policy was asked without an
+invocation following, by `ux.availability`, spec/ux.md §3). Revocation (`ctx.set_policy`, `rt.revoke`) applies from the next
 decision, including to handles already handed out, nested calls in flight, and streams moved between providers.
 Each use of a live handle (a stream's read or write) is decided again **as its opening was**: the same authority
 mode, the same provenance, the restrictions and scopes it was obtained under plus those around the use. A stream a

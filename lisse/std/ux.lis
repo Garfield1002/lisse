@@ -1,0 +1,255 @@
+// ux: experiences (spec/ux.md). An experience is a tree of nodes (group, information, collection, action) that
+// frontends interpret: a command line, an interactive CLI, a TUI, an application. Building one performs nothing;
+// reading one (read, items, locate, view) and acting (perform) are Extensions the frontend executes in its user's
+// context. `native` has kind_of (what a value is, for the host), call (a function applied to a list of arguments)
+// record (a record from [key, value] pairs) and availability (a standard operation: what the policy would decide for an action).
+// Reading runs under a restriction allowing only operations their providers declare read-only (`readonly`): looking
+// at an experience changes nothing, whoever built it.
+
+// ------------------------------------------------------------------------------------------------ helpers
+
+// a computation that fails when it runs (not when it is built): every reading fails the same way, at execution
+let failing = (code, message) => Extension.flat_map(Extension.pure(null), _ => fail({code: code, message: message}));
+// f(), when the computation runs: a fault building it is a fault of the execution
+let defer = f => Extension.flat_map(Extension.pure(null), _ => f());
+
+let slug = title => lower(replace(trim(title), " ", "-"));
+
+// reads see only read-only operations: anything else is denied inside them (spec/ux.md §1)
+let reads_only = r => if r.readonly then auth.allow else auth.deny;
+
+let Node = Union(Tag("ux_group", Any), Tag("ux_information", Any), Tag("ux_collection", Any), Tag("ux_action", Any));
+
+// a function (an operation or a Lisse function), checked without wrapping it: an Fn contract would hide its signature
+let Callable = refine(Any, f => native.kind_of(f) == "function" || native.kind_of(f) == "operation");
+
+let common = {id: Str, title: Str, description: Str, icon: Str, hints: Map};
+let common_optional = ["id", "description", "icon", "hints"];
+
+// r checked against the common fields and the kind's own (closed: a misspelt field is an error), defaults filled in
+let fields = (label, r, own, optional) => (
+  let checked = check(r, Record(merge(common, own), {optional: concat([common_optional, optional])}), label);
+  let c = merge({id: slug(checked.title), hints: {}}, checked);
+  if c.id == "" then fail({code: "contract", message: label + ": an empty id (give an id, or a title with text)"})
+  else c
+);
+
+// ------------------------------------------------------------------------------------------------ nodes
+
+let kind = n => match n {
+  #ux_group(_) => "group",
+  #ux_information(_) => "information",
+  #ux_collection(_) => "collection",
+  #ux_action(_) => "action",
+  _ => fail({code: "type", message: "ux: not an experience node"})
+};
+
+let body = n => match n {
+  #ux_group(r) => r, #ux_information(r) => r, #ux_collection(r) => r, #ux_action(r) => r,
+  _ => fail({code: "type", message: "ux: not an experience node"})
+};
+
+let ids_unique = (label, nodes) => (
+  let ids = map(nodes, n => body(n).id);
+  if len(unique(ids)) == len(ids) then nodes
+  else fail({code: "ux", message: label + ": two children have the same id"})
+);
+
+let group = r => (
+  let c = fields("ux.group", r, {children: List<Node>}, []);
+  #ux_group(merge(c, {children: ids_unique("ux.group " + c.id, c.children)}))
+);
+
+let information = r => #ux_information(fields("ux.information", r, {value: Any}, []));
+
+let collection = r => #ux_collection(fields("ux.collection", r, {items: Any, item: Callable, key: Callable}, ["item", "key"]));
+
+let Input = Record({title: Str, description: Str, options: Any, default: Any},
+  {optional: ["title", "description", "options", "default"]});
+
+let action = r => (
+  let c = merge({inputs: {}, confirm: false},
+                fields("ux.action", r, {effect: Callable, inputs: Map<Input>, confirm: Bool}, ["inputs", "confirm"]));
+  let names = map(sig(c.effect).params, p => p.name);
+  let unknown = filter(keys(c.inputs), k => !any(names, n => n == k));
+  if len(unknown) > 0 then fail({code: "contract", message: "ux.action " + c.id + ": inputs: no input " +
+    join(unknown, ", ") + " (inputs: " + (if len(names) == 0 then "none" else join(names, ", ")) + ")"})
+  else #ux_action(c)
+);
+
+let as_kind = (n, k, label) => if kind(n) == k then body(n) else fail({code: "type", message: label + ": expected " +
+  k + ", got " + kind(n)});
+
+// ------------------------------------------------------------------------------------------------ reading
+
+// the current value of an information value, a collection's items or an input's options, read-only
+let read = v => match native.kind_of(v) {
+  "extension" => extension.restrict(reads_only, Extension.flat_map(v, x =>
+    if native.kind_of(x) == "watch" then Extension.map(watch.snapshot(x), s => s.value) else Extension.pure(x))),
+  "watch" => extension.restrict(reads_only, Extension.map(watch.snapshot(v), s => s.value)),
+  _ => Extension.pure(v)
+};
+
+// an action's inputs: its effect's unbound parameters, with their presentation
+let inputs = a => (
+  let r = as_kind(a, "action", "ux.inputs");
+  map(sig(r.effect).params, p => (
+    let given = if has(r.inputs, p.name) then r.inputs[p.name] else {};
+    let unresolved = p.type is #unresolved;
+    merge({name: p.name, type: p.type, type_name: if unresolved then "Any" else type_name(p.type),
+           required: p.required && !has(given, "default"), title: p.name}, given)
+  ))
+);
+
+// ------------------------------------------------------------------------------------------------ acting
+
+// the values in parameter order, up to the first one not given
+let positional = (ins, full) => reduce(ins, {done: false, args: []}, (acc, i) =>
+  if acc.done || !has(full, i.name) then {done: true, args: acc.args}
+  else {done: false, args: concat([acc.args, [full[i.name]]])}).args;
+
+// the Extension running action a with values (a record of its inputs by name); built now, so that its effects are
+// known before it runs (what extension.sudo shows the approve hook)
+let perform = (a, values = {}) => (
+  let r = as_kind(a, "action", "ux.perform");
+  let ins = inputs(a);
+  let given = check(values, Map, "ux.perform: values");
+  let unknown = filter(keys(given), k => !any(ins, i => i.name == k));
+  let defaults = native.record(map(filter(ins, i => has(i, "default")), i => [i.name, i.default]));
+  let full = merge(defaults, given);
+  let missing = filter(ins, i => i.required && !has(full, i.name));
+  if len(unknown) > 0 then fail({code: "ux", message: "ux.perform " + r.id + ": no input " + join(unknown, ", ")})
+  else if len(missing) > 0 then fail({code: "ux", message: "ux.perform " + r.id + ": missing " +
+    join(map(missing, i => i.name), ", ")})
+  else (
+    let m = if native.kind_of(r.effect) == "operation" then r.effect(full)
+      else native.call(r.effect, positional(ins, full));
+    if native.kind_of(m) == "extension" then m
+    else fail({code: "ux", message: "ux.perform " + r.id + ": the effect didn't give an Extension"})
+  )
+);
+
+// what the policy would decide now for the action: without values, for its effect as bound; with values (its
+// inputs), for every invocation the Extension it would run is known to make
+let availability = (a, values = null) => (
+  let r = as_kind(a, "action", "ux.availability");
+  if values == null then native.availability({effect: r.effect})
+  else native.availability({effect: r.effect, plan: perform(a, values)})
+);
+
+// ------------------------------------------------------------------------------------------------ collections
+
+// a node holding an action, here or in groups below (a nested collection checks its own items)
+letrec has_action = n => match n {
+  #ux_action(_) => true,
+  #ux_group(r) => any(r.children, has_action),
+  _ => false
+};
+
+// [{key, value, node}]
+let items = c => (
+  let r = as_kind(c, "collection", "ux.items");
+  Extension.flat_map(read(r.items), xs => defer(() => (
+    let list = check(xs, List, "ux.items " + r.id);
+    let out = map(range(len(list)), i => (
+      let x = list[i];
+      let k = check(if has(r, "key") then r.key(x) else str(i), Str, "ux.items " + r.id + ": key");
+      {key: k, value: x, node: check(if has(r, "item") then r.item(x) else information({id: k, title: k, value: x}),
+                                     Node, "ux.items " + r.id + ": item")}
+    ));
+    if len(unique(map(out, o => o.key))) != len(out) then failing("ux", "ux.items " + r.id + ": two items have the same key")
+    // positions move when the list changes: an action found again by its path would act on another item
+    else if !has(r, "key") && any(out, o => has_action(o.node))
+    then failing("ux", "ux.items " + r.id + ": items with actions need a key (positions change between readings)")
+    else Extension.pure(out)
+  )))
+);
+
+letrec locate = (n, path) =>
+  if len(path) == 0 then Extension.pure(n)
+  else (let seg = path[0]; match n {
+    #ux_group(r) => match find(r.children, c => body(c).id == seg) {
+      some(c) => locate(c, drop(path, 1)),
+      none => failing("not_found", "ux: " + r.id + " has no " + seg)
+    },
+    #ux_collection(r) => Extension.flat_map(items(n), its => match find(its, i => i.key == seg) {
+      some(i) => locate(i.node, drop(path, 1)),
+      none => failing("not_found", "ux: " + r.id + " has no item " + seg)
+    }),
+    _ => failing("not_found", "ux: " + body(n).id + " has nothing under it")
+  });
+
+let input_view = i => (
+  let base = pick(i, filter(["name", "type_name", "required", "title", "description", "default"], k => has(i, k)));
+  if has(i, "options") then Extension.map(attempt(read(i.options)), o => merge(base, {options: o}))
+  else Extension.pure(base)
+);
+
+// the experience as plain data, read now; a failed read is that node's err(fault)
+letrec view = (n, depth = 2, path = []) => (
+  let r = body(n);
+  let base = merge(pick(r, filter(["id", "title", "description", "icon", "hints"], k => has(r, k))),
+                   {kind: kind(n), path: path});
+  match n {
+    #ux_group(_) => if depth <= 0 then Extension.pure(merge(base, {children: none}))
+      else Extension.map(traverse(r.children, c => view(c, depth - 1, concat([path, [body(c).id]])), Extension),
+                         vs => merge(base, {children: some(vs)})),
+    #ux_information(_) => Extension.map(attempt(read(r.value)), v => merge(base, {value: v})),
+    #ux_collection(_) => if depth <= 0 then Extension.pure(merge(base, {items: none}))
+      else Extension.flat_map(attempt(items(n)), res => match res {
+        ok(its) => Extension.map(traverse(its, i => Extension.map(view(i.node, depth - 1, concat([path, [i.key]])),
+                                                                   v => {key: i.key, view: v}), Extension),
+                                 vs => merge(base, {items: some(ok(vs))})),
+        err(e) => Extension.pure(merge(base, {items: some(err(e))}))
+      }),
+    #ux_action(_) => do Extension {
+      ins <- traverse(inputs(n), input_view, Extension);
+      av <- attempt(availability(n));
+      merge(base, {inputs: ins, availability: match av { ok(x) => x, err(_) => #unknown }, confirm: r.confirm})
+    }
+  }
+);
+
+// ------------------------------------------------------------------------------------------------ navigating
+
+// the deepest node along path from n, stopping at an action: {node, path (the segments followed), rest}
+letrec resolve = (n, path, done = []) =>
+  if len(path) == 0 || kind(n) == "action" then Extension.pure({node: n, path: done, rest: path})
+  else Extension.flat_map(locate(n, [path[0]]), c => resolve(c, drop(path, 1), concat([done, [path[0]]])));
+
+// ------------------------------------------------------------------------------------------------ customizing
+
+let path_error = (what, path) => fail({code: "not_found", message: "ux." + what + ": no node at " + join(path, "/")});
+
+// n with f applied to the node at path (groups only: a collection's items are built when read)
+letrec at = (n, path, f, what) =>
+  if len(path) == 0 then f(n)
+  else match n {
+    #ux_group(r) => if any(r.children, c => body(c).id == path[0])
+      then group(merge(r, {children: map(r.children, c => if body(c).id == path[0] then at(c, drop(path, 1), f, what) else c)}))
+      else path_error(what, path),
+    _ => path_error(what, path)
+  };
+
+let override = (n, path, patch) => at(n, path, m => (
+  let k = kind(m);
+  let r = merge(body(m), patch);
+  match k { "group" => group(r), "information" => information(r), "collection" => collection(r), "action" => action(r) }
+), "override");
+
+let remove = (n, path) =>
+  if len(path) == 0 then fail({code: "ux", message: "ux.remove: can't remove the root"})
+  else at(n, take(path, len(path) - 1), g => (
+    let r = as_kind(g, "group", "ux.remove");
+    let last = path[len(path) - 1];
+    if any(r.children, c => body(c).id == last) then group(merge(r, {children: filter(r.children, c => body(c).id != last)}))
+    else path_error("remove", path)
+  ), "remove");
+
+let insert = (n, path, child, at_index = null) => at(n, path, g => (
+  let r = as_kind(g, "group", "ux.insert");
+  let i = if at_index == null then len(r.children) else at_index;
+  if !conforms(i, Int) || i < 0 || i > len(r.children) then fail({code: "ux", message: "ux.insert: index " + str(i) +
+    " outside 0.." + str(len(r.children))})
+  else group(merge(r, {children: concat([take(r.children, i), [check(child, Node, "ux.insert: child")], drop(r.children, i)])}))
+), "insert");

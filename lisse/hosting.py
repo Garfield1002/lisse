@@ -35,7 +35,7 @@ def _provenance(state):
 
 
 STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std")
-STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle")
+STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle", "ux")
 HANDLE_TYPE = "std:Handle"          # references to exported live handles (spec/composition.md §2)
 
 
@@ -198,6 +198,104 @@ def _op_discover(rt, ex, st, a):
                 return judge(await rt._aknown(pre))
             return canonical_first()
     return judge(None)
+
+
+@_std("ux.availability", "{effect: Any, plan?: Any}")
+def _op_availability(rt, ex, st, a):
+    """What the policy would decide now for an action, without running it (spec/ux.md §3): a domain decision, as
+    discover's, audited as hypothetical. Without `plan`: the effect's operation with its bound arguments. With
+    `plan` (the Extension the action would run, its inputs given): every invocation `effects(plan)` knows of.
+    #unknown when it can't be judged before running."""
+    from .host import RefValue
+    unknown = Tagged("unknown")
+    if "plan" in a:
+        if not isinstance(a["plan"], Extension):
+            return unknown
+        try:
+            effs = to_host(rt.machine.call(S.LIB["effects"], [a["plan"]]), rt.poll)
+        except Fault as e:
+            if e.fatal:
+                raise
+            return unknown
+        calls = []
+        for k in effs.get("known", []):
+            op = rt.ops.get(k.get("cmd"))
+            if op is None or op.command is None:
+                return unknown          # a standard or composite operation: what it invokes is known once it runs
+            calls.append((op, dict(k.get("args") or {}), False))
+        dynamic = effs.get("dynamic") is True
+    else:
+        f = a["effect"]
+        base, bound = (f.fn, f.bound) if isinstance(f, Partial) else (f, {})
+        if not isinstance(base, Command):
+            return unknown              # a Lisse function: what it invokes is known only once it runs
+        op = rt.ops.get(base.name)
+        if op is None or op.command is None or any(t not in bound for t in op.targets):
+            return unknown              # a standard or composite operation, or a target still to be given
+        calls = [(op, dict(bound), any(name not in bound for name, required in base.params_of() if required))]
+        dynamic = False
+
+    def judge(known):
+        out = []
+        for op, args, pending in calls:
+            try:
+                full, resources = rt._targets(op, args, known, rt._authority(ex, st))
+            except Fault as e:          # a reference its provider refuses reads as refused (no validity oracle)
+                if e.fatal:
+                    raise
+                out.append("denied")
+                continue
+            d = rt._decide(ex, st, op, full, resources, hypothetical=True)
+            # a policy reading an input not given yet fails, and a failing policy denies: that deny says nothing
+            out.append("allowed" if d == "allow" else "ask" if d == "ask" else "unknown" if pending else "denied")
+        for d in ("denied", "unknown", "ask"):
+            if d in out:
+                return Tagged(d)
+        return unknown if dynamic else Tagged("allowed")
+    if ex.is_async:
+        pre = [args[t] for op, args, _ in calls for t in op.targets if isinstance(args.get(t), RefValue)]
+        if pre:
+            async def canonical_first():
+                return judge(await rt._aknown(pre))
+            return canonical_first()
+    return judge(None)
+
+
+def _ux_natives():
+    """The ux module's pure natives (its `native` record, not public)."""
+    from .machine import TailCall
+    from .values import FUNCTIONS
+
+    def kind_of(v):
+        if isinstance(v, Extension):
+            return "extension"
+        if isinstance(v, Watch) or (type(v) is Tagged and v.tag in ("watch_map", "watch_zip")):
+            return "watch"
+        base = v.fn if isinstance(v, Partial) else v
+        if isinstance(base, Command):
+            return "operation"
+        if isinstance(v, FUNCTIONS) or isinstance(v, T.Contracted):
+            return "function"
+        return "value"
+
+    def call(f, args):
+        if type(args) is not list:
+            raise Fault("type", f"ux: expected a list of arguments, got {describe(args)}")
+        return TailCall(f, list(args))
+
+    def record(entries):
+        out = {}
+        for e in entries if type(entries) is list else ():
+            if type(e) is not list or len(e) != 2 or type(e[0]) is not str:
+                raise Fault("type", f"ux: expected [key, value] pairs, got {describe(e)}")
+            out[e[0]] = e[1]
+        if type(entries) is not list:
+            raise Fault("type", f"ux: expected a list of pairs, got {describe(entries)}")
+        return out
+
+    n = lambda name, params, fn: Native(name, [(p, True) for p in params.split()], fn, False)
+    return {"kind_of": n("ux.kind_of", "v", kind_of), "call": n("ux.call", "f args", call),
+            "record": n("ux.record", "entries", record)}
 
 
 def _iface_id(i):
@@ -761,6 +859,7 @@ def std_env():
         prim.setdefault({"std": "stream"}.get(ns, ns), {})[local] = op.command
     prim["stream"].update({k: STD_OPS["std." + k].command for k in ("state", "get", "put")})
     prim.setdefault("watch", {})["first_change"] = STD_OPS["watch.first_change"].command
+    prim.setdefault("ux", {}).update(_ux_natives())
     env = {}
     for ns in STD_NAMESPACES:
         record = dict(natives.get(ns, {}))
@@ -882,7 +981,8 @@ class Hosting(Composition):
                 full = f"{p.namespace}.{n}"
                 host.command(full, e["input"], e["output"], handler=_never)
                 ops[full] = Operation(full, p.id, e["action"], e["targets"], e["domain"], e["handler"],
-                                      host.command_named(full), p.version, e["doc"], local=n)
+                                      host.command_named(full), p.version, e["doc"], local=n,
+                                      readonly=e.get("readonly", False))
             for n, e in sorted(p.pures.items()):
                 pure_env.setdefault(p.namespace, {})[n] = _pure_native(f"{p.namespace}.{n}", e, host)
         self.host, self.ops, self.rtypes, self.registry = host, ops, rtypes, registry
@@ -1136,31 +1236,34 @@ class Hosting(Composition):
             return state.authority
         return ex.context if isinstance(ex, Execution) else ex
 
-    def _decide(self, ex, state, op, args, resources, action=None, secondary=False, via=()):
+    def _decide(self, ex, state, op, args, resources, action=None, secondary=False, via=(),
+                hypothetical=False):
         """allow | ask | deny for one actual invocation: every policy of the deciding context and every restriction
         around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation
         scope. The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode,
-        provenance and, for a secondary access, `via`."""
+        provenance and, for a secondary access, `via`. hypothetical: asked without invoking (ux.availability), so
+        the audit can tell it from a decision on an actual invocation."""
         ctx = self._authority(ex, state)
         policies = ([ctx.policy] if isinstance(ctx, Context) else []) + list(state.restrictions if state else ())
         elevated = bool(state and state.elevated())
         principal = ctx.principal if isinstance(ctx, Context) else (ctx if type(ctx) is str else None)
         if isinstance(ctx, Context) and ctx.closed:
-            return self._audited("deny", principal, op, action, resources, state, secondary, via)
+            return self._audited("deny", principal, op, action, resources, state, secondary, via, hypothetical)
         if self._own_host and not isinstance(ctx, Context):
             # a runtime with providers and no context (None, a name, a dict...): no policy to decide, so nothing is
             # allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain
             # Host's runtime: its authorize hook decides, after the restrictions here.)
-            return self._audited("deny", principal, op, action, resources, state, secondary, via)
+            return self._audited("deny", principal, op, action, resources, state, secondary, via, hypothetical)
         if not policies:
-            return self._audited("allow", principal, op, action, resources, state, secondary, via)
+            return self._audited("allow", principal, op, action, resources, state, secondary, via, hypothetical)
         try:
             locations = [self._chain(r) for r in resources]
         except Fault as f:
             if f.fatal:
                 raise
-            return self._audited("deny", principal, op, action, resources, state, secondary, via)
+            return self._audited("deny", principal, op, action, resources, state, secondary, via, hypothetical)
         request = {"action": action or op.action, "args": args, "elevated": elevated, "operation": op.name,
+                   "readonly": bool(getattr(op, "readonly", False)),
                    "principal": principal, "provider": op.provider, "resources": list(resources),
                    "locations": locations, "authority": state.mode if state else "context",
                    "provenance": _provenance(state), "secondary": bool(secondary), "via": list(via)}
@@ -1168,18 +1271,18 @@ class Hosting(Composition):
         for p in policies:          # the context's own policy first: past a refusal, no restriction sees the request
             d = intersect(d, evaluate_policy(self.machine, p, request))
             if d == "deny" or (d == "ask" and not elevated):
-                return self._audited(d, principal, op, action, resources, state, secondary, via)
+                return self._audited(d, principal, op, action, resources, state, secondary, via, hypothetical)
         if d == "ask" and elevated:
             d = "allow"
-        return self._audited(d, principal, op, action, resources, state, secondary, via)
+        return self._audited(d, principal, op, action, resources, state, secondary, via, hypothetical)
 
-    def _audited(self, d, principal, op, action, resources, state, secondary, via):
+    def _audited(self, d, principal, op, action, resources, state, secondary, via, hypothetical=False):
         if self.audit is not None:
             try:
                 self.audit({"principal": principal, "operation": op.name, "action": action or op.action,
                             "resources": list(resources), "decision": d,
                             "authority": state.mode if state else "context", "provenance": _provenance(state),
-                            "secondary": bool(secondary), "via": list(via)})
+                            "secondary": bool(secondary), "via": list(via), "hypothetical": bool(hypothetical)})
             except Exception:
                 pass
         return d

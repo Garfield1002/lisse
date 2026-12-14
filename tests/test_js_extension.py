@@ -417,6 +417,52 @@ TYPE_SOURCES = ["{of: Ref<File>}", "Str", "{of: Ref<File>, text: Str}", "Null", 
                 "{of: Ref<Log>, offset: Int, follow: Bool}", "{of: Ref<Log>, offset: Int}",
                 "{tag: Str}", "{of: Ref<Label>, tag: Str}", "{of: Ref<Doc>}"]
 
+# Lisse UX (spec/ux.md): an experience over the files world, read and acted on in both languages
+UX = '''ux.group({id: "files", title: "Files", children: [
+  ux.information({title: "A", value: files.read({of: ref("File", "/public/a.md")})}),
+  ux.information({id: "secret", title: "Secret file", value: files.read({of: ref("File", "/private/c.md")})}),
+  ux.information({title: "Static", value: [1, 2]}),
+  ux.collection({title: "Found", items: files.search({query: "research"}), key: x => x.title,
+    item: x => ux.group({title: x.title, children: [
+      ux.action({title: "Overwrite", effect: files.write @ {of: ref("File", x.title)}, inputs: {text: {default: "z"}}}),
+      ux.action({title: "Read", effect: files.read @ {of: ref("File", x.title)}})]})}),
+  ux.collection({title: "Numbers", items: Extension.pure([3, 4])}),
+  ux.action({title: "Write", effect: files.write, confirm: true, inputs: {text: {title: "Text", options: ["a", "b"]}}}),
+  ux.action({title: "Upper", effect: (path: Str, n: Int = 1) => extension.map(files.read({of: ref("File", path)}), upper)}),
+  ux.action({title: "Hidden", effect: files.read @ {of: ref("File", "/public/../private/c.md")}})
+]})'''
+SOURCES.update({
+    "ux_view": f"ux.view({UX}, 3)",
+    "ux_view0": f"ux.view({UX}, 0)",
+    "ux_overwrite": f'Extension.flat_map(ux.locate({UX}, ["found", "/public/a.md", "overwrite"]), '
+                    'a => extension.sudo(ux.perform(a)))',
+    "ux_overwrite_ask": f'Extension.flat_map(ux.locate({UX}, ["found", "/public/a.md", "overwrite"]), ux.perform)',
+    "ux_upper": f'Extension.flat_map(ux.locate({UX}, ["upper"]), a => ux.perform(a, {{path: "/public/b.md"}}))',
+    "ux_missing": f'Extension.flat_map(ux.locate({UX}, ["write"]), a => ux.perform(a, {{text: "x"}}))',
+    "ux_unknown_input": f'Extension.flat_map(ux.locate({UX}, ["upper"]), a => ux.perform(a, {{path: "/public/b.md", m: 1}}))',
+    "ux_bad_path": f'ux.locate({UX}, ["found", "/nope"])',
+    "ux_bad_path2": f'ux.locate({UX}, ["a", "b"])',
+    "ux_custom": f'ux.view(ux.insert(ux.override(ux.remove({UX}, ["secret"]), ["a"], {{title: "AA", icon: "file"}}), [], '
+                 'ux.information({title: "New", value: 0}), 0), 1)',
+    "ux_kinds": f'map(ux.inputs(ux.action({{title: "T", effect: (a: Str, b: Int = 2) => Extension.pure(a)}})), '
+                'i => [i.name, i.type_name, i.required, i.title])',
+    "ux_dup": 'ux.group({title: "G", children: [ux.information({title: "X", value: 1}), ux.information({title: "X", value: 2})]})',
+    "ux_typo": 'ux.action({title: "T", efect: files.read})',
+    "ux_not_ext": 'ux.perform(ux.action({title: "T", effect: x => 1}), {x: 1})',
+    "ux_dup_keys": 'ux.items(ux.collection({title: "C", items: [1, 1], key: str}))',
+    "ux_bad_override": f'ux.override({UX}, ["found", "x"], {{title: "no"}})',
+    # review regressions: reads are read-only, availability judged with inputs, keys under actions, checks
+    "ux_read_write": 'ux.view(ux.information({title: "W", value: files.write({of: ref("File", "/public/a.md"), text: "w"})}))',
+    "ux_avail_inputs": f'Extension.flat_map(ux.locate({UX}, ["write"]), a => Extension.product(ux.availability(a), '
+                       'ux.availability(a, {of: ref("File", "/public/a.md"), text: "a"})))',
+    "ux_avail_fn": f'Extension.flat_map(ux.locate({UX}, ["upper"]), a => ux.availability(a, {{path: "/public/b.md"}}))',
+    "ux_pos_keys": 'ux.items(ux.collection({title: "C", items: [1], item: x => ux.group({title: "G", children: '
+                   '[ux.action({title: "R", effect: files.read})]})}))',
+    "ux_inputs_typo": 'ux.action({title: "T", effect: files.read, inputs: {off: {}}})',
+    "ux_dup_override": f'ux.override({UX}, ["static"], {{id: "a"}})',
+    "ux_bad_insert": f'ux.insert({UX}, [], ux.information({{title: "Z", value: 0}}), -1)',
+})
+
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
 
 
@@ -1489,6 +1535,17 @@ def scenarios():
         w.alice.close()
         r.append(w.out("c_hinfo", w.rt.create_context("alice", "auth.allow_all")))
         return r + [w.audits(lambda a: a["operation"].startswith("handle."))]
+
+    @sc
+    def ux_experience():
+        w = W()
+        r = [w.out(k) for k in ("ux_view", "ux_view0", "ux_overwrite_ask")]
+        r += [w.out("ux_overwrite"), w.tree["/public/a.md"], len(w.approvals)]
+        r += [w.out(k) for k in ("ux_upper", "ux_missing", "ux_unknown_input", "ux_bad_path", "ux_bad_path2", "ux_custom",
+                                 "ux_kinds", "ux_dup", "ux_typo", "ux_not_ext", "ux_dup_keys", "ux_bad_override",
+                                 "ux_read_write", "ux_avail_inputs", "ux_avail_fn", "ux_pos_keys", "ux_inputs_typo",
+                                 "ux_dup_override", "ux_bad_insert")]
+        return r + [w.logs()]
 
     @sc
     def comp_laws():

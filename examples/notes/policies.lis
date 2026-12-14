@@ -7,3 +7,9 @@ let client = r =>
 
 // the same, for the notes app only: every git operation is refused
 let notes_only = r => if r.provider == "org.example.notes" then client(r) else auth.deny;
+
+// the notes' owner (examples/notes/app.py): reads and tags; deleting needs approval (sudo)
+let owner = r =>
+  if r.action == "notes.read" || r.action == "notes.tag" then auth.allow
+  else if r.action == "notes.delete" then auth.ask
+  else auth.deny;

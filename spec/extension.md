@@ -66,7 +66,7 @@ A **Decision** is one of the tags `auth.allow`, `auth.ask`, `auth.deny`. A **Pol
 **Request** is built by the host for every actual invocation:
 
 ```
-{principal, operation, provider, action, args, resources: [Ref...], elevated: Bool}
+{principal, operation, provider, action, args, resources: [Ref...], elevated: Bool, readonly: Bool}
 ```
 
 `resources` are the operation's target arguments, **canonicalized** by the resource type's provider (an alias like
@@ -148,7 +148,10 @@ An operation's declaration says what it does: `authorization={"action": a, "targ
 operation names its resources in its targets: unauthorized means `denied`. A **domain** operation
 (`domain=True`) processes what is available: its handler gets `ctx.allows(action, ref)` and must use it before
 touching a resource (never filter results afterwards: counts and ranking would leak); a provider that can't
-restrict itself declines with a fault. A provider's failure is a fault, never an empty result.
+restrict itself declines with a fault. A provider's failure is a fault, never an empty result. A **read-only**
+operation (`readonly=True`; manifest `readonly: true`) declares that it changes nothing: policies see it as
+`request.readonly`, and experiences read only such operations (spec/ux.md §1). Like `pure`, it is a promise
+installed providers are trusted to keep.
 
 ## 7. Async, Watch, Stream
 

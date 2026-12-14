@@ -16,7 +16,8 @@ def files_provider(tree, log):
     p = Provider("org.example.files", namespace="files")
     p.resource_type("File", canonicalize=lambda path: posixpath.normpath("/" + path.lstrip("/")))
 
-    @p.effect(input="{of: Ref<File>}", output="Str", authorization={"action": "content.read", "target": "of"})
+    @p.effect(input="{of: Ref<File>}", output="Str", authorization={"action": "content.read", "target": "of"},
+              readonly=True)
     def read(ctx, of):
         log.append(("files.read", of.ref))
         if of.ref not in tree:
@@ -30,7 +31,7 @@ def files_provider(tree, log):
         tree[of.ref] = text
 
     @p.effect(input="{query: Str}", output="List<{ref: Any, title: Str}>", authorization={"action": "search"},
-              domain=True)
+              domain=True, readonly=True)
     def search(ctx, query):
         out = []
         for path in sorted(tree):

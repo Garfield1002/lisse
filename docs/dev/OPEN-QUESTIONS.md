@@ -173,3 +173,33 @@ findings (not decided here) are in docs/dev/COMPOSITION-REPORT.md.
   `"context"`); a converted resource's default parent is its source.
 * **C10** `fail` can't raise `denied` or a fatal code, and marks its faults `origin: "program"`; the regular
   expression dialect and its limits are in spec/composition.md §7.2.
+
+## Lisse UX (2026-12-14), spec/ux.md
+
+Agreed with the user: four primitives (group, information, collection, action); information refreshed by reading
+again after actions, watches shown as snapshots by the reference frontends; availability reported per action and
+left to each frontend; the `ux` standard module in Python and JavaScript, then Python CLI and interactive frontends.
+
+Taken while building (can be revisited):
+
+* **U1** Node fields are closed records: a misspelt field is the fault `contract`, not a silent hint. `hints` is the
+  open, frontend-specific part.
+* **U2** `id` defaults to the title, lower-cased, spaces as `-`; a collection item's path segment is its key, not
+  its node's id.
+* **U3** An action's effect is an operation (called with one record) or a Lisse function (called positionally): the
+  `ux` module tells them apart with a private native, `kind_of`. Fields typed with `Fn` would wrap the effect in a
+  contract and hide its signature, so they are checked with a refinement.
+* **U4** `ux.availability` is a domain decision like discover's, recorded in the audit with `hypothetical: true`.
+  `#unknown` for a Lisse function, a standard or composite operation, or an unbound target; a deny while some
+  required input is unbound is `#unknown` too (the policy may have failed reading it, and a failing policy denies).
+  With the inputs (`ux.availability(a, values)`) it judges every invocation `effects` knows of in the action's
+  Extension, so frontends can elevate an action that was `#unknown`.
+* **U5** `#ask` actions run inside `extension.sudo` and the context's `approve` hook is the confirmation; the
+  frontend asks only for `confirm: true`. Only the action's own Extension is elevated (built eagerly by
+  `ux.perform`, so the hook sees its invocations), never the reads that located it.
+* **U6** (adversarial review, 2026-12-14) Reads are read-only: they run under a restriction allowing only operations
+  their providers declare `readonly` (new in the provider SDKs, manifests and policy requests). Without it, merely
+  showing an experience could run any effect the policy allows. Collection items holding actions need a `key`
+  (positions move between readings), and frontends run the node they found, never re-locating it by path.
+* **Open**: experiences registered by providers or for interfaces; live watches in frontends; a web frontend;
+  results of actions as nodes; pagination.

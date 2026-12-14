@@ -21,12 +21,12 @@
   const S = L.stdlib;
   const { Command, Approval, State, steps, from_host, to_host, _Reader, H } = L.plans;
   const { is_rec, rec_keys, rec_get, is_thenable } = H;
-  const { Env, Call } = L.machine;       // read at load time: init.js replaces L.machine by its machine()
+  const { Env, Call, TailCall } = L.machine;       // read at load time: init.js replaces L.machine by its machine()
   const X = L.extension;
   const { Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader, Writer, END,
     Bytes, Handle, TaskPromise, StreamHandle, evaluate_policy, intersect, is_raw } = X;
 
-  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle"];
+  const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle", "ux"];
   const HANDLE_TYPE = "std:Handle";       // references to exported live handles (spec/composition.md §2)
   const CHAIN_MAX = 64;                   // locations above a resource a host follows (spec/composition.md §1.3)
 
@@ -290,6 +290,87 @@
     }
     return out;
   });
+
+  /* What the policy would decide now for an action, without running it (spec/ux.md §3): a domain decision, as
+     discover's, audited as hypothetical. Without `plan`: the effect's operation with its bound arguments. With
+     `plan` (the Extension the action would run, its inputs given): every invocation `effects(plan)` knows of.
+     #unknown when it can't be judged before running. */
+  _std("ux.availability", (rt, ex, st, a) => {
+    const unknown = new Tagged("unknown");
+    const calls = [];
+    let dynamic = false;
+    if (a.has("plan")) {
+      const plan = a.get("plan");
+      if (!(plan instanceof Extension)) return unknown;
+      let effs;
+      try {
+        effs = to_host(rt.machine.call(S.LIB.get("effects"), [plan]), rt.poll);
+      } catch (e) {
+        if (!(e instanceof Fault) || e.fatal) throw e;
+        return unknown;
+      }
+      for (const k of rec_get(effs, "known") || []) {
+        const op = rt.ops.get(rec_get(k, "cmd"));
+        if (op === undefined || op.command === null) return unknown;    // standard or composite: known once it runs
+        const args = rec_get(k, "args");
+        calls.push([op, args instanceof Map ? new Map(args) : new Map(), false]);
+      }
+      dynamic = rec_get(effs, "dynamic") === true;
+    } else {
+      const f = a.get("effect");
+      const base = f instanceof Partial ? f.fn : f;
+      const bound = f instanceof Partial ? f.bound : new Map();
+      if (!(base instanceof Command)) return unknown;   // a Lisse function: what it invokes is known once it runs
+      const op = rt.ops.get(base.name);
+      if (op === undefined || op.command === null || op.targets.some(t => !bound.has(t))) return unknown;
+      calls.push([op, new Map(bound), base.params_of().some(([name, required]) => required && !bound.has(name))]);
+    }
+    const out = [];
+    for (const [op, args, pending] of calls) {
+      let full, resources;
+      try {
+        [full, resources] = rt._targets(op, args, rt._authority(ex, st));
+      } catch (e) {                     // a reference its provider refuses reads as refused (no validity oracle)
+        if (!(e instanceof Fault) || e.fatal) throw e;
+        out.push("denied");
+        continue;
+      }
+      const d = rt._decide(ex, st, op, full, resources, null, false, [], true);
+      // a policy reading an input not given yet fails, and a failing policy denies: that deny says nothing
+      out.push(d === "allow" ? "allowed" : d === "ask" ? "ask" : pending ? "unknown" : "denied");
+    }
+    for (const d of ["denied", "unknown", "ask"]) if (out.includes(d)) return new Tagged(d);
+    return dynamic ? unknown : new Tagged("allowed");
+  });
+
+  /* The ux module's pure natives (its `native` record, not public). */
+  function _ux_natives() {
+    const kind_of = v => {
+      if (v instanceof Extension) return "extension";
+      if (v instanceof Watch || (v instanceof Tagged && (v.tag === "watch_map" || v.tag === "watch_zip"))) return "watch";
+      const base = v instanceof Partial ? v.fn : v;
+      if (base instanceof Command) return "operation";
+      if (L.values.is_function(v) || v instanceof T.Contracted) return "function";
+      return "value";
+    };
+    const call = (f, args) => {
+      if (!Array.isArray(args)) throw new Fault("type", `ux: expected a list of arguments, got ${describe(args)}`);
+      return new TailCall(f, Array.from(args));
+    };
+    const record = entries => {
+      if (!Array.isArray(entries)) throw new Fault("type", `ux: expected a list of pairs, got ${describe(entries)}`);
+      const out = new Map();
+      for (const e of entries) {
+        if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== "string")
+          throw new Fault("type", `ux: expected [key, value] pairs, got ${describe(e)}`);
+        out.set(e[0], e[1]);
+      }
+      return out;
+    };
+    const n = (name, params, fn) => new Native(name, params.split(" ").map(p => [p, true]), fn, false);
+    return new Map([["kind_of", n("ux.kind_of", "v", kind_of)], ["call", n("ux.call", "f args", call)],
+      ["record", n("ux.record", "entries", record)]]);
+  }
 
   function _iface_id(i) {
     if (typeof i === "string" && i) return i;
@@ -879,6 +960,8 @@
       if (!prim.has(ns)) prim.set(ns, new Map());
       prim.get(ns).set(local, op.command);
     }
+    if (!prim.has("ux")) prim.set("ux", new Map());
+    for (const [k, v] of _ux_natives()) prim.get("ux").set(k, v);
     const env = new Map();
     for (const ns of STD_NAMESPACES) {
       const record = new Map(natives.get(ns) || []);
@@ -996,7 +1079,7 @@
           const full = `${p.namespace}.${n}`;
           host.command(full, e.input, e.output, _never);
           ops.set(full, new Operation(full, p.id, e.action, e.targets, e.domain, e.handler, host.command_named(full),
-            p.version, e.doc, n));
+            p.version, e.doc, n, !!e.readonly));
         }
         for (const n of by_name(p.pures)) {
           if (!pure_env.has(p.namespace)) pure_env.set(p.namespace, new Map());
@@ -1198,12 +1281,12 @@
        around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope.
        The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode, provenance
        and, for a secondary access, `via`. */
-    _decide(ex, state, op, args, resources, action = null, secondary = false, via = []) {
+    _decide(ex, state, op, args, resources, action = null, secondary = false, via = [], hypothetical = false) {
       const ctx = this._authority(ex, state);
       const policies = (ctx instanceof Context ? [ctx.policy] : []).concat(state ? Array.from(state.restrictions) : []);
       const elevated = !!(state && state.elevated());
       const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
-      const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via);
+      const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via, hypothetical);
       if (ctx instanceof Context && ctx.closed) return audited("deny");
       // a runtime with providers and no context (null, a name, an object...): no policy to decide, so nothing is
       // allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain Host's
@@ -1220,7 +1303,8 @@
       const request = new Map([["action", action !== null && action !== undefined ? action : op.action], ["args", args],
         ["authority", state ? state.mode : "context"], ["elevated", elevated], ["locations", locations],
         ["operation", op.name], ["principal", principal], ["provenance", _provenance(state)], ["provider", op.provider],
-        ["resources", Array.from(resources)], ["secondary", !!secondary], ["via", Array.from(via)]]);
+        ["readonly", !!op.readonly], ["resources", Array.from(resources)], ["secondary", !!secondary],
+        ["via", Array.from(via)]]);
       let d = "allow";
       for (const p of policies) {   // the context's own policy first: past a refusal, no restriction sees the request
         d = intersect(d, evaluate_policy(this.machine, p, request));
@@ -1231,14 +1315,15 @@
     }
 
     /* The embedder's audit (Runtime audit option, or rt.audit = f) sees every decision: a Map {principal,
-       operation, action, resources, decision, authority, provenance, secondary, via}. Its failures are ignored. */
-    _audited(d, principal, op, action, resources, state, secondary, via) {
+       operation, action, resources, decision, authority, provenance, secondary, via, hypothetical}; hypothetical: asked
+       without invoking (ux.availability). Its failures are ignored. */
+    _audited(d, principal, op, action, resources, state, secondary, via, hypothetical = false) {
       if (this.audit !== null && this.audit !== undefined) {
         try {
           const r = this.audit(new Map([["action", action !== null && action !== undefined ? action : op.action],
             ["authority", state ? state.mode : "context"], ["decision", d], ["operation", op.name],
             ["principal", principal], ["provenance", _provenance(state)], ["resources", Array.from(resources)],
-            ["secondary", !!secondary], ["via", Array.from(via)]]));
+            ["secondary", !!secondary], ["via", Array.from(via)], ["hypothetical", !!hypothetical]]));
           _refuse(r);
         } catch (e) { /* the audit's own failure decides nothing */ }
       }
