@@ -69,7 +69,8 @@ print(rt.execute(rt.run(<span class="s">&#x27;notes.read({of: ref(&quot;Note&quo
 <p><code>ctx.allows(action, ref)</code> asks the client's policy. A note the client may not read is skipped before it is opened, so it can't show up in the results, in a count or in the ranking. The <a href="tour.html#5-the-host-decides-every-step">tour</a> shows this from the client's side.</p>
 <h2 id="canonical-references">Canonical references</h2>
 <p>A reference is just data, and anyone can write one, including tricky ones like <code>ref(&quot;File&quot;, &quot;/public/../private&quot;)</code>. Give the resource type a <strong>canonicalizer</strong>, and the policy always sees the one true id:</p>
-<pre class="code python"><code>app.resource_type(<span class="s">&quot;File&quot;</span>, canonicalize=<span class="k">lambda</span> path: os.path.normpath(<span class="s">&quot;/&quot;</span> + path))</code></pre>
+<pre class="code python"><code>app.resource_type(<span class="s">&quot;File&quot;</span>, canonicalize=<span class="k">lambda</span> path: posixpath.normpath(<span class="s">&quot;/&quot;</span> + path.lstrip(<span class="s">&quot;/&quot;</span>)))</code></pre>
+<p>(<code>lstrip</code> matters: POSIX <code>normpath</code> keeps a leading <code>//</code>, so <code>normpath(&quot;/&quot; + &quot;/private&quot;)</code> is <code>&quot;//private&quot;</code>, an id the policy wouldn't recognise as <code>/private</code>.)</p>
 <p>The canonicalizer runs before the policy decides, even for calls the policy then refuses. Keep it cheap and free of side effects, and raise to reject an id outright.</p>
 <h2 id="failing">Failing</h2>
 <p>Raise <code>lisse.Fault(code, message)</code> to fail an operation with a meaningful code:</p>

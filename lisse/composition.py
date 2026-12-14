@@ -414,12 +414,19 @@ class Composition:
         return _then(_op_next(self, ex, ectx._state, {"watch": w, "after": after}), _out_host)
 
     # composites and provider authority in Lisse ---------------------------------------------------------------
-    def _framed(self, fn, provider_id, local, full):
-        """A composite operation's function, wrapped so what it gives runs one invocation deeper in the provenance
-        (with a token only the host holds: extension.as_provider finds its grant by it)."""
+    def _composite(self, src, provider_id, local, full):
+        """A composite operation's function: its source is evaluated with an `extension.as_provider` bound to a token
+        only the host holds (so only the composite's own code reaches its grant, lexically: a callback the caller
+        gives it was made outside and never does), and wrapped so what it gives runs one invocation deeper in the
+        provenance."""
         from .hosting import std_env
         tok = _FrameToken(provider_id, local, full)
-        return self.machine.call(std_env()["extension"]["_framed"], [fn, tok, STD_OPS["std.frame"].command])
+        ext = std_env()["extension"]
+        mine = dict(self._env["extension"])
+        mine["as_provider"] = self.machine.call(ext["_as_provider_of"], [tok, STD_OPS["extension.as_provider"].command])
+        values = {"extension": mine}
+        fn = self.run(src, values) if isinstance(src, str) else self.evaluate(src, values)
+        return self.machine.call(ext["_framed"], [fn, tok, STD_OPS["std.frame"].command])
 
     def _implements(self, rtype, iface):
         info = self.rinfo.get(rtype)
@@ -455,11 +462,13 @@ def _op_frame(rt, ex, st, a):
     return rt._run_ext(ex, a["computation"], (st or State()).enter(frame))
 
 
-@_std("extension.as_provider", "{computation: Any}")
+@_std("extension.as_provider", "{computation: Any, token: Any}")
 def _op_as_provider(rt, ex, st, a):
-    tok = st.frames[-1].get("token") if st is not None and st.frames else None
-    if tok is None:
+    tok = a["token"]
+    if not isinstance(tok, _FrameToken):
         raise Fault("denied", "extension.as_provider: only a provider's composite operation has authority of its own")
+    if st is None or not any(f.get("token") is tok for f in st.frames):
+        raise Fault("denied", f"extension.as_provider: {tok.full}'s authority is used only while it runs")
     g = rt.grants.get((tok.provider, tok.local))
     if g is None:
         raise Fault("denied", f"{tok.full} has no authority of its own (the administrator grants it with "

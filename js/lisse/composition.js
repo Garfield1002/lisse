@@ -468,11 +468,19 @@
 
     // composites and provider authority in Lisse -----------------------------------------------------------------
 
-    /* A composite operation's function, wrapped so what it gives runs one invocation deeper in the provenance (with
-       a token only the host holds: extension.as_provider finds its grant by it). */
-    _framed(fn, provider_id, local, full) {
+    /* A composite operation's function: its source is evaluated with an `extension.as_provider` bound to a token
+       only the host holds (so only the composite's own code reaches its grant, lexically: a callback the caller
+       gives it was made outside and never does), and wrapped so what it gives runs one invocation deeper in the
+       provenance. */
+    _composite(src, provider_id, local, full) {
       const tok = new _FrameToken(provider_id, local, full);
-      return this.machine.call(std_env().get("extension").get("_framed"), [fn, tok, _std_ops().get("std.frame").command]);
+      const ext = std_env().get("extension");
+      const mine = new Map(this._env.get("extension"));
+      mine.set("as_provider", this.machine.call(ext.get("_as_provider_of"),
+        [tok, _std_ops().get("extension.as_provider").command]));
+      const values = { extension: mine };
+      const fn = typeof src === "string" ? this.run(src, values) : this.evaluate(src, values);
+      return this.machine.call(ext.get("_framed"), [fn, tok, _std_ops().get("std.frame").command]);
     },
 
     _implements(rtype, iface) {
@@ -507,9 +515,11 @@
   });
 
   _std("extension.as_provider", (rt, ex, st, a) => {
-    const tok = st !== null && st !== undefined && st.frames.length ? st.frames[st.frames.length - 1].token : undefined;
-    if (tok === undefined || tok === null)
+    const tok = a.get("token");
+    if (!(tok instanceof _FrameToken))
       throw new Fault("denied", "extension.as_provider: only a provider's composite operation has authority of its own");
+    if (st === null || st === undefined || !st.frames.some(f => f.token === tok))
+      throw new Fault("denied", `extension.as_provider: ${tok.full}'s authority is used only while it runs`);
     const g = rt.grants.get(_gkey(tok.provider, tok.local));
     if (g === undefined)
       throw new Fault("denied", `${tok.full} has no authority of its own (the administrator grants it with runtime.grant)`);

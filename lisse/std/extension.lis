@@ -12,5 +12,6 @@ let sudo = m => Extension.sudo(m);
 let seq = (m, k) => Extension.flat_map(m, _ => k);
 
 // m under the running composite operation's own authority (runtime.grant), never the caller's
-// (spec/composition.md §4.1): refused outside a provider's composite that holds a grant
-let as_provider = m => native.as_provider({computation: m});
+// (spec/composition.md §4.1). This one has no grant: a composite's own source sees an `as_provider` bound to its
+// operation, so only the composite's code reaches the grant (a caller's callback, made outside, never does)
+let as_provider = m => native.as_provider({computation: m, token: null});

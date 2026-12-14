@@ -61,6 +61,12 @@ def _std(name, input_):
     return reg
 
 
+def _std_op_namespaces():
+    """The namespaces of the runtime's own operations (std.frame, std.get, ...): invocations are routed to them by
+    name before any provider's, so no provider may use one."""
+    return {name.split(".", 1)[0] for name in _std_ops()}
+
+
 def _std_ops():
     """Build the standard operations' commands (once: their types are parsed, which needs the whole library)."""
     if not STD_OPS:
@@ -769,6 +775,8 @@ def std_env():
     env["extension"]["_bind1"] = lisse.machine(env).run(prepare(lisse.parse("(f, x) => () => f(x)")))
     env["extension"]["_framed"] = lisse.machine(env).run(prepare(lisse.parse(
         "(f, t, frame) => x => frame({token: t, computation: f(x)})")))
+    env["extension"]["_as_provider_of"] = lisse.machine(env).run(prepare(lisse.parse(
+        "(t, cmd) => m => cmd({token: t, computation: m})")))
     _STD_CACHE["env"] = env
     return env
 
@@ -817,7 +825,7 @@ class Hosting(Composition):
             raise TypeError("this runtime was made with its own Host: providers need Runtime() without one")
         if provider.id in self.providers:
             raise ValueError(f"provider {provider.id!r} is already registered")
-        if provider.namespace in STD_NAMESPACES:
+        if provider.namespace in STD_NAMESPACES or provider.namespace in _std_op_namespaces():
             raise ValueError(f"provider {provider.id!r}: {provider.namespace!r} is a standard namespace")
         for p in self.providers.values():
             if p.namespace == provider.namespace:
@@ -896,7 +904,7 @@ class Hosting(Composition):
         for p in sorted(self.providers.values(), key=lambda p: p.id):     # composites see the whole environment
             for n, src in sorted(getattr(p, "composites", {}).items()):
                 full = f"{p.namespace}.{n}"
-                fn = self._framed(self.run(src), p.id, n, full)
+                fn = self._composite(src, p.id, n, full)
                 self._env[p.namespace][n] = fn
                 ops[full] = Operation(full, p.id, full, (), False, fn, None, p.version, "", local=n)
         for p in sorted(self.providers.values(), key=lambda p: p.id):
@@ -1135,6 +1143,11 @@ class Hosting(Composition):
         elevated = bool(state and state.elevated())
         principal = ctx.principal if isinstance(ctx, Context) else (ctx if type(ctx) is str else None)
         if isinstance(ctx, Context) and ctx.closed:
+            return self._audited("deny", principal, op, action, resources, state, secondary, via)
+        if self._own_host and not isinstance(ctx, Context):
+            # a runtime with providers and no context (None, a name, a dict...): no policy to decide, so nothing is
+            # allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain
+            # Host's runtime: its authorize hook decides, after the restrictions here.)
             return self._audited("deny", principal, op, action, resources, state, secondary, via)
         if not policies:
             return self._audited("allow", principal, op, action, resources, state, secondary, via)

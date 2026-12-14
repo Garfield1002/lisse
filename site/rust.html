@@ -21,7 +21,12 @@ lisse-provider = { <span class="k">git</span> = <span class="s">&quot;https://gi
 
 <span class="k">fn</span> main() {
     <span class="k">let</span> <span class="k">mut</span> p = <span class="y">Provider</span>::new(<span class="s">&quot;org.example.notes&quot;</span>, <span class="s">&quot;notes&quot;</span>, <span class="s">&quot;1.0&quot;</span>);
-    p.resource_type(<span class="s">&quot;Note&quot;</span>, <span class="y">Some</span>(|id: &amp;str| <span class="k">if</span> id.is_empty() { <span class="y">None</span> } <span class="k">else</span> { <span class="y">Some</span>(id.to_lowercase()) }));
+    <span class="c">// a note id is a plain name: anything else (`../x`, `./x`, `a/b`) is refused, so the policy decides on the</span>
+    <span class="c">// very file the handler opens</span>
+    p.resource_type(<span class="s">&quot;Note&quot;</span>, <span class="y">Some</span>(|id: &amp;str| {
+        <span class="k">let</span> plain = !id.is_empty() &amp;&amp; id.chars().all(|c| c.is_ascii_alphanumeric() || c == <span class="s">&#x27;-&#x27;</span> || c == <span class="s">&#x27;_&#x27;</span>);
+        <span class="k">if</span> plain { <span class="y">Some</span>(id.to_lowercase()) } <span class="k">else</span> { <span class="y">None</span> }
+    }));
 
     p.effect(
         <span class="y">Effect</span>::new(<span class="s">&quot;read&quot;</span>, <span class="s">&quot;{of: Ref&lt;Note&gt;}&quot;</span>, <span class="s">&quot;Str&quot;</span>).action(<span class="s">&quot;notes.read&quot;</span>).target(<span class="s">&quot;of&quot;</span>),

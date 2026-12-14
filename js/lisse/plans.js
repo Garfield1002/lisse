@@ -118,6 +118,8 @@
 
   /* {known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
      dynamic is true when a continuation may add more (a flat_map: what it does depends on a result). */
+  const SEALED = new Set(["std.frame", "extension.as_provider"]);  // invocations effects reports without their arguments
+
   function* b_effects(plan) {
     if (!(plan instanceof Extension)) throw new Fault("type", `effects: expected an Extension, got ${describe(plan)}`);
     const known = [];
@@ -129,7 +131,12 @@
       const h = node[0];
       n += 1;
       if (n % S.TICK_EVERY === 0) yield new Call(S._TICK, []);
-      if (h === "invoke") {
+      if (h === "invoke" && SEALED.has(node[1])) {
+        // a composite's invocation: what it runs holds its provider's token, so it isn't shown (it would let a
+        // program run the composite's grant-bearing plans outside it); it may do anything
+        known.push(new Map([["cmd", node[1]], ["args", new Map()]]));
+        dynamic = true;
+      } else if (h === "invoke") {
         known.push(new Map([["cmd", node[1]], ["args", node[2]]]));
         if (!dynamic) {               // an operation given computations (async.spawn, ...) may run anything
           const scan = [node[2]];

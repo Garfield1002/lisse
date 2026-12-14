@@ -33,7 +33,8 @@ monad laws hold up to execution (same result, same invocations in the same order
 
 `effects(plan)` gives `{known: [{cmd, args}...], dynamic: Bool}`: the invocations visible without running anything,
 in execution order, and whether a continuation (`flat_map`) may add more. `map`, `attempt` and `check` hide nothing;
-`all` is inspected left to right. Inspection is pure, and it never authorizes anything.
+`all` is inspected left to right. Inspection is pure, and it never authorizes anything. A provider composite's invocation
+(`std.frame`) is shown without its arguments and makes the result dynamic (spec/composition.md §4.1).
 
 ## 3. Host commands
 

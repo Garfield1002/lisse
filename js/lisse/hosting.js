@@ -172,6 +172,12 @@
 
   /* Build the standard operations' commands (once). Their input types come from js/lisse/std.js, generated from
      lisse/hosting.py's declarations (tools/js_std.py): the same operations in both, or this fails. */
+  /* The namespaces of the runtime's own operations (std.frame, std.get, ...): invocations are routed to them by
+     name before any provider's, so no provider may use one. */
+  function _std_op_namespaces() {
+    return new Set([..._std_ops().keys()].map(name => name.split(".")[0]));
+  }
+
   function _std_ops() {
     if (!STD_OPS.size) {
       const types = L.STD_AST.types;
@@ -887,6 +893,7 @@
     }
     env.get("extension").set("_bind1", L.init.machine(env).run(prepare(L.STD_AST.bind1)));
     env.get("extension").set("_framed", L.init.machine(env).run(prepare(L.STD_AST.framed)));
+    env.get("extension").set("_as_provider_of", L.init.machine(env).run(prepare(L.STD_AST.as_provider_of)));
     _STD_CACHE = env;
     return env;
   }
@@ -919,7 +926,7 @@
       if (!(provider instanceof Provider)) throw new TypeError("register takes a Lisse Provider");
       if (!this._own_host) throw new TypeError("this runtime was made with its own Host: providers need new Runtime() without one");
       if (this.providers.has(provider.id)) throw new Error(`provider ${JSON.stringify(provider.id)} is already registered`);
-      if (STD_NAMESPACES.includes(provider.namespace))
+      if (STD_NAMESPACES.includes(provider.namespace) || _std_op_namespaces().has(provider.namespace))
         throw new Error(`provider ${JSON.stringify(provider.id)}: ${JSON.stringify(provider.namespace)} is a standard namespace`);
       for (const p of this.providers.values())
         if (p.namespace === provider.namespace)
@@ -1022,7 +1029,7 @@
         for (const n of by_name(p.composites)) {
           const full = `${p.namespace}.${n}`;
           const src = p.composites.get(n);
-          const fn = this._framed(typeof src === "string" ? this.run(src) : this.evaluate(src), p.id, n, full);
+          const fn = this._composite(src, p.id, n, full);
           this._env.get(p.namespace).set(n, fn);
           ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
         }
@@ -1195,6 +1202,10 @@
       const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
       const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via);
       if (ctx instanceof Context && ctx.closed) return audited("deny");
+      // a runtime with providers and no context (null, a name, an object...): no policy to decide, so nothing is
+      // allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain Host's
+      // runtime: its authorize hook decides, after the restrictions here.)
+      if (this._own_host && !(ctx instanceof Context)) return audited("deny");
       if (!policies.length) return audited("allow");
       let locations;
       try {

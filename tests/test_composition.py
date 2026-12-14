@@ -71,7 +71,7 @@ def files_and_archives(audit=None):
     return rt
 
 
-SECRET_DENIED = ('auth.rules([[auth.under(resource.ref("File", "/secret")), auth.deny],'
+SECRET_DENIED = ('auth.rules([[auth.any_under(resource.ref("File", "/secret")), auth.deny],'
                  ' [_ => true, auth.allow]])')
 MEMBER = ('resource.ref("Member", {archive: resource.ref("Archive", '
           '{of: resource.ref("File", "%s")}), path: "x/y"})')
@@ -244,11 +244,16 @@ def authority_runtime():
 
     git.composites = {"lclone": 'x => do Extension { t <- extension.as_provider('
                                 'vault.get({of: resource.ref("Secret", "git")}));'
-                                ' <- files.write({of: x.into, text: t}) }'}
+                                ' <- files.write({of: x.into, text: t}) }',
+                      # applies the caller's function inside the composite
+                      "lfmt": 'x => extension.flat_map(extension.as_provider(vault.get({of: '
+                              'resource.ref("Secret", "git")})), t => x.format(t))',
+                      "lret": '_ => extension.pure(() => extension.as_provider(vault.get({of: '
+                              'resource.ref("Secret", "git")})))'}
     for p in (vault, files, git):
         rt.register(p)
     vault_only = 'r => if r.action == "secret.read" then auth.allow else auth.deny'
-    for op in ("clone", "lclone", "mix", "peek"):
+    for op in ("clone", "lclone", "mix", "peek", "lfmt", "lret"):
         rt.grant("t.git", op, vault_only)
     alice = rt.create_context("alice", 'r => if r.action == "secret.read" then auth.deny else auth.allow')
     return rt, alice, written
@@ -289,6 +294,29 @@ class Authority(unittest.TestCase):
         self.assertGreater(len(opens), 1)                   # the opening and each read
         self.assertEqual({(a["decision"], a["authority"]) for a in opens}, {("allow", "provider")})
         self.assertTrue(all(a["provenance"][0]["operation"] == "git.peek" for a in opens))
+
+    def test_a_callers_function_never_gets_the_composites_grant(self):
+        # the composite applies x.format inside its frame: the caller's code is lexically outside it
+        self.assertEqual(self.run_('git.lfmt({format: t => extension.pure("<" + t + ">")})'), "<token-git>")
+        v = self.run_('attempt(git.lfmt({format: _ => extension.as_provider(vault.get({of: '
+                      'resource.ref("Secret", "git")}))}))')
+        self.assertEqual(code(v), "denied")
+
+    def test_effects_never_shows_what_a_composite_runs(self):
+        # its plans hold the composite's token: shown, a program could run them in its own callback
+        v = self.run_('extension.pure(effects(git.lfmt({format: t => extension.pure(t)})))')
+        self.assertEqual(v["known"], [{"cmd": "std.frame", "args": {}}])
+        self.assertIs(v["dynamic"], True)
+
+    def test_a_composites_closure_used_after_it_returns_has_no_grant(self):
+        # lret hands back a thunk using its grant: run after lret has returned, it is refused
+        v = self.run_('attempt(do Extension { th <- git.lret({}); <- th() })')
+        self.assertEqual(code(v), "denied")
+
+    def test_no_provider_takes_a_namespace_of_the_runtimes_own_operations(self):
+        for ns in ("std", "extension", "stream"):
+            with self.assertRaises(ValueError):
+                self.rt.register(Provider("t.x" + ns, namespace=ns))
 
     def test_revoke(self):
         self.rt.revoke("t.git", "clone")
@@ -397,7 +425,8 @@ def kv_runtime():
 
 class Laws(unittest.TestCase):
     def laws(self, rt, s):
-        return {x["law"]: x["result"] for x in rt.execute(rt.run(s))}
+        anyone = rt.create_context("anyone", "auth.allow_all")
+        return {x["law"]: x["result"] for x in rt.execute(rt.run(s), context=anyone)}
 
     def test_editable_holds_for_a_store(self):
         rt = kv_runtime()
@@ -413,3 +442,33 @@ class Laws(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixes(unittest.TestCase):
+    def test_any_under_is_the_deny_predicate(self):
+        # a copy out of /secret: one resource inside, one outside
+        rt = lisse.Runtime()
+        req = ('{resources: [s, d], locations: [[s, resource.ref("File", "/secret"), resource.ref("File", "/")], '
+               '[d, resource.ref("File", "/")]]}')
+        pre = 'let s = resource.ref("File", "/secret/k"); let d = resource.ref("File", "/k"); let r = %s; ' % req
+        self.assertIs(rt.run(pre + 'auth.under(resource.ref("File", "/secret"))(r)'), False)
+        self.assertIs(rt.run(pre + 'auth.any_under(resource.ref("File", "/secret"))(r)'), True)
+        self.assertIs(rt.run(pre + 'auth.any_under(resource.ref("File", "/elsewhere"))(r)'), False)
+
+    def test_a_runtime_with_providers_allows_nothing_without_a_context(self):
+        rt = lisse.Runtime()
+        p = Provider("t.d", namespace="d")
+        done = []
+
+        @p.effect(input="{}", output="Null", authorization={"action": "d.go"})
+        def go(ctx):
+            done.append(1)
+        rt.register(p)
+        for context in (None, "alice", {"user": "alice"}):
+            with self.assertRaises(lisse.Fault) as e:
+                rt.execute(rt.run("d.go({})"), context=context)
+            self.assertEqual(e.exception.code, "denied")
+        self.assertEqual(done, [])
+        rt.execute(rt.run("d.go({})"), context=rt.create_context("anyone", "auth.allow_all"))
+        self.assertEqual(done, [1])
+        self.assertEqual(rt.execute(rt.run("extension.pure(1)")), 1)       # nothing to decide: no context needed

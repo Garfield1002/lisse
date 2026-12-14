@@ -67,6 +67,7 @@ let policy = auth.rules([
 | `auth.rules([[pred, d], ...])` | the first rule whose predicate holds decides; none: deny |
 | `auth.both(p, q)`, `auth.all_of([p, ...])` | every policy must agree: the strictest answer wins |
 | `auth.on_resources(pred)` | a predicate: the request has resources, and all satisfy `pred` |
+| `auth.under(root)`, `auth.any_under(root)` | predicates: every resource, or some resource, lies under `root` (in a hierarchy). Allow with `under`, deny with `any_under`: a copy out of `/secret` has one resource inside and one outside. `root` must be written in canonical form |
 | `auth.beneath(root, d)` | `d` for requests whose resources all lie under `root` (in a hierarchy), else deny |
 
 For example, read-only access to public files:

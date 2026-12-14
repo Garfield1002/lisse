@@ -25,6 +25,10 @@ from lisse.values import Tagged, Extension, FUNCTIONS
 from lisse.extension import Handle
 from tests.test_extension import files_provider, mail_provider, ListReader, POLICY, SEARCH, stream_world, FROM
 
+
+LFMT = ('x => extension.flat_map(extension.as_provider(vault.get({of: resource.ref("Secret", "git")})), '
+        't => x.format(t))')
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 NODE = shutil.which("node")
@@ -318,7 +322,7 @@ SOURCES.update({
     "c_allows_restrict": 'agent.allows({action: "content.read", of: %s, via: [], authority: {restrict: '
                          '{under: [%s]}}})' % (CF % "/a/b.txt", CF % "/secret"),
     "c_secondary_policy": 'r => if r.secondary && len(r.via) == 1 then auth.deny else auth.allow',
-    "c_secret_denied": 'auth.rules([[auth.under(resource.ref("File", "/secret")), auth.deny], '
+    "c_secret_denied": 'auth.rules([[auth.any_under(resource.ref("File", "/secret")), auth.deny], '
                        '[_ => true, auth.allow]])',
     "c_beneath": 'auth.beneath(resource.ref("File", "/a"), auth.allow)',
     "c_locations": 'r => if len(r.resources) == 0 || len(r.locations[0]) == 3 then auth.allow else auth.deny',
@@ -330,6 +334,10 @@ SOURCES.update({
     "c_mix": 'attempt(git.mix({into: %s}))' % (CF % "/w"),
     "c_lclone": 'git.lclone({into: %s})' % (CF % "/l"),
     "c_as_provider": 'attempt(extension.as_provider(vault.get({of: resource.ref("Secret", "git")})))',
+    "c_fmt": 'git.lfmt({format: t => extension.pure("<" + t + ">")})',
+    "c_fmt_hijack": 'attempt(git.lfmt({format: _ => extension.as_provider(vault.get({of: '
+                    'resource.ref("Secret", "git")}))}))',
+    "c_fmt_effects": 'extension.pure(effects(git.lfmt({format: t => extension.pure(t)})))',
     "c_call_restrict_ok": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "r"}, '
                           'authority: {restrict: {actions: ["content.*"]}}}))' % (CF % "/w/r"),
     "c_call_restrict_no": 'attempt(agent.call({operation: "fs.write", args: {of: %s, text: "r"}, '
@@ -656,7 +664,9 @@ class CW:
             ctx.invoke("fs.write", {"of": into, "text": "x"}, authority="provider")
             return "wrote"
         git.composites = {"lclone": 'x => do Extension { t <- extension.as_provider(vault.get({of: '
-                                    'resource.ref("Secret", "git")})); <- fs.write({of: x.into, text: t}) }'}
+                                    'resource.ref("Secret", "git")})); <- fs.write({of: x.into, text: t}) }',
+                          # applies the caller's function inside the composite: the caller's code never gets the grant
+                          "lfmt": LFMT}
 
         jobs = Provider("t.jobs", namespace="jobs")
         released = self.released
@@ -1407,10 +1417,11 @@ def scenarios():
     @sc
     def comp_authority():
         w = CW()
-        for op in ("clone", "lclone", "mix"):
+        for op in ("clone", "lclone", "mix", "lfmt"):
             w.rt.grant("t.git", op, w.ev("c_vault_only"))
         alice = w.ctx("c_alice")
-        r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_call_restrict_ok",
+        r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_fmt", "c_fmt_hijack",
+                    "c_fmt_effects", "c_call_restrict_ok",
                     "c_call_restrict_no", "c_call_under_ok", "c_call_under_no", "c_call_resources", "c_call_bad_auth",
                     "c_call_bad_restrict", "c_call_provider", "c_call_caller", "c_call_composite", "c_call_nope",
                     "c_call_std", "c_composite_direct"], alice)

@@ -103,8 +103,11 @@ A reference is just data, and anyone can write one, including tricky ones like
 true id:
 
 ```python
-app.resource_type("File", canonicalize=lambda path: os.path.normpath("/" + path))
+app.resource_type("File", canonicalize=lambda path: posixpath.normpath("/" + path.lstrip("/")))
 ```
+
+(`lstrip` matters: POSIX `normpath` keeps a leading `//`, so `normpath("/" + "/private")` is `"//private"`, an id the
+policy wouldn't recognise as `/private`.)
 
 The canonicalizer runs before the policy decides, even for calls the policy then refuses. Keep it cheap and free
 of side effects, and raise to reject an id outright.

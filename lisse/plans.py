@@ -60,6 +60,9 @@ INVOKE = Native("invoke", [("command", True), ("args", True), ("named", True)], 
 
 # ---------------------------------------------------------------------------------------------------- inspection
 
+SEALED = frozenset({"std.frame", "extension.as_provider"})     # invocations effects reports without their arguments
+
+
 @S.native("effects", "m")
 def b_effects(plan):
     """{known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
@@ -74,7 +77,12 @@ def b_effects(plan):
         n += 1
         if n % S.TICK_EVERY == 0:
             yield Call(S._TICK, [])
-        if h == "invoke":
+        if h == "invoke" and node[1] in SEALED:
+            # a composite's invocation: what it runs holds its provider's token, so it isn't shown (it would let a
+            # program run the composite's grant-bearing plans outside it); it may do anything
+            known.append({"cmd": node[1], "args": {}})
+            dynamic = True
+        elif h == "invoke":
             known.append({"cmd": node[1], "args": node[2]})
             if not dynamic:             # an operation given computations (async.spawn, ...) may run anything
                 scan = [node[2]]

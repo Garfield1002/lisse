@@ -56,7 +56,9 @@ ctx.set_policy(new_policy)                              # revocation: applies fr
 
 `Runtime(host)` with a plain `Host` (stage 4) still works (its `authorize` hook decides; `register` needs a runtime
 made without one). A `Context` is opaque to Lisse (**E2**): no value holds or encodes one; a context belongs to one
-runtime.
+runtime. A runtime with providers decides with a context: executed without one (`context=None`, or anything that
+isn't a `Context`, such as a name or a dict), every provider operation is **denied**. Allowing everything is
+explicit: `rt.create_context(name, "auth.allow_all")`. A plan that invokes nothing needs no context.
 
 ## 3. Decisions, policies, restrict, sudo
 

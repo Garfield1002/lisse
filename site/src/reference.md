@@ -43,7 +43,7 @@ In an extension environment (a runtime with a host), also:
 | module | names |
 |---|---|
 | `extension` | `pure` `map` `flat_map` `sequence` `seq` `restrict` `sudo` `as_provider` |
-| `auth` | `allow` `ask` `deny` `rank` `intersect` `allow_all` `deny_all` `both` `all_of` `when` `rules` `on_resources` `under` `beneath` |
+| `auth` | `allow` `ask` `deny` `rank` `intersect` `allow_all` `deny_all` `both` `all_of` `when` `rules` `on_resources` `under` `any_under` `beneath` |
 | `interfaces` | `interface` `resolve` `discover` `laws` `law_text` `stable` `Readable` `Writable` `Editable` |
 | `resource` | `ref` `uri` `info` `parent` `ancestors` `within` `convert` `conversions` |
 | `handle` | `promote` `share` `unshare` `transfer` `release` `info` `export` `import` |

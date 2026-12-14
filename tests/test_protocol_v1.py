@@ -92,7 +92,7 @@ class V1(unittest.TestCase):
         self.start("v1")
         self.assertEqual(repr(self.run_('resource.ancestors(ref("Node", "a//b/c"))')),
                          repr([RefValue("Node", "a/b"), RefValue("Node", "a")]))
-        ctx = self.rt.create_context("bob", 'auth.rules([[auth.under(ref("Node", "a/secret")), auth.deny], '
+        ctx = self.rt.create_context("bob", 'auth.rules([[auth.any_under(ref("Node", "a/secret")), auth.deny], '
                                             '[_ => true, auth.allow]])')
         self.assertEqual(self.run_('v1.node_get({of: ref("Node", "a/pub/x")})', ctx), "node a/pub/x")
         with self.assertRaises(Fault) as cm:
@@ -105,7 +105,7 @@ class V1(unittest.TestCase):
         # exchange took the request slot and cleared it, so the second allows was answered "no such request"
         # (closed) and read as a refusal
         self.start("v1")
-        ctx = self.rt.create_context("bob", 'auth.rules([[auth.under(ref("Node", "elsewhere")), auth.deny], '
+        ctx = self.rt.create_context("bob", 'auth.rules([[auth.any_under(ref("Node", "elsewhere")), auth.deny], '
                                             '[_ => true, auth.allow]])')
         self.assertEqual(self.run_('v1.walk({of: ref("Node", "t/u")})', ctx), [True, True])
 
@@ -118,7 +118,7 @@ class V1(unittest.TestCase):
         self.assertEqual(nested[-1]["provenance"], [{"operation": "v1.upper_get", "principal": "alice",
                                                      "provider": "org.test.v1"}])
         # its location is under its source: a policy on the source covers the converted resource
-        ctx = self.rt.create_context("bob", 'auth.rules([[auth.under(ref("Doc", "d")), auth.deny], '
+        ctx = self.rt.create_context("bob", 'auth.rules([[auth.any_under(ref("Doc", "d")), auth.deny], '
                                             '[_ => true, auth.allow]])')
         with self.assertRaises(Fault) as cm:
             self.run_('do Extension { u <- resource.convert(ref("Doc", "d"), "Upper"); <- v1.upper_get({of: u}) }',

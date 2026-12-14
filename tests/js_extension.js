@@ -913,6 +913,9 @@ class CW {
     });
     git.composites.set("lclone", 'x => do Extension { t <- extension.as_provider(vault.get({of: ' +
       'resource.ref("Secret", "git")})); <- fs.write({of: x.into, text: t}) }');
+    // applies the caller's function inside the composite: the caller's code never gets the grant
+    git.composites.set("lfmt", 'x => extension.flat_map(extension.as_provider(vault.get({of: resource.ref("Secret", ' +
+      '"git")})), t => x.format(t))');
 
     const jobs = new Provider("t.jobs", { namespace: "jobs" });
     jobs.resource_type("Job", { runtime: true, release: i => released.push(i), identity: "object" });
@@ -1004,9 +1007,10 @@ S.comp_secondary = async () => {
 
 S.comp_authority = async () => {
   const w = new CW();
-  for (const op of ["clone", "lclone", "mix"]) w.rt.grant("t.git", op, w.ev("c_vault_only"));
+  for (const op of ["clone", "lclone", "mix", "lfmt"]) w.rt.grant("t.git", op, w.ev("c_vault_only"));
   const alice = w.ctx("c_alice");
-  let r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_call_restrict_ok",
+  let r = w.outs(["c_clone", "c_steal", "c_narrow", "c_mix", "c_lclone", "c_as_provider", "c_fmt", "c_fmt_hijack",
+    "c_fmt_effects", "c_call_restrict_ok",
     "c_call_restrict_no", "c_call_under_ok", "c_call_under_no", "c_call_resources", "c_call_bad_auth",
     "c_call_bad_restrict", "c_call_provider", "c_call_caller", "c_call_composite", "c_call_nope", "c_call_std",
     "c_composite_direct"], alice);

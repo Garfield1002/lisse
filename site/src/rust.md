@@ -22,7 +22,12 @@ use lisse_provider::{Effect, EffectError, Json, Out, Provider};
 
 fn main() {
     let mut p = Provider::new("org.example.notes", "notes", "1.0");
-    p.resource_type("Note", Some(|id: &str| if id.is_empty() { None } else { Some(id.to_lowercase()) }));
+    // a note id is a plain name: anything else (`../x`, `./x`, `a/b`) is refused, so the policy decides on the
+    // very file the handler opens
+    p.resource_type("Note", Some(|id: &str| {
+        let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if plain { Some(id.to_lowercase()) } else { None }
+    }));
 
     p.effect(
         Effect::new("read", "{of: Ref<Note>}", "Str").action("notes.read").target("of"),

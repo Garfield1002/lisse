@@ -66,9 +66,16 @@ They decide nothing (naming isn't access) and run the provider's pure functions 
 `resources`, in the same order, the chain `[resource, parent, grandparent, ...]`. The `auth` module gains:
 
 * `auth.under(root)`: a predicate on requests: there is at least one resource and each one's chain contains `root`.
+  The predicate to **allow** with.
+* `auth.any_under(root)`: a predicate on requests: some resource's chain contains `root`. The predicate to **deny**
+  with: a copy from `/secret/k` to `/tmp/k` is not `under(/secret)` (one of its resources is outside), but it is
+  `any_under(/secret)`.
+* `root` is compared with canonical locations as they are: write it in canonical form (a pure policy can't ask the
+  provider to canonicalize it), so `ref("File", "/secret")`, not `"/secret/"`, for a provider whose canonical paths
+  have no trailing slash. A root that isn't canonical matches nothing.
 * `auth.beneath(root, d)`: a policy: `d` when `auth.under(root)` holds, `deny` otherwise (compose with `rules`).
 
-So `auth.rules([[auth.under(ref("File", "/secret")), auth.deny], [_ => true, auth.allow]])` also denies every member
+So `auth.rules([[auth.any_under(ref("File", "/secret")), auth.deny], [_ => true, auth.allow]])` also denies every member
 of an archive stored under `/secret`, whatever provider serves the member: no policy parses an id grammar.
 
 ### 1.4 Indirections
@@ -215,13 +222,22 @@ rt.grant("org.example.git", "clone", policy)     # policy: Lisse source, functio
 rt.revoke("org.example.git", "clone")
 ```
 
+A provider process is trusted with the authority of every request it is serving at the moment (it names the
+request each call is for: docs/PROTOCOL.md, "What the host can't check"); the modes below bound what one request
+gives it, not what a provider that serves several principals at once may mix.
+
 It makes a context with principal `"provider:<id>"` used **only** for invocations an invocation of that operation
 explicitly makes with `authority: "provider"`, while that invocation runs. It is never propagated (a call the
 provider makes with the caller's authority is decided for the caller; an operation the provider calls doesn't get
 it) and never merged (its decisions don't consult the caller's policy, nor the caller's restrictions). A provider
 operation with no grant asking for it is refused (`denied`). A provider may pass it on only explicitly: by invoking
 with `"provider"` itself, or giving a handle it obtained with it. A Lisse composite reaches its provider's grant with
-`extension.as_provider(m)` (refused outside a composite of a provider holding a grant for that composite).
+`extension.as_provider(m)`, **lexically**: a composite's source is evaluated with its own `extension.as_provider`,
+bound to that operation, and usable only while an invocation of it runs. The library's `extension.as_provider`
+(what any other code, a caller's callback included, refers to) has no grant and is refused, so a function a
+caller gives a composite never reaches the composite's grant even though it runs inside it. For the same reason
+`effects` shows a composite's invocation without its arguments (`{cmd: "std.frame", args: {}}`, dynamic): what it
+runs holds the grant.
 
 ### 4.2 Provenance
 

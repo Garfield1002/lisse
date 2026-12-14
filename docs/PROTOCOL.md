@@ -256,6 +256,15 @@ Every call is decided by the host as an invocation of the request's execution (s
 request's authority (or the one the call names), with the request's invocation appended to the provenance.
 Callbacks are answered only while their request (`in`) is outstanding; after its answer they are refused.
 
+**What the host can't check.** The host attributes a call to the request its `in` names, and can't tell which
+request a provider is "really" working on. So a provider holds the authority of **every request it is serving at
+the moment**: a concurrent provider serving alice's and bob's requests at once may make a call `in` bob's while
+working for alice, and it is decided as bob's. (Unguessable request ids wouldn't help: the provider is given them.)
+The same holds for data: a provider sees every argument and result it is given, for anyone. A provider is trusted
+with the requests it serves; to keep principals apart from a provider you don't trust that far, run one provider
+process per principal (or per runtime with one context), or don't declare it concurrent (one request at a time, so
+its calls can only be the running request's).
+
 ## Wire details the SDKs fix
 
 Points the tables above leave open, as `sdk/rust` implements them (a host must accept them):
