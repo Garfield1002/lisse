@@ -531,8 +531,16 @@
     return result;
   }
 
+  // The poll of the machine running now (set by Machine._run): a native whose one call can take long (a regular
+  // expression, a glob) calls poll_now() as it works, so a deadline or a cancellation stops it.
+  const RUNNING = { poll: null };
+
+  function poll_now() {
+    if (RUNNING.poll !== null && RUNNING.poll !== undefined) RUNNING.poll();
+  }
+
   L.values = {
-    SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
+    RUNNING, poll_now, SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
     Native, Partial, FUNCTIONS, is_function, Extension, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
     NO_EQUALITY, SHARED, equal, dumps, DuplicateKey, loads, _Lit,
     // JS helpers (no Python counterpart): code-point strings and ordering

@@ -6,6 +6,7 @@ Plain data is Python's own: None, bool, int/float (normalised: see norm), str, l
 
 import json
 import math
+import threading
 
 SAFE = 2 ** 53 - 1
 MAX_FLOAT_INT = 2 ** 1024 - 2 ** 970
@@ -347,3 +348,14 @@ def loads(text):
         return json.loads(text, object_pairs_hook=_pairs, parse_constant=bad_const)
     except RecursionError:
         raise ValueError("JSON nested too deeply for this reader")
+
+
+# The poll of the machine running on this thread (set by Machine._run): a native whose one call can take long (a
+# regular expression, a glob) calls poll_now() as it works, so a deadline or a cancellation stops it.
+_RUNNING = threading.local()
+
+
+def poll_now():
+    poll = getattr(_RUNNING, "poll", None)
+    if poll is not None:
+        poll()

@@ -7,7 +7,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NONE, Native, describe, quote } = L.values;
+  const { Fault, Tagged, NONE, Native, describe, quote, poll_now } = L.values;
   const { Bytes } = L.extension;
   const T = L.types;
   const { LIB } = L.stdlib;
@@ -368,11 +368,13 @@
          lisse/intrinsics.py Regex.search). */
       const prog = this.prog, encl = this.encl, n = text.length;
       const init = new Array(this.slots).fill(-1);
+      let work = 0;
 
       function add(lst, seen, pc0, caps0, pos) {
         const stack = [[pc0, caps0]];
         while (stack.length) {
           let [pc, caps] = stack.pop();
+          if ((++work & 1023) === 0) poll_now();    // a deadline stops a long search
           const ins = prog[pc], op = ins[0];
           let key;
           if (op === "set" || op === "match") key = pc;
@@ -556,7 +558,9 @@
     const toks = _glob_tokens(Array.from(pattern)), s = Array.from(text);
     let ti = 0, si = 0, star = -1, mark = 0;
     const nt = toks.length, ns = s.length;
+    let work = 0;
     while (si < ns) {
+      if ((++work & 4095) === 0) poll_now();
       if (ti < nt && toks[ti][0] === "star") {
         star = ti;
         mark = si;

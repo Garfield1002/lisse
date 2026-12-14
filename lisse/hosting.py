@@ -896,6 +896,9 @@ class Hosting(Composition):
                 raise ValueError(f"{ns!r} is a standard namespace")
             self._env[ns] = rec
         self._env["resource"] = dict(self._env["resource"], info=_info_native(self))
+        for p in self.providers.values():
+            if getattr(p, "composites", None):
+                self._env.setdefault(p.namespace, {})       # a provider with only composites: filled in below
         import lisse
         from .modules import Modules
         self.machine = lisse.machine(self._env, self.poll)

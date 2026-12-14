@@ -144,6 +144,15 @@ def _handles(ectx, pid):
 WIRE_DEPTH_MAX = 500        # nesting a message may have (the Rust SDK parses up to 512 levels)
 FRAME_CHUNK = 1 << 20       # a byte frame is read in pieces of at most this: memory grows only as bytes arrive
 FRAME_MAX = 1 << 30         # the longest byte frame a host reads (longer: the connection is out of step)
+LINE_MAX = 1 << 26          # the longest message line a host reads, newline included (longer: out of step)
+
+
+def _readline(f, who):
+    """One message line, read without ever holding more than LINE_MAX bytes of it."""
+    line = f.readline(LINE_MAX + 1)
+    if len(line) > LINE_MAX:
+        raise Fault("failed", f"provider {who} sent a message line longer than {LINE_MAX} bytes")
+    return line
 
 # A connection is used by one thread at a time (its holder). An exchange run for an asynchronous execution runs on
 # the provider's worker thread, and the callbacks it gets (allows) are answered on the thread of the event loop that
@@ -292,7 +301,38 @@ class ProcessProvider(Provider):
             kind, man = self._call({"method": "describe"}, None)
             if kind != "result" or not isinstance(man, dict) or not isinstance(man.get("id"), str):
                 raise ValueError("the provider's describe answer is not a manifest")
-        except BaseException:
+            super().__init__(man["id"], namespace=man.get("namespace"), version=man.get("version", "0"))
+            self.write_frames = man.get("write_frames") is True      # it reads binary writes as raw byte frames
+            self.cancellable = man.get("cancel") is True              # it reads {"cancel": id} while serving a request
+            for op in man.get("operations", []):
+                if op.get("kind", "effect") == "pure":
+                    self.pures[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
+                                              "handler": self._pure_handler(op["name"]), "doc": op.get("doc", "")}
+                else:
+                    self.effects[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
+                                                "action": op.get("action", f"{self.id}/{op['name']}"),
+                                                "targets": list(op.get("targets", [])), "domain": bool(op.get("domain")),
+                                                "handler": self._effect_handler(op["name"]), "doc": op.get("doc", "")}
+            for rt in man.get("resource_types", []):
+                canon = self._canonicalizer(rt["name"]) if rt.get("canonicalize") else None
+                ident = rt.get("identity", "location")
+                self.resource_types[rt["name"]] = {
+                    "canonicalize": canon, "interfaces": list(rt.get("interfaces", [])),
+                    "parent": self._parent_fn(rt["name"]) if rt.get("parent") is True else None,
+                    "runtime": rt.get("runtime") is True,
+                    "release": self._release_fn(rt["name"]) if rt.get("runtime") is True else None,
+                    "identity": ident if ident in ("location", "object", "content") else "location"}
+            for im in man.get("implements", []):
+                self.implementations.append((im["resource_type"], im["interface"], dict(im["operations"])))
+            for c in man.get("conversions", []) or []:
+                if isinstance(c, dict) and isinstance(c.get("to"), str) and isinstance(c.get("source"), str):
+                    self.conversions.append({"to": c["to"], "source": c["source"]})
+            # version 1 (docs/PROTOCOL.md): one connection demultiplexed by a reader thread; several requests at once
+            # when the provider is concurrent
+            self.protocol = man.get("protocol") if type(man.get("protocol")) is int else 0
+            self.concurrent = self.protocol >= 1 and man.get("concurrent") is True
+            self._mux = _Mux(self) if self.protocol >= 1 else None
+        except BaseException as e:
             self.proc.kill()                    # never left running behind a failed start
             self.proc.wait()
             for f in (self.proc.stdin, self._out):
@@ -300,38 +340,9 @@ class ProcessProvider(Provider):
                     f.close()
                 except (OSError, ValueError):
                     pass
+            if isinstance(e, (KeyError, TypeError, AttributeError)):
+                raise ValueError(f"the provider's manifest is malformed ({type(e).__name__}: {e})") from None
             raise
-        super().__init__(man["id"], namespace=man.get("namespace"), version=man.get("version", "0"))
-        self.write_frames = man.get("write_frames") is True      # it reads binary writes as raw byte frames
-        self.cancellable = man.get("cancel") is True              # it reads {"cancel": id} while serving a request
-        for op in man.get("operations", []):
-            if op.get("kind", "effect") == "pure":
-                self.pures[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
-                                          "handler": self._pure_handler(op["name"]), "doc": op.get("doc", "")}
-            else:
-                self.effects[op["name"]] = {"input": op.get("input", "{}"), "output": op.get("output", "Any"),
-                                            "action": op.get("action", f"{self.id}/{op['name']}"),
-                                            "targets": list(op.get("targets", [])), "domain": bool(op.get("domain")),
-                                            "handler": self._effect_handler(op["name"]), "doc": op.get("doc", "")}
-        for rt in man.get("resource_types", []):
-            canon = self._canonicalizer(rt["name"]) if rt.get("canonicalize") else None
-            ident = rt.get("identity", "location")
-            self.resource_types[rt["name"]] = {
-                "canonicalize": canon, "interfaces": list(rt.get("interfaces", [])),
-                "parent": self._parent_fn(rt["name"]) if rt.get("parent") is True else None,
-                "runtime": rt.get("runtime") is True,
-                "release": self._release_fn(rt["name"]) if rt.get("runtime") is True else None,
-                "identity": ident if ident in ("location", "object", "content") else "location"}
-        for im in man.get("implements", []):
-            self.implementations.append((im["resource_type"], im["interface"], dict(im["operations"])))
-        for c in man.get("conversions", []) or []:
-            if isinstance(c, dict) and isinstance(c.get("to"), str) and isinstance(c.get("source"), str):
-                self.conversions.append({"to": c["to"], "source": c["source"]})
-        # version 1 (docs/PROTOCOL.md): one connection demultiplexed by a reader thread; several requests at once
-        # when the provider is concurrent
-        self.protocol = man.get("protocol") if type(man.get("protocol")) is int else 0
-        self.concurrent = self.protocol >= 1 and man.get("concurrent") is True
-        self._mux = _Mux(self) if self.protocol >= 1 else None
 
     # the connection ------------------------------------------------------------------------------------------
     def _name(self):
@@ -362,7 +373,7 @@ class ProcessProvider(Provider):
             raise Fault("failed", f"provider {self._name()} is gone") from None
 
     def _line(self):
-        line = self._out.readline()
+        line = _readline(self._out, self._name())
         if not line:
             raise Fault("failed", f"provider {self._name()} closed its output")
         try:
@@ -985,6 +996,11 @@ class _MReq:
         self.cfuts = {}             # call number -> the future answering it (asynchronous executions)
 
 
+def _key(v):
+    """A request, cell or call id from the wire as a dictionary key: a number or a string, else None."""
+    return v if type(v) in (int, str) else None
+
+
 class _Mux:
     """A version-1 connection (docs/PROTOCOL.md "Version 1"): a reader thread routes every message by its request
     (`id`, or `in` for a provider's call) to the thread waiting for that request, so several requests may be
@@ -1010,7 +1026,7 @@ class _Mux:
         p = self.p
         try:
             while True:
-                line = p._out.readline()
+                line = _readline(p._out, p._name())
                 if not line:
                     return self._fail(f"provider {p._name()} closed its output")
                 try:
@@ -1035,27 +1051,29 @@ class _Mux:
                     continue
                 if "call" in m:
                     if m.get("method") == "cancel":           # the provider gives up one of its calls
-                        req = self.pending.get(m.get("in") if self.p.concurrent else self.current)
-                        cf = req.cfuts.get(m.get("target")) if req is not None else None
+                        req = self.pending.get(_key(m.get("in")) if self.p.concurrent else self.current)
+                        cf = req.cfuts.get(_key(m.get("target"))) if req is not None else None
                         if cf is not None:
                             cf.cancel()
                         continue
-                    rid = m.get("in") if self.p.concurrent else self.current
+                    rid = _key(m.get("in")) if self.p.concurrent else self.current
                     req = self.pending.get(rid)
                     if req is None:
                         p._send({"reply": m["call"], "error": {"code": "closed", "message": "no such request"}})
                         continue
                     req.q.put((m, frame))
                     continue
-                rid = m.get("id")
+                rid = _key(m.get("id"))
                 if rid is None:
                     return self._fail(f"provider {p._name()} couldn't read a message: out of step"
                                       + (f" ({m['error'].get('message')})" if isinstance(m.get("error"), dict) else ""))
                 if "cell" in m and "error" not in m:
                     # registered here, before any of its publishes can be read
-                    c = m["cell"]
+                    c = _key(m["cell"])
+                    if c is None:
+                        return self._fail(f"provider {p._name()} named a cell {m['cell']!r}: not a number or string")
                     cell = Cell(from_wire(m.get("value")))
-                    cell.on_release = (lambda c=c: self.release({"method": "unwatch", "cell": c}))
+                    cell.on_release = (lambda c=c: self._unwatch(c))
                     self.cells[c] = cell
                     m = dict(m, cell_obj=cell)
                 req = self.pending.get(rid)
@@ -1063,8 +1081,8 @@ class _Mux:
                     req.q.put((m, frame))
         except Fault as f:
             self._fail(f.message)
-        except (OSError, ValueError) as e:
-            self._fail(f"provider {p._name()}: {e}")
+        except BaseException as e:      # never a silent death: every waiting request would hang
+            self._fail(f"provider {p._name()}: {type(e).__name__}: {e}")
 
     def _fail(self, why):
         self.broken = self.p._broken or why
@@ -1144,7 +1162,10 @@ class _Mux:
     # synchronous callers ------------------------------------------------------------------------------------------
     def _answer_here(self, m, frame, ectx):
         """A call answered on this thread (a synchronous execution)."""
+        if _NEST.get() >= NEST_MAX:
+            return _nest_refusal(m), None
         tok = _CHAIN.set(_CHAIN.get() | {self.p.id}) if not self.p.concurrent else None
+        ntok = _NEST.set(_NEST.get() + 1)
         try:
             r = self.p._dispatch(m, frame, ectx)
             if inspect.isawaitable(r):
@@ -1153,6 +1174,7 @@ class _Mux:
                 return _err(Fault("unsupported", f"{m.get('method')} would wait: it needs execute_async")), None
             return r
         finally:
+            _NEST.reset(ntok)
             if tok is not None:
                 _CHAIN.reset(tok)
 
@@ -1200,7 +1222,7 @@ class _Mux:
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         req = _MReq(ectx, end, loop)
-        chain = _CHAIN.get()
+        chain = (_CHAIN.get(), _NEST.get())
         with self.lock:
             self.queued += 1
         threading.Thread(target=self._work, args=(req, msg, raw, fut, chain),
@@ -1255,17 +1277,21 @@ class _Mux:
         if req.cancelled:
             return refused
         p = self.p
+        chain, nest = chain
+        if nest >= NEST_MAX:
+            return _nest_refusal(m), None
 
         async def answer():
             ASYNC_EXECUTION.set(True)
             _CHAIN.set(chain | {p.id} if not p.concurrent else chain)
+            _NEST.set(nest + 1)
             r = p._dispatch(m, frame, req.ectx)
             return (await r) if inspect.isawaitable(r) else r
         try:
             cf = asyncio.run_coroutine_threadsafe(answer(), req.loop)
         except RuntimeError:
             return refused
-        req.cfuts[m["call"]] = cf
+        req.cfuts[_key(m["call"])] = cf
         try:
             while True:
                 try:
@@ -1277,7 +1303,7 @@ class _Mux:
         except (concurrent.futures.CancelledError, asyncio.CancelledError):
             return refused
         finally:
-            req.cfuts.pop(m["call"], None)
+            req.cfuts.pop(_key(m["call"]), None)
 
     def _cancel(self, req):
         with self.lock:
@@ -1310,6 +1336,15 @@ class _Mux:
                           "stream": req.end.sid})
         if ok and isinstance(r, tuple) and r[0] in ("stream", "writer"):
             self.release({"method": "abort" if r[0] == "writer" else "close", "stream": r[1]})
+        if ok and isinstance(r, tuple) and r[0] == "cell":
+            f = getattr(r[1], "on_release", None)
+            if f is not None:
+                f()
+
+    def _unwatch(self, c):
+        """A watch on cell c ended: no more publishes for it, and the provider is told."""
+        if self.cells.pop(c, None) is not None:
+            return self.release({"method": "unwatch", "cell": c})
 
     # releases -----------------------------------------------------------------------------------------------------
     def release(self, msg):
@@ -1437,12 +1472,25 @@ def _on_loop():
         return False
 
 
+def _nest_refusal(m):
+    """The answer to a call nested NEST_MAX deep: a provider calling back into one that calls back... is refused, never
+    left to grow threads or the stack without end."""
+    if m.get("method") == "allows":
+        return {"result": False}
+    if m.get("method") == "allows_each":
+        return {"result": []}
+    return _err(Fault("limit", f"provider calls nested more than {NEST_MAX} deep"))
+
+
 ALLOWS_EACH_MAX = 100000   # resources one allows_each callback may ask about (more: refused, all false)
 
 _CALLBACK = threading.local()      # depth of provider callbacks being answered on this thread
 # the non-concurrent providers whose request the code running now answers a call for (version 1): a call back into
 # one of them would wait for itself
 _CHAIN = contextvars.ContextVar("lisse_provider_chain", default=frozenset())
+# provider calls being answered inside one another (a call answered by an invocation whose provider calls back...)
+_NEST = contextvars.ContextVar("lisse_provider_nesting", default=0)
+NEST_MAX = 32
 
 
 # ------------------------------------------------------------------------------------------- provider side

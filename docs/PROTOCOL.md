@@ -73,7 +73,8 @@ involved is dropped, a writer aborted: a reader whose read failed, or whose item
 later requests on it fail `closed`), never the provider: it serves every context. The Rust SDK catches a panic
 in a handler, a canonicalizer, a stream's read/write/finish/abort and a stream's `Drop`; a provider built with
 `panic = "abort"` can't catch any, and isn't covered (a panic ends it, and the connection with it). The host reads a byte frame in pieces as it arrives and refuses one announced
-longer than 1 GiB (`failed`, out of step).
+longer than 1 GiB, and a message line longer than 64 MiB (`failed`, out of step): large data travels in byte
+frames.
 
 ## Asynchronous executions and cancellation
 

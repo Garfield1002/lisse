@@ -766,7 +766,8 @@ struct Workers {
 }
 
 impl Workers {
-    fn spawn(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) {
+    /// Run `f` on a thread of its own: false (and `f` dropped, never run) if no thread can be had.
+    fn spawn(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) -> bool {
         *lock(&self.n) += 1;
         struct Done(Arc<Workers>);
         impl Drop for Done {
@@ -775,22 +776,14 @@ impl Workers {
                 self.0.idle.notify_all();
             }
         }
-        let job = Arc::new(Mutex::new(Some(f)));
-        let (j, done) = (job.clone(), Done(self.clone()));
+        let done = Done(self.clone());
         let spawned = std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
             let _done = done;
-            let f = lock(&j).take();
-            if let Some(f) = f {
-                f()
-            }
+            f()
         });
-        if spawned.is_err() {
-            // no thread to be had: served here rather than never answered (the `Done` went with the closure)
-            let f = lock(&job).take();
-            if let Some(f) = f {
-                f()
-            }
-        }
+        // no thread to be had: never run here, on the reader's thread (a request waiting for one of its calls'
+        // replies would wait for the reader: a deadlock). The `Done` went with the closure.
+        spawned.is_ok()
     }
     fn wait_idle(&self) {
         let mut n = lock(&self.n);
@@ -848,8 +841,23 @@ impl Server {
             self.no_stream(job);
             return;
         }
-        let s = self.clone();
-        self.workers.spawn(move || s.work(job));
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let (s, j) = (self.clone(), slot.clone());
+        let spawned = self.workers.spawn(move || {
+            let job = lock(&j).take();
+            if let Some(job) = job {
+                s.work(job)
+            }
+        });
+        if !spawned {
+            let job = lock(&slot).take();
+            if let Some(job) = job {
+                // answered, never left waiting: the host sees a failed request, the provider goes on
+                let ctx = self.ctx(&job, None, &Arc::new(AtomicI64::new(-1)));
+                let e = EffectError::new("failed", "the provider couldn't start a thread to serve the request");
+                self.finish(&ctx, Json::obj(&[("error", error_json(&e))]), None, None);
+            }
+        }
     }
 
     fn ctx(&self, job: &Job, principal: Option<String>, slot: &Arc<AtomicI64>) -> Ctx {

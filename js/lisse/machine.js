@@ -14,7 +14,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote, equal, kind } = L.values;
+  const { RUNNING, Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote, equal, kind } = L.values;
   const { Global } = L.core;
 
   const POLL_EVERY = 1024;
@@ -155,6 +155,16 @@
     }
 
     _run(mode, e, env, fn, argpack) {
+      const prev = RUNNING.poll;
+      RUNNING.poll = this.poll;
+      try {
+        return this._loop(mode, e, env, fn, argpack);
+      } finally {
+        RUNNING.poll = prev;
+      }
+    }
+
+    _loop(mode, e, env, fn, argpack) {
       const stack = [];
       let val = null;
       let [args, named] = argpack ? argpack : [null, null];

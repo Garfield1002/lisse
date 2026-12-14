@@ -501,5 +501,5 @@
   }
 
   L.host = { KEYWORDS, HostCall, Host, _own, allow_all, _check_name, read_type, RefValue, _ref, REF, ref_ctor,
-    fnmatchcase, _py_str, MockHost, _Traced, fixture_host };
+    fnmatchcase, _fn_regex, _py_str, MockHost, _Traced, fixture_host };
 })();

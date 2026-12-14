@@ -534,8 +534,16 @@
     return result;
   }
 
+  // The poll of the machine running now (set by Machine._run): a native whose one call can take long (a regular
+  // expression, a glob) calls poll_now() as it works, so a deadline or a cancellation stops it.
+  const RUNNING = { poll: null };
+
+  function poll_now() {
+    if (RUNNING.poll !== null && RUNNING.poll !== undefined) RUNNING.poll();
+  }
+
   L.values = {
-    SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
+    RUNNING, poll_now, SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
     Native, Partial, FUNCTIONS, is_function, Extension, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
     NO_EQUALITY, SHARED, equal, dumps, DuplicateKey, loads, _Lit,
     // JS helpers (no Python counterpart): code-point strings and ordering
@@ -2243,7 +2251,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote, equal, kind } = L.values;
+  const { RUNNING, Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote, equal, kind } = L.values;
   const { Global } = L.core;
 
   const POLL_EVERY = 1024;
@@ -2384,6 +2392,16 @@
     }
 
     _run(mode, e, env, fn, argpack) {
+      const prev = RUNNING.poll;
+      RUNNING.poll = this.poll;
+      try {
+        return this._loop(mode, e, env, fn, argpack);
+      } finally {
+        RUNNING.poll = prev;
+      }
+    }
+
+    _loop(mode, e, env, fn, argpack) {
       const stack = [];
       let val = null;
       let [args, named] = argpack ? argpack : [null, null];
@@ -6842,7 +6860,7 @@
   }
 
   L.host = { KEYWORDS, HostCall, Host, _own, allow_all, _check_name, read_type, RefValue, _ref, REF, ref_ctor,
-    fnmatchcase, _py_str, MockHost, _Traced, fixture_host };
+    fnmatchcase, _fn_regex, _py_str, MockHost, _Traced, fixture_host };
 })();
 // ---- js/lisse/refs.js
 /* Reference ids (spec/composition.md §1.1): a reference's id is a *reference datum*: a Str, Num, Bool, Null, Bytes,
@@ -7677,7 +7695,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NONE, Native, describe, quote } = L.values;
+  const { Fault, Tagged, NONE, Native, describe, quote, poll_now } = L.values;
   const { Bytes } = L.extension;
   const T = L.types;
   const { LIB } = L.stdlib;
@@ -8038,11 +8056,13 @@
          lisse/intrinsics.py Regex.search). */
       const prog = this.prog, encl = this.encl, n = text.length;
       const init = new Array(this.slots).fill(-1);
+      let work = 0;
 
       function add(lst, seen, pc0, caps0, pos) {
         const stack = [[pc0, caps0]];
         while (stack.length) {
           let [pc, caps] = stack.pop();
+          if ((++work & 1023) === 0) poll_now();    // a deadline stops a long search
           const ins = prog[pc], op = ins[0];
           let key;
           if (op === "set" || op === "match") key = pc;
@@ -8226,7 +8246,9 @@
     const toks = _glob_tokens(Array.from(pattern)), s = Array.from(text);
     let ti = 0, si = 0, star = -1, mark = 0;
     const nt = toks.length, ns = s.length;
+    let work = 0;
     while (si < ns) {
+      if ((++work & 4095) === 0) poll_now();
       if (ti < nt && toks[ti][0] === "star") {
         star = ti;
         mark = si;
@@ -9146,7 +9168,7 @@
   /* Python's urllib.parse.unquote: %XX runs decoded as UTF-8, invalid sequences replaced (U+FFFD). */
   function unquote(s) {
     if (!s.includes("%")) return s;
-    const dec = new TextDecoder("utf-8");
+    const dec = new TextDecoder("utf-8", { ignoreBOM: true });
     let out = "", bytes = [];
     const flush = () => {
       if (bytes.length) out += dec.decode(Uint8Array.from(bytes));
@@ -9356,6 +9378,9 @@
         this._env.set(ns, rec);
       }
       this._env.set("resource", new Map(this._env.get("resource")).set("info", _info_native(this)));
+      for (const p of this.providers.values()) {       // a provider with only composites: filled in below
+        if (p.composites && p.composites.size && !this._env.has(p.namespace)) this._env.set(p.namespace, new Map());
+      }
       this.machine = L.init.machine(this._env, this.poll);
       if (this.modules !== null)
         this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),
@@ -10074,42 +10099,9 @@
 
   function _deny_all(request) { return "deny"; }
 
-  /* Python's fnmatch.fnmatchcase (a whole-string glob: * ? [seq] [!seq]; no escapes), as a RegExp. */
+  /* Python's fnmatch.fnmatchcase (a whole-string glob: * ? [seq] [!seq]; no escapes), as a RegExp: host.js's. */
   function _glob(pat) {
-    let out = "", i = 0;
-    const n = pat.length;
-    const esc = c => c.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
-    while (i < n) {
-      const c = pat[i++];
-      if (c === "*") out += "[\\s\\S]*";
-      else if (c === "?") out += "[\\s\\S]";
-      else if (c === "[") {
-        let j = i;
-        if (j < n && pat[j] === "!") j++;
-        if (j < n && pat[j] === "]") j++;
-        while (j < n && pat[j] !== "]") j++;
-        if (j >= n) out += "\\[";
-        else {
-          let stuff = pat.slice(i, j);
-          i = j + 1;
-          let neg = false;
-          if (stuff[0] === "!") {
-            neg = true;
-            stuff = stuff.slice(1);
-          }
-          let cls = "";
-          for (let k = 0; k < stuff.length; k++) {
-            if (k + 2 < stuff.length && stuff[k + 1] === "-") {
-              if (stuff[k] <= stuff[k + 2]) cls += esc(stuff[k]) + "-" + esc(stuff[k + 2]);
-              k += 2;
-            } else cls += esc(stuff[k]);
-          }
-          if (!cls) out += neg ? "[\\s\\S]" : "(?!)";
-          else out += (neg ? "[^" : "[") + cls + "]";
-        }
-      } else out += esc(c);
-    }
-    return new RegExp("^(?:" + out + ")$", "u");
+    return L.host._fn_regex(pat);
   }
 
   // ------------------------------------------------------------------------------------------------- the mixin
@@ -10553,6 +10545,16 @@
     return null;
   });
 
+  /* A transferred live handle: the new owner's object over the same stream end, cell or state; the old owner's
+     object is closed (without ending what it held), so the old owner loses it, as with a resource handle. */
+  function _moved(h) {
+    const moved = Object.assign(Object.create(Object.getPrototypeOf(h)), h);
+    moved.promoted = true;                  // its lifetime is the new owner's context's
+    h.promoted = true;                      // never closed, released or aborted by its old execution's end
+    h.closed = true;
+    return moved;
+  }
+
   _std("handle.transfer", (rt, ex, st, a) => {
     const [e] = _handle_op(rt, ex, st, "handle.transfer", "handle.transfer", _ref_arg(a.get("ref"), "handle.transfer"),
       new Map([["principal", a.get("principal")]]));
@@ -10561,7 +10563,7 @@
     e.owner_principal = a.get("principal");
     e.shared.delete(a.get("principal"));
     e.lifetime = ["context", null];         // the receiving principal's context that claims it (C3)
-    if (e.kind === "live") e.obj.promoted = true;
+    if (e.kind === "live") e.obj = _moved(e.obj);
     rt.table.add(e);
     return null;
   });

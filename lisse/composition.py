@@ -5,6 +5,7 @@ Everything here is trusted host code. A provider reaches it through its EffectCo
 callbacks (lisse/sdk.py); Lisse code through the standard modules' `native` records."""
 
 import asyncio
+import copy
 import fnmatch
 import inspect
 
@@ -439,6 +440,9 @@ class Composition:
         return self._drive_g(g)
 
 
+FRAME_DEPTH_MAX = 64        # composite operations running inside one another (each holds the host's stack)
+
+
 class _FrameToken(Handle):
     DESCRIBE = "Frame"
 
@@ -457,6 +461,8 @@ def _op_frame(rt, ex, st, a):
     tok = a["token"]
     if not isinstance(tok, _FrameToken):
         raise Fault("type", "a frame needs the host's token")
+    if st is not None and len(st.frames) >= FRAME_DEPTH_MAX:
+        raise Fault("limit", f"{tok.full}: composite operations nested more than {FRAME_DEPTH_MAX} deep")
     ctx = rt._authority(ex, st)
     frame = {"provider": tok.provider, "operation": tok.full, "principal": _principal(ctx), "token": tok}
     return rt._run_ext(ex, a["computation"], (st or State()).enter(frame))
@@ -602,9 +608,18 @@ def _op_transfer(rt, ex, st, a):
     e.shared.discard(a["principal"])
     e.lifetime = ("context", None)          # the receiving principal's context that claims it (C3)
     if e.kind == "live":
-        e.obj.promoted = True
+        e.obj = _moved(e.obj)
     rt.table.add(e)
     return None
+
+
+def _moved(h):
+    """A transferred live handle: the new owner's object over the same stream end, cell or state; the old owner's
+    object is closed (without ending what it held), so the old owner loses it, as with a resource handle."""
+    new = copy.copy(h)
+    new.promoted = True                     # its lifetime is the new owner's context's
+    h.promoted, h.closed = True, True       # never closed, released or aborted by its old execution's end
+    return new
 
 
 @_std("handle.release", "{ref: Any}")

@@ -811,7 +811,7 @@
   /* Python's urllib.parse.unquote: %XX runs decoded as UTF-8, invalid sequences replaced (U+FFFD). */
   function unquote(s) {
     if (!s.includes("%")) return s;
-    const dec = new TextDecoder("utf-8");
+    const dec = new TextDecoder("utf-8", { ignoreBOM: true });
     let out = "", bytes = [];
     const flush = () => {
       if (bytes.length) out += dec.decode(Uint8Array.from(bytes));
@@ -1021,6 +1021,9 @@
         this._env.set(ns, rec);
       }
       this._env.set("resource", new Map(this._env.get("resource")).set("info", _info_native(this)));
+      for (const p of this.providers.values()) {       // a provider with only composites: filled in below
+        if (p.composites && p.composites.size && !this._env.has(p.namespace)) this._env.set(p.namespace, new Map());
+      }
       this.machine = L.init.machine(this._env, this.poll);
       if (this.modules !== null)
         this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),

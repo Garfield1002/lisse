@@ -134,42 +134,9 @@
 
   function _deny_all(request) { return "deny"; }
 
-  /* Python's fnmatch.fnmatchcase (a whole-string glob: * ? [seq] [!seq]; no escapes), as a RegExp. */
+  /* Python's fnmatch.fnmatchcase (a whole-string glob: * ? [seq] [!seq]; no escapes), as a RegExp: host.js's. */
   function _glob(pat) {
-    let out = "", i = 0;
-    const n = pat.length;
-    const esc = c => c.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
-    while (i < n) {
-      const c = pat[i++];
-      if (c === "*") out += "[\\s\\S]*";
-      else if (c === "?") out += "[\\s\\S]";
-      else if (c === "[") {
-        let j = i;
-        if (j < n && pat[j] === "!") j++;
-        if (j < n && pat[j] === "]") j++;
-        while (j < n && pat[j] !== "]") j++;
-        if (j >= n) out += "\\[";
-        else {
-          let stuff = pat.slice(i, j);
-          i = j + 1;
-          let neg = false;
-          if (stuff[0] === "!") {
-            neg = true;
-            stuff = stuff.slice(1);
-          }
-          let cls = "";
-          for (let k = 0; k < stuff.length; k++) {
-            if (k + 2 < stuff.length && stuff[k + 1] === "-") {
-              if (stuff[k] <= stuff[k + 2]) cls += esc(stuff[k]) + "-" + esc(stuff[k + 2]);
-              k += 2;
-            } else cls += esc(stuff[k]);
-          }
-          if (!cls) out += neg ? "[\\s\\S]" : "(?!)";
-          else out += (neg ? "[^" : "[") + cls + "]";
-        }
-      } else out += esc(c);
-    }
-    return new RegExp("^(?:" + out + ")$", "u");
+    return L.host._fn_regex(pat);
   }
 
   // ------------------------------------------------------------------------------------------------- the mixin
@@ -613,6 +580,16 @@
     return null;
   });
 
+  /* A transferred live handle: the new owner's object over the same stream end, cell or state; the old owner's
+     object is closed (without ending what it held), so the old owner loses it, as with a resource handle. */
+  function _moved(h) {
+    const moved = Object.assign(Object.create(Object.getPrototypeOf(h)), h);
+    moved.promoted = true;                  // its lifetime is the new owner's context's
+    h.promoted = true;                      // never closed, released or aborted by its old execution's end
+    h.closed = true;
+    return moved;
+  }
+
   _std("handle.transfer", (rt, ex, st, a) => {
     const [e] = _handle_op(rt, ex, st, "handle.transfer", "handle.transfer", _ref_arg(a.get("ref"), "handle.transfer"),
       new Map([["principal", a.get("principal")]]));
@@ -621,7 +598,7 @@
     e.owner_principal = a.get("principal");
     e.shared.delete(a.get("principal"));
     e.lifetime = ["context", null];         // the receiving principal's context that claims it (C3)
-    if (e.kind === "live") e.obj.promoted = true;
+    if (e.kind === "live") e.obj = _moved(e.obj);
     rt.table.add(e);
     return null;
   });

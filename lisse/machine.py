@@ -13,7 +13,7 @@ There is no fuel: termination is not guaranteed. An embedder may pass `poll`, a 
 steps, which may raise Fault("cancelled", ...) (fatal: nothing catches it) to stop an evaluation.
 """
 
-from .values import Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote
+from .values import _RUNNING, Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote
 from .core import Global
 
 POLL_EVERY = 1024
@@ -209,6 +209,14 @@ class Machine:
             raise Fault("internal", f"internal error ({type(ex).__name__}: {ex})") from ex
 
     def _run(self, mode, e, env, fn, argpack):
+        prev = getattr(_RUNNING, "poll", None)
+        _RUNNING.poll = self.poll
+        try:
+            return self._loop(mode, e, env, fn, argpack)
+        finally:
+            _RUNNING.poll = prev
+
+    def _loop(self, mode, e, env, fn, argpack):
         stack = []
         val = None
         args, named = argpack if argpack else (None, None)

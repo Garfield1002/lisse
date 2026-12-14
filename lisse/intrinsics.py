@@ -7,7 +7,7 @@ engine (a Pike VM: linear time, leftmost-first, captures as a backtracking engin
 import hashlib
 import zlib
 
-from .values import Fault, Tagged, NONE, Native, describe, quote
+from .values import Fault, Tagged, NONE, Native, describe, quote, poll_now
 from .extension import Bytes
 from . import types as T
 from .stdlib import LIB
@@ -356,11 +356,15 @@ class Regex:
         So the work per character is bounded by the program's size times its repetition nesting."""
         prog, encl, n = self.prog, self.encl, len(text)
         init = [-1] * self.slots
+        work = [0]
 
         def add(lst, seen, pc, caps, pos):
             stack = [(pc, caps)]
             while stack:
                 pc, caps = stack.pop()
+                work[0] += 1
+                if work[0] & 1023 == 0:
+                    poll_now()      # a deadline stops a long search (the work is bounded, but may be large)
                 ins = prog[pc]
                 op = ins[0]
                 if op == "set" or op == "match":
@@ -540,7 +544,11 @@ def _glob(pattern, text):
     ti = si = 0
     star, mark = -1, 0
     nt, ns = len(toks), len(text)
+    work = 0
     while si < ns:
+        work += 1
+        if work & 4095 == 0:
+            poll_now()
         if ti < nt and toks[ti][0] == "star":
             star, mark, ti = ti, si, ti + 1
         elif ti < nt and _glob_one(toks[ti], text[si]):
