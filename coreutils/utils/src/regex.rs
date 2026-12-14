@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 const MAX_REPEAT: u32 = 1000;
 const MAX_PROGRAM: usize = 50000;
+const MAX_STATE: usize = 1 << 23; // instructions x slots: what one step of the machine may hold
 const MAX_NEST: usize = 100;
 const MAX_CP: u32 = 0x10FFFF;
 
@@ -441,6 +442,9 @@ impl Regex {
         c.node(&tree)?;
         c.emit(Ins::Save(1))?;
         c.emit(Ins::Match)?;
+        if c.prog.len() * c.slots > MAX_STATE {
+            return Err(error("pattern too large", None));
+        }
         let anchored = match &tree {
             Node::Cat(xs) => matches!(xs.first(), Some(Node::Bol)),
             Node::Bol => true,
@@ -553,6 +557,13 @@ mod tests {
 
     fn t(p: &str, s: &str) -> bool {
         Regex::new(p).unwrap().test(s)
+    }
+
+    #[test]
+    fn a_pattern_whose_machine_state_is_too_big_is_refused() {
+        // 48004 instructions x 12002 slots: gigabytes in one step (it used to take 2.2 GB)
+        assert_eq!(Regex::new("(?:(?:a?){1000}){12}b").err().map(|e| e.0), Some("pattern too large".to_string()));
+        assert!(Regex::new("(?:a*){1000}").is_ok()); // 5003 x 1002: allowed
     }
 
     #[test]

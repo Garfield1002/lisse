@@ -164,20 +164,35 @@ fn shown(path: &str) -> String {
     if path.is_empty() { "the archive's root".into() } else { path.to_string() }
 }
 
-/// The node at `inner` (hard links resolved to the file they name, within the archive).
-fn node<'a>(idx: &'a Index, inner: &str) -> Result<&'a Node, EffectError> {
+/// The node at `inner` (hard links resolved to the file they name, within the archive). A hard link is a second
+/// name for another member's bytes, so following one is a secondary read of the member it names: `may` is asked
+/// for each target, with the link as `via` (a policy that refuses `secret/key` refuses it through `pub/link` too).
+fn node<'a>(idx: &'a Index, inner: &str, may: &dyn Fn(&str, &str) -> bool) -> Result<&'a Node, EffectError> {
     let what = shown(inner);
     let mut n = idx.nodes.get(inner).ok_or_else(|| err("not_found", &format!("{what}: no such member")))?;
+    let mut at = inner.to_string();
     for _ in 0..8 {
         match &n.data {
             Data::HardLink(t) => {
                 n = idx.nodes.get(t).filter(|t| t.kind == "file")
                     .ok_or_else(|| err("failed", &format!("{what}: a hard link to a missing file")))?;
+                if !may(t, &at) {
+                    return Err(err("denied", &format!("{what}: a hard link to {t}, which this request may not read")));
+                }
+                at = t.clone();
             }
             _ => return Ok(n),
         }
     }
     Err(err("failed", &format!("{what}: a chain of hard links")))
+}
+
+/// `node`'s check: may the caller read the member at `to`, reached through the link at `via`?
+fn link_check<'a>(ctx: &'a Ctx, archive: &'a Json) -> impl Fn(&str, &str) -> bool + 'a {
+    move |to, via| {
+        let m = |p: &str| Ref::new("Member", member_id(archive, p));
+        ctx.allows_ref("content.read", &m(to), &[m(via)], &Authority::Caller)
+    }
 }
 
 fn children(idx: &Index, archive: &Json, inner: &str) -> Result<Json, EffectError> {
@@ -339,7 +354,7 @@ fn main() {
         |ctx, args| {
             let t = file_target(args)?;
             let (data, idx) = load(ctx, &t)?;
-            let n = node(&idx, &t.path)?.clone();
+            let n = node(&idx, &t.path, &link_check(ctx, &t.archive))?.clone();
             eprintln!("open {}", t.path);
             stream(data, &idx, &n, &t.path)
         },
@@ -351,7 +366,7 @@ fn main() {
         |ctx, args| {
             let t = file_target(args)?;
             let (data, idx) = load(ctx, &t)?;
-            let n = node(&idx, &t.path)?.clone();
+            let n = node(&idx, &t.path, &link_check(ctx, &t.archive))?.clone();
             eprintln!("open {}", t.path);
             let text = read_all(&data, &idx, &n, GET_MAX, &t.path)?;
             String::from_utf8(text).map(|t| Out::Value(Json::Str(t)))

@@ -317,3 +317,21 @@ argument" refusal; their behaviour (and the uncapped tests') was checked with th
   address's own class, but the provider only ever asks about the class it computed when connecting. Not covered:
   link-local own addresses need a scope id to bind or connect (the URL syntax refuses zones), so they can't be
   reached either; an own address added after the check and before the connection (a race of milliseconds).
+
+## Project review fixes (2026-12)
+
+* **R5. With `ip_nonlocal_bind=1` every address counted as loopback (HIGH).** `is_own` binds to the address, and
+  with `net.ipv4.ip_nonlocal_bind` (or freebind) every bind succeeds: every address was relabelled loopback, so a
+  policy allowing loopback alone reached 169.254.169.254. Fixed: relabelling only adds a check
+  (`classes_connect`): an own address must be allowed as its own class *and* as loopback (one `allows_each`).
+  Where the probe is wrong, a loopback-only policy still refuses linklocal/private/public addresses, and a policy
+  refusing loopback refuses everything (fails closed). Test: `NonlocalBind` (a user and network namespace with the
+  sysctl set; skipped without unprivileged namespaces). R4's text above says `class_connect`: now `classes_connect`.
+* **R6. https appended chunked trailers to the body (MED).** curl with `--include` writes trailers after the body,
+  and accepted an ambiguous framing (chunked with Content-Length). Fixed: curl runs `--http1.1 --raw` and the body is
+  framed by the same `framed` as http:// (trailers read and dropped, ambiguity refused).
+* **R7. Redirects weren't secondary accesses; server text reached messages raw (LOW).** A redirect's URL and its
+  addresses are now asked with `via` (the URLs before it), so a policy can tell a URL the program named from one a
+  server chose (`r.secondary`). A status line's reason phrase and a Location quoted in a message have control
+  characters shown as `?` (`printable`); `stat`'s name is the decoded last segment unless decoding gives a control
+  character or invalid UTF-8 (then the encoded segment).

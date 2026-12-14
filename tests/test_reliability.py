@@ -134,7 +134,7 @@ class Nesting(unittest.TestCase):
 class Deadlines(unittest.TestCase):
     def test_a_poll_stops_a_long_match(self):
         progs = [
-            'let re = intrinsic.require("regex.test"); let p = join(map(range(0, 999), _ => "(a?)"), "") + "b"; '
+            'let re = intrinsic.require("regex.test"); let p = join(map(range(0, 500), _ => "(a?)"), "") + "b"; '
             're(p, join(map(range(0, 2000), _ => "a"), ""))',
             'let g = intrinsic.require("glob.match"); g("*" + join(map(range(0, 3000), _ => "a"), "") + "b", '
             'join(map(range(0, 60000), _ => "a"), ""))',

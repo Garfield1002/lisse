@@ -49,16 +49,22 @@ impl Url {
         self.target.split('?').next().unwrap_or("/")
     }
     /// The last path segment, decoded (what `ls` would show); the host for "/".
+    /// The last path segment, decoded: unless decoding it would give a control character or something that isn't
+    /// UTF-8 (a server's redirect chooses it), then as it is in the URL (encoded: printable).
     pub fn name(&self) -> String {
+        let shown = |seg: &str| {
+            let d = decode(seg);
+            if d.chars().any(|c| c.is_control() || c == '\u{fffd}') { seg.to_string() } else { d }
+        };
         let last = self.path().rsplit('/').next().unwrap_or("");
         if last.is_empty() {
             let trimmed = self.path().trim_end_matches('/');
             match trimmed.rsplit('/').next() {
-                Some(s) if !s.is_empty() => decode(s),
+                Some(s) if !s.is_empty() => shown(s),
                 _ => self.host_text(),
             }
         } else {
-            decode(last)
+            shown(last)
         }
     }
 }

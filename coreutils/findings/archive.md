@@ -237,3 +237,22 @@ inflated each time, and opening one of its members inflates it again up to the m
 against ~7 s before. A provider can't know whether a location changed (no version/etag interface in the catalogue),
 so any cache would need one, or `identity: "content"` sources (a git blob) — a cache keyed on a content-identity
 source would still have to re-ask `allows` for the source on each call.
+
+## Project review fixes (2026-12)
+
+* **A11. Hard links got round Member policies (HIGH).** `pub/hl`, a hard link to `secret/key.txt`, was followed
+  with no check: a policy refusing `secret/` read it anyway. Fixed: following a hard link asks `allows`
+  (`content.read`) for each member it leads to, with the link as `via`; refused, the open is `denied` and nothing is
+  read. Test: `test_a_hard_link_is_a_read_of_what_it_names`.
+* **A12. Empty deflate blocks: a CPU DoS (MED).** An empty fixed block is 10 bits, and the fixed codes were rebuilt
+  for each (about 1 s per MB of input, so a minute per `get` at the 64 MiB cap, with no output for a limit to
+  catch). Fixed: the fixed codes are built once (14 ms/MB, less than real data's ~19 ms/MB). Near-empty *dynamic*
+  blocks (code tables built per block, ~63 ms/MB) are budgeted: 64, then one per 128 bytes of output. Checked
+  against 357 streams (zlib levels and strategies, sync/full flushes every 512 B and 4 KiB, /usr/share/doc's .gz).
+* **A13. The zip overlap check used the directory's lengths (MED).** Spans were computed with the central
+  directory's name length, but `open` skips the *local* header's name and extra fields: a long local extra field
+  moved an entry's data onto another's, unseen. Fixed: spans come from the local header (`local_skip`, shared with
+  `open`).
+* **A14. Data after a gzip stream was ignored (LOW).** A second member (`cat a.gz b.gz`) or trailing bytes were
+  silently dropped, so the archive read differed from `gzip -d`'s. Fixed: members are read in turn (CRC and length
+  checked each, the limit shared), zero padding is accepted, anything else is refused.

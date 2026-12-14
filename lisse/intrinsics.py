@@ -69,6 +69,7 @@ def _digest_bytes(algorithm, data):
 
 MAX_REPEAT = 1000
 MAX_PROGRAM = 50000         # instructions
+MAX_STATE = 1 << 23         # instructions x slots: what one step of the machine may hold (a thread per instruction)
 MAX_NEST = 100              # group nesting
 MAX_CP = 0x10FFFF
 
@@ -343,6 +344,8 @@ class Regex:
         c.node(tree)
         c.emit(["save", 1])
         c.emit(["match"])
+        if len(c.prog) * c.slots > MAX_STATE:
+            raise RegexError("pattern too large")
         self.prog, self.encl, self.groups, self.slots = c.prog, c.encl, p.groups, c.slots
         first = (tree[1][0] if tree[1] else None) if tree[0] == "cat" else tree
         self.anchored = first is not None and first[0] == "bol"     # only a match at 0: no later start

@@ -349,7 +349,8 @@ and `(?:...)`, alternation, `* + ? {m} {m,} {m,n}` and their lazy forms. Positio
 matches only at index 0 and `$` only at the end of the text (not at `start`, no multiline mode); `.` is anything but
 `"\n"`; `\d \w \s` are ASCII; the escapes are `\n \t \r \f \v` and `\` before any character that is not an ASCII
 letter or digit (`\b`, `\1`, `\u` are syntax errors); a `{` that does not start a quantifier is an error; repeat counts
-are at most 1000, a compiled pattern at most 50000 instructions and group nesting at most 100; empty iterations
+are at most 1000, a compiled pattern at most 50000 instructions (and, times its slots, groups' and optional
+repetitions' marks, at most 2^23) and group nesting at most 100; empty iterations
 follow Python `re` (an iteration that matched nothing ends the repetition). `regex.find` with a negative start is the
 fault `arg`, with a start past the end `none`. In `glob.match` an unclosed `[` is a literal and a reversed range
 matches nothing. A `Digest` is an

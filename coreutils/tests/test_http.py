@@ -392,6 +392,25 @@ class Policies(HttpCase):
         e = self.fault(f'cu.cat({self.url("/loop")})')
         self.assertIn("redirects", str(e))
 
+    def test_a_redirect_is_a_secondary_access_through_the_urls_before_it(self):
+        seen = []
+
+        def policy(r):
+            seen.append(([(x.type, x.ref) for x in r["resources"]], r["secondary"], [x.ref for x in r["via"]]))
+            return "allow"
+        first = self.base + "/redirect?/hello.txt"
+        v = self.rt.execute(self.rt.run(f'cu.cat(ref("Url", {lisse_str(first)}))'),
+                            context=self.rt.create_context("agent", policy))
+        self.assertEqual(v.encode(), HELLO)
+        hop = [x for x in seen if x[0] == [("Url", self.base + "/hello.txt")]]
+        self.assertEqual(hop, [([("Url", self.base + "/hello.txt")], True, [first])])
+        addrs = [x for x in seen if x[0][0][0] == "Address"]
+        self.assertEqual([(a[1], a[2]) for a in addrs], [(False, []), (True, [first])])
+        # so a policy can refuse what a server chose, and allow what the program named
+        named_only = ('r => if r.secondary then auth.deny else auth.allow')
+        self.assertEqual(self.fault(f'cu.cat(ref("Url", {lisse_str(first)}))', named_only).code, "denied")
+        self.assertEqual(self.go(f'cu.cat({self.url("/hello.txt")})', named_only).encode(), HELLO)
+
     def test_policy_on_hosts_with_resource_uri(self):
         """A policy can parse the canonical URL purely (resource.uri) and decide on its authority, so a host list
         doesn't depend on prefix matching (`starts_with(ref, "http://h")` also matches http://h.evil/)."""
@@ -669,6 +688,18 @@ class Hostile(HttpCase):
         self.assertIn("64 KiB", str(v))
         self.still_serving()
 
+    def test_a_servers_text_is_printable_in_messages_and_names(self):
+        port, _ = self.serve(lambda c: c.sendall(b"HTTP/1.1 500 Bad\x1b[31m\rred\r\nContent-Length: 0\r\n\r\n"))
+        v = self.bounded(f"cu.cat({self.raw_url(port)})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("500 Bad?[31m?red", v.message)
+        port, _ = self.serve(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+        u = f"http://127.0.0.1:{port}/a%1B%5Bb%0Ac"
+        self.assertEqual(self.bounded(f'cu.stat(ref("Url", {lisse_str(u)}))')["name"], "a%1B%5Bb%0Ac")
+        port, _ = self.serve(lambda c: c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+        u = f"http://127.0.0.1:{port}/caf%C3%A9%20au%20lait"
+        self.assertEqual(self.bounded(f'cu.stat(ref("Url", {lisse_str(u)}))')["name"], "café au lait")
+
     def test_endless_trailers_are_refused(self):
         def trailers(c):
             c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n")
@@ -750,6 +781,24 @@ class HostileHttps(HttpCase):
         self.assertEqual(left, [], "curl was left behind")
 
 
+    def test_chunked_trailers_are_not_body(self):
+        """Over https:// too, a chunked answer's trailers are headers, never part of the body."""
+        def trailed(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n"
+                      b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 42\r\n\r\n")
+        port, _ = self.serve(trailed, tls=self.tls)
+        self.assertEqual(self.bounded(f"cu.cat({self.raw_url(port, 'https')})"), "hello world")
+
+    def test_ambiguous_framing_is_refused_over_https_too(self):
+        def both(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n"
+                      b"5\r\nhello\r\n0\r\n\r\n")
+        port, _ = self.serve(both, tls=self.tls)
+        v = self.bounded(f"cu.cat({self.raw_url(port, 'https')})")
+        self.assertIsInstance(v, Fault)
+        self.assertIn("both", str(v))
+
+
 class HostileHttpsCapped(HostileHttps):
     def setUp(self):
         super().setUp()
@@ -795,6 +844,44 @@ class OwnAddresses(HttpCase):
             self.assertEqual(hits, [], a)
             # allowed, it is reached: what refused it was its class, not the address being unreachable
             self.assertEqual(self.go(f'cu.cat(ref("Url", {lisse_str(f"http://{a}:{port}/")}))'), "hi")
+
+
+NONLOCAL = "ip link set lo up 2>/dev/null; echo 1 > /proc/sys/net/ipv4/ip_nonlocal_bind && exec \"$@\""
+
+
+def can_nonlocal():
+    if shutil.which("unshare") is None:
+        return False
+    r = subprocess.run(["unshare", "-rn", "sh", "-c", NONLOCAL, "sh", "true"], capture_output=True)
+    return r.returncode == 0
+
+
+class NonlocalBind(HttpCase):
+    """With net.ipv4.ip_nonlocal_bind=1 every address can be bound, so every address looks like this machine's own.
+    Run in a user and network namespace (no root needed) where it is set."""
+
+    def setUp(self):
+        if not can_nonlocal():
+            self.skipTest("no unprivileged user and network namespaces")
+        super().setUp()
+        self.http.close()
+        self.http.proc.stdout.close()
+        self.http = ProcessProvider(["unshare", "-rn", "sh", "-c", NONLOCAL, "sh", BIN, "--timeout", "2"],
+                                    stderr=self.errlog)
+        self.rt = lisse.Runtime(modules=lisse.DictLoader({"iface": lib("interfaces.lis"), "cu": lib("cu.lis")}))
+        self.rt.register(self.http)
+
+    def test_relabelling_own_addresses_only_adds_checks(self):
+        loopback_only = prefix_policy("http://")
+        for host in ("169.254.169.254", "10.1.2.3", "8.8.8.8", "[fd00::1]"):
+            with self.subTest(host):
+                e = self.fault(f'cu.cat(ref("Url", {lisse_str(f"http://{host}/")}))', loopback_only)
+                self.assertEqual(e.code, "denied", e.message)
+        self.assertEqual(self.connects(), [])
+        # the address's own class and loopback were both asked: allowing both lets it through (then unreachable)
+        both = prefix_policy("http://", address="")
+        e = self.fault(f'cu.cat(ref("Url", "http://169.254.169.254/"))', both)
+        self.assertNotEqual(e.code, "denied", e.message)
 
 
 class Cancel(HttpCase):

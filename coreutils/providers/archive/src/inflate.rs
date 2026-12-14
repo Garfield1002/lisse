@@ -22,6 +22,10 @@ impl<R: Read> BitReader<R> {
         BitReader { inner, buf: vec![0; 1 << 16], pos: 0, len: 0, bitbuf: 0, bitcnt: 0, consumed: 0 }
     }
     pub fn byte(&mut self) -> Result<u8, String> {
+        self.try_byte()?.ok_or_else(|| "compressed data ends too soon".into())
+    }
+    /// The next byte, or None at the end of the input.
+    pub fn try_byte(&mut self) -> Result<Option<u8>, String> {
         if self.pos == self.len {
             self.len = loop {
                 match self.inner.read(&mut self.buf) {
@@ -32,12 +36,12 @@ impl<R: Read> BitReader<R> {
             };
             self.pos = 0;
             if self.len == 0 {
-                return Err("compressed data ends too soon".into());
+                return Ok(None);
             }
         }
         self.pos += 1;
         self.consumed += 1;
-        Ok(self.buf[self.pos - 1])
+        Ok(Some(self.buf[self.pos - 1]))
     }
     fn bits(&mut self, need: u32) -> Result<u32, String> {
         let mut val = self.bitbuf;
@@ -110,10 +114,18 @@ const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 
 const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
                         13];
 
+/// A dynamic block's header costs more to read than its bytes cost to decode (its codes are built), so a stream of
+/// near-empty dynamic blocks decodes several times slower per input byte than real data. Encoders put hundreds or
+/// thousands of symbols in one (zlib: 16K, but for the last one or a flush): allowed are DYNAMIC_FREE, then one per
+/// DYNAMIC_BYTES of output, so their cost is bounded by the output's (which `limit` bounds). Fixed and stored blocks
+/// cost less than real data does: not counted.
+const DYNAMIC_FREE: u64 = 64;
+const DYNAMIC_BYTES: u64 = 128;
+
 enum State {
     Header,
     Stored(u32),
-    Codes(Box<(Huffman, Huffman)>),
+    Codes(std::sync::Arc<(Huffman, Huffman)>),
     Done,
 }
 
@@ -125,6 +137,7 @@ pub struct Inflater<R: Read> {
     limit: u64,
     last: bool,
     state: State,
+    dynamics: u64, // dynamic blocks begun (DYNAMIC_FREE + 1 per DYNAMIC_BYTES of output at most)
 }
 
 impl<R: Read> Inflater<R> {
@@ -132,10 +145,19 @@ impl<R: Read> Inflater<R> {
         Self::from_bits(BitReader::new(input), limit)
     }
     pub fn from_bits(input: BitReader<R>, limit: u64) -> Self {
-        Inflater { input, window: vec![0; WSIZE], total: 0, limit, last: false, state: State::Header }
+        Inflater { input, window: vec![0; WSIZE], total: 0, limit, last: false, state: State::Header, dynamics: 0 }
     }
     pub fn total(&self) -> u64 {
         self.total
+    }
+    /// Start a new deflate stream on the same input (a gzip file's next member): nothing of the last one is
+    /// reachable (`total` is 0 again, so a distance into it is too far back).
+    pub fn restart(&mut self, limit: u64) {
+        self.total = 0;
+        self.limit = limit;
+        self.last = false;
+        self.dynamics = 0;
+        self.state = State::Header;
     }
     pub fn done(&self) -> bool {
         matches!(self.state, State::Done)
@@ -167,15 +189,21 @@ impl<R: Read> Inflater<R> {
         Err("invalid Huffman code".into())
     }
 
-    fn fixed() -> Box<(Huffman, Huffman)> {
-        let mut l = [0u8; 288];
-        for (i, x) in l.iter_mut().enumerate() {
-            *x = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 };
-        }
-        Box::new((Huffman::new(&l).unwrap(), Huffman::new(&[5u8; 30]).unwrap()))
+    /// The fixed codes (built once: an empty fixed block is 10 bits, so rebuilding them per block made a stream of
+    /// empty blocks cost about a second per megabyte).
+    fn fixed() -> std::sync::Arc<(Huffman, Huffman)> {
+        use std::sync::{Arc, OnceLock};
+        static F: OnceLock<Arc<(Huffman, Huffman)>> = OnceLock::new();
+        F.get_or_init(|| {
+            let mut l = [0u8; 288];
+            for (i, x) in l.iter_mut().enumerate() {
+                *x = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 };
+            }
+            Arc::new((Huffman::new(&l).unwrap(), Huffman::new(&[5u8; 30]).unwrap()))
+        }).clone()
     }
 
-    fn dynamic(&mut self) -> Result<Box<(Huffman, Huffman)>, String> {
+    fn dynamic(&mut self) -> Result<std::sync::Arc<(Huffman, Huffman)>, String> {
         const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
         let nlen = self.input.bits(5)? as usize + 257;
         let ndist = self.input.bits(5)? as usize + 1;
@@ -228,7 +256,7 @@ impl<R: Read> Inflater<R> {
         if !d.allowed() {
             return Err("incomplete distance code".into());
         }
-        Ok(Box::new((l, d)))
+        Ok(std::sync::Arc::new((l, d)))
     }
 
     /// Up to about `want` more bytes (a little more: a back-reference is copied whole), or None at the end.
@@ -256,7 +284,13 @@ impl<R: Read> Inflater<R> {
                             self.state = State::Stored(len as u32);
                         }
                         1 => self.state = State::Codes(Self::fixed()),
-                        2 => self.state = State::Codes(self.dynamic()?),
+                        2 => {
+                            self.dynamics += 1;
+                            if self.dynamics > DYNAMIC_FREE + self.total / DYNAMIC_BYTES {
+                                return Err("too many compressed blocks for what they hold".into());
+                            }
+                            self.state = State::Codes(self.dynamic()?)
+                        }
                         _ => return Err("invalid block type".into()),
                     }
                 }
@@ -346,71 +380,97 @@ impl Crc32 {
 
 /// A gzip member's decompressed bytes as a stream (one member: concatenated members are refused at the end), with
 /// its CRC and length checked at the end.
+/// A gzip file: one or more members (`cat a.gz b.gz` is a gzip file, as gzip reads it), each CRC- and
+/// length-checked. After the last, only zero bytes (padding) may follow: anything else is refused, never ignored
+/// (what this reads must be what gzip -d gives). `limit` is for all members together.
 pub struct Gunzip<R: Read> {
     inf: Inflater<R>,
     crc: Crc32,
-    checked: bool,
+    limit: u64,
+    before: u64, // bytes the earlier members gave
+    ended: bool,
+}
+
+/// A gzip member header, its first byte already read.
+fn gz_header<R: Read>(bits: &mut BitReader<R>, first: u8) -> Result<(), String> {
+    let mut h = [first; 10];
+    for b in h[1..].iter_mut() {
+        *b = bits.byte()?;
+    }
+    if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 {
+        return Err("not gzip data".into());
+    }
+    let flags = h[3];
+    if flags & 0xe0 != 0 {
+        return Err("reserved gzip flags set".into());
+    }
+    if flags & 4 != 0 {
+        let n = bits.byte()? as usize | (bits.byte()? as usize) << 8;
+        for _ in 0..n {
+            bits.byte()?;
+        }
+    }
+    for flag in [8u8, 16u8] {
+        if flags & flag != 0 {
+            let mut n = 0;
+            while bits.byte()? != 0 {
+                n += 1;
+                if n > 65536 {
+                    return Err("gzip header name or comment too long".into());
+                }
+            }
+        }
+    }
+    if flags & 2 != 0 {
+        bits.byte()?;
+        bits.byte()?;
+    }
+    Ok(())
 }
 
 impl<R: Read> Gunzip<R> {
     pub fn new(input: R, limit: u64) -> Result<Self, String> {
         let mut bits = BitReader::new(input);
-        let mut h = [0u8; 10];
-        for b in h.iter_mut() {
-            *b = bits.byte()?;
-        }
-        if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 {
-            return Err("not gzip data".into());
-        }
-        let flags = h[3];
-        if flags & 0xe0 != 0 {
-            return Err("reserved gzip flags set".into());
-        }
-        if flags & 4 != 0 {
-            let n = bits.byte()? as usize | (bits.byte()? as usize) << 8;
-            for _ in 0..n {
-                bits.byte()?;
-            }
-        }
-        for flag in [8u8, 16u8] {
-            if flags & flag != 0 {
-                let mut n = 0;
-                while bits.byte()? != 0 {
-                    n += 1;
-                    if n > 65536 {
-                        return Err("gzip header name or comment too long".into());
-                    }
-                }
-            }
-        }
-        if flags & 2 != 0 {
-            bits.byte()?;
-            bits.byte()?;
-        }
-        Ok(Gunzip { inf: Inflater::from_bits(bits, limit), crc: Crc32::new(), checked: false })
+        let first = bits.byte()?;
+        gz_header(&mut bits, first)?;
+        Ok(Gunzip { inf: Inflater::from_bits(bits, limit), crc: Crc32::new(), limit, before: 0, ended: false })
     }
 
     pub fn chunk(&mut self, want: usize) -> Result<Option<Vec<u8>>, String> {
-        match self.inf.chunk(want)? {
-            Some(c) => {
-                self.crc.update(&c);
-                Ok(Some(c))
+        loop {
+            if self.ended {
+                return Ok(None);
             }
-            None => {
-                if !self.checked {
-                    self.checked = true;
-                    let mut t = [0u8; 8];
-                    for b in t.iter_mut() {
-                        *b = self.inf.input.byte()?;
+            if let Some(c) = self.inf.chunk(want)? {
+                self.crc.update(&c);
+                return Ok(Some(c));
+            }
+            let mut t = [0u8; 8];
+            for b in t.iter_mut() {
+                *b = self.inf.input.byte()?;
+            }
+            if u32::from_le_bytes([t[0], t[1], t[2], t[3]]) != self.crc.value() {
+                return Err("gzip CRC mismatch: damaged data".into());
+            }
+            if u32::from_le_bytes([t[4], t[5], t[6], t[7]]) != self.inf.total() as u32 {
+                return Err("gzip length mismatch: damaged data".into());
+            }
+            self.before += self.inf.total();
+            match self.inf.input.try_byte()? {
+                None => self.ended = true,
+                Some(0) => {
+                    while let Some(b) = self.inf.input.try_byte()? {
+                        if b != 0 {
+                            return Err("data after the gzip data's zero padding".into());
+                        }
                     }
-                    if u32::from_le_bytes([t[0], t[1], t[2], t[3]]) != self.crc.value() {
-                        return Err("gzip CRC mismatch: damaged data".into());
-                    }
-                    if u32::from_le_bytes([t[4], t[5], t[6], t[7]]) != self.inf.total() as u32 {
-                        return Err("gzip length mismatch: damaged data".into());
-                    }
+                    self.ended = true;
                 }
-                Ok(None)
+                Some(b) => {
+                    gz_header(&mut self.inf.input, b).map_err(|e| format!("data after the gzip data ({e})"))?;
+                    self.inf.restart(self.limit.saturating_sub(self.before));
+                    self.crc = Crc32::new();
+                }
             }
         }
     }
@@ -487,5 +547,117 @@ mod tests {
         let mut c = Crc32::new();
         c.update(b"123456789");
         assert_eq!(c.value(), 0xcbf43926);
+    }
+
+    /// Bits written LSB first (deflate's order); a Huffman code is written MSB first.
+    struct Bits(Vec<u8>, u32);
+    impl Bits {
+        fn put(&mut self, v: u32, n: u32) {
+            for k in 0..n {
+                if self.1 % 8 == 0 {
+                    self.0.push(0);
+                }
+                let last = self.0.len() - 1;
+                self.0[last] |= (((v >> k) & 1) as u8) << (self.1 % 8);
+                self.1 += 1;
+            }
+        }
+        fn code(&mut self, c: u32, n: u32) {
+            for k in (0..n).rev() {
+                self.put((c >> k) & 1, 1);
+            }
+        }
+        /// An empty dynamic block: code-length code {18: 1, 0: 2, 1: 2}; literal 0 and end-of-block of length 1.
+        fn empty_dynamic(&mut self) {
+            const ORDER: [usize; 18] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+            self.put(0, 1);
+            self.put(2, 2);
+            self.put(0, 5);
+            self.put(0, 5);
+            self.put(14, 4);
+            for o in ORDER {
+                self.put(match o { 18 => 1, 0 | 1 => 2, _ => 0 }, 3);
+            }
+            self.code(3, 2); // literal 0: length 1
+            self.code(0, 1);
+            self.put(138 - 11, 7); // 138 zeros
+            self.code(0, 1);
+            self.put(117 - 11, 7); // 117 zeros
+            self.code(3, 2); // end-of-block: length 1
+            self.code(2, 2); // the one distance: no code
+            self.code(1, 1); // end-of-block
+        }
+        /// The last block: fixed, "x", end-of-block.
+        fn last_x(&mut self) -> Vec<u8> {
+            self.put(1, 1);
+            self.put(1, 2);
+            self.code(0x30 + b'x' as u32, 8);
+            self.code(0, 7);
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn near_empty_dynamic_blocks_are_bounded_by_the_output() {
+        let mut b = Bits(vec![], 0);
+        for _ in 0..DYNAMIC_FREE {
+            b.empty_dynamic();
+        }
+        assert_eq!(inflate_all(&b.last_x(), 100).unwrap(), b"x"); // a few are fine (flushes)
+        let mut b = Bits(vec![], 0);
+        for _ in 0..10_000 {
+            b.empty_dynamic();
+        }
+        let t = std::time::Instant::now();
+        let e = inflate_all(&b.last_x(), 1 << 20).unwrap_err();
+        assert!(e.contains("too many compressed blocks"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_millis(100));
+        // empty fixed blocks cost little (their codes are built once): not counted
+        let mut b = Bits(vec![], 0);
+        for _ in 0..100_000 {
+            b.put(0, 1);
+            b.put(1, 2);
+            b.code(0, 7);
+        }
+        assert_eq!(inflate_all(&b.last_x(), 100).unwrap(), b"x");
+    }
+
+    /// A gzip member of `data` in one stored block.
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut g = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+        g.extend((data.len() as u16).to_le_bytes());
+        g.extend((!(data.len() as u16)).to_le_bytes());
+        g.extend(data);
+        let mut c = Crc32::new();
+        c.update(data);
+        g.extend(c.value().to_le_bytes());
+        g.extend((data.len() as u32).to_le_bytes());
+        g
+    }
+
+    fn gunzip(data: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+        let mut g = Gunzip::new(data, limit)?;
+        let mut out = vec![];
+        while let Some(c) = g.chunk(1000)? {
+            out.extend(c);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn gzip_members_padding_and_trailing_data() {
+        assert_eq!(gunzip(&gz(b"one"), 100).unwrap(), b"one");
+        let two = [gz(b"one"), gz(b"two")].concat();
+        assert_eq!(gunzip(&two, 100).unwrap(), b"onetwo"); // as gzip -d gives
+        assert!(gunzip(&two, 5).unwrap_err().contains("more than 2 bytes")); // the limit is for all of them
+        assert_eq!(gunzip(&[gz(b"one"), vec![0; 512]].concat(), 100).unwrap(), b"one");
+        for tail in [&b"junk"[..], &b"\x1f\x8b"[..], &b"\0\0x"[..]] {
+            let e = gunzip(&[gz(b"one"), tail.to_vec()].concat(), 100).unwrap_err();
+            assert!(e.contains("after the gzip data"), "{e}");
+        }
+        let mut bad = two.clone();
+        let n = bad.len();
+        bad[n - 5] ^= 1; // the second member's CRC
+        assert!(gunzip(&bad, 100).unwrap_err().contains("CRC"));
     }
 }

@@ -26,7 +26,7 @@ mod url;
 mod util;
 
 use fetch::{Config, Method, Response};
-use lisse_provider::{Ctx, Effect, EffectError, Item, Json, Out, Provider, Sink};
+use lisse_provider::{Authority, Ctx, Effect, EffectError, Item, Json, Out, Provider, Ref, Sink};
 use std::io::Read;
 use std::rc::Rc;
 use std::time::Duration;
@@ -55,17 +55,21 @@ fn cancelled() -> EffectError {
 /// The addresses of u's host the policy allows connecting to, in the lookup's order (the lookup is done here,
 /// after the policy allowed the URL, never in the canonicalizer; on a thread, so a cancel is seen while it waits).
 /// None allowed: denied, and nothing was sent.
-fn authorized_addresses(ctx: &mut Ctx, action: &str, u: &url::Url) -> Result<Vec<std::net::SocketAddr>, EffectError> {
+fn authorized_addresses(ctx: &mut Ctx, action: &str, u: &url::Url, via: &[Ref])
+                        -> Result<Vec<std::net::SocketAddr>, EffectError> {
     let mut refused = vec![];
     let mut ok = vec![];
     let (host, port) = (u.host.clone(), u.port);
     let found = fetch::unless_cancelled(&ctx.cancel_token(), move || net::resolve(&host, port)).ok_or_else(cancelled)?;
     for a in found.map_err(fail)? {
-        let t = net::addr_text(net::class_connect(a.ip()), a);
-        if ctx.allows(action, "Address", &t) {
+        // every class it is checked as must be allowed (its own, and loopback for this machine's addresses)
+        let ts: Vec<String> = net::classes_connect(a.ip()).into_iter().map(|c| net::addr_text(c, a)).collect();
+        let ids: Vec<Json> = ts.iter().map(|t| Json::str(t)).collect();
+        let yes = ctx.allows_each_ref(action, "Address", &ids, via, &Authority::Caller);
+        if yes.len() == ts.len() && yes.iter().all(|y| *y) {
             ok.push(a);
         } else {
-            refused.push(t);
+            refused.push(ts.join("+"));
         }
     }
     if ok.is_empty() {
@@ -79,9 +83,10 @@ fn authorized_addresses(ctx: &mut Ctx, action: &str, u: &url::Url) -> Result<Vec
 }
 
 /// One exchange, trying the allowed addresses in turn while they can't be connected to.
-fn exchange(cfg: &Config, ctx: &mut Ctx, action: &str, u: &url::Url, method: &Method) -> Result<Response, EffectError> {
+fn exchange(cfg: &Config, ctx: &mut Ctx, action: &str, u: &url::Url, method: &Method, via: &[Ref])
+            -> Result<Response, EffectError> {
     let mut last = String::new();
-    for addr in authorized_addresses(ctx, action, u)? {
+    for addr in authorized_addresses(ctx, action, u, via)? {
         eprintln!("connect {addr} {}", u.text());
         match fetch::exchange(cfg, u, addr, method, &ctx.cancel_token()) {
             Ok(r) => return Ok(r),
@@ -96,17 +101,22 @@ fn exchange(cfg: &Config, ctx: &mut Ctx, action: &str, u: &url::Url, method: &Me
 /// GET or HEAD `of`, following redirects, every hop's URL and address authorized first. A 2xx answer, or a fault.
 fn open(cfg: &Config, ctx: &mut Ctx, action: &str, of: &Json, method: Method) -> Result<Opened, EffectError> {
     let mut u = url::canon(of.ref_id()?).map_err(|e| EffectError::new("arg", &e))?;
+    // the URLs that led to this hop: a redirect's target, and the addresses it is reached at, are a secondary
+    // access through them (`via`), so a policy can tell a URL the program named from one a server chose
+    let mut via: Vec<Ref> = vec![];
     for hop in 0..=MAX_REDIRECTS {
-        if hop > 0 && !ctx.allows(action, "Url", &u.text()) {
+        if hop > 0 && !ctx.allows_ref(action, &Ref::str("Url", &u.text()), &via, &Authority::Caller) {
             return Err(EffectError::new("denied", &format!("the redirect to {} is refused by the policy", u.text())));
         }
-        let resp = exchange(cfg, ctx, action, &u, &method)?;
+        let resp = exchange(cfg, ctx, action, &u, &method, &via)?;
         if REDIRECT.contains(&resp.status) {
             if let Some(loc) = resp.header("location") {
                 if hop == MAX_REDIRECTS {
                     return Err(fail(format!("over {MAX_REDIRECTS} redirects")));
                 }
-                u = url::join(&u, loc).map_err(|e| fail(format!("a redirect to an invalid URL ({e})")))?;
+                let next = url::join(&u, loc).map_err(|e| fail(format!("a redirect to an invalid URL ({e})")))?;
+                via.push(Ref::str("Url", &u.text()));
+                u = next;
                 continue;
             }
         }
@@ -175,7 +185,8 @@ impl Sink for Put {
         match status {
             200..=299 => Ok(()),
             300..=399 => {
-                let loc = headers.iter().find(|(n, _)| n == "location").map(|(_, v)| v.as_str()).unwrap_or("?");
+                let loc = headers.iter().find(|(n, _)| n == "location").map(|(_, v)| fetch::printable(v, 200))
+                    .unwrap_or_else(|| "?".into());
                 Err(fail(format!("{}: {status} {reason}: the server redirects to {loc}; not followed (the body was \
                                   streamed, it can't be sent again)", self.url)))
             }
@@ -333,7 +344,7 @@ fn main() {
                   dropped before the body's end."),
         move |ctx, args| {
             let u = url::canon(args.get("of")?.ref_id()?).map_err(|e| EffectError::new("arg", &e))?;
-            let addr = authorized_addresses(ctx, "content.write", &u)?[0];
+            let addr = authorized_addresses(ctx, "content.write", &u, &[])?[0];
             eprintln!("connect {addr} {}", u.text());
             let up = fetch::Upload::start(&c, &u, addr, &ctx.cancel_token()).map_err(fail)?;
             Ok(Out::Writer(Box::new(Put { up, url: u.text() })))

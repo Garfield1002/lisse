@@ -9,6 +9,7 @@ names, bombs, damaged data).
 """
 
 import functools
+import gzip
 import io
 import os
 import shutil
@@ -157,6 +158,28 @@ def bomb(d):
         tgz = f.read()
     with open(os.path.join(d, "cut.tar.gz"), "wb") as f:
         f.write(tgz[:len(tgz) // 2])
+    # 6. overlapping through the local header: the directory's spans are disjoint, but a's local extra length moves
+    # a's data onto b's (what an open reads)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a", b"A" * 64)
+        z.writestr("b", b"B" * 64)
+    data6 = bytearray(buf.getvalue())
+    _, _, _, recs = cd_records(bytes(data6))
+    b_lho = struct.unpack_from("<I", recs[1][1], 42)[0]
+    struct.pack_into("<H", data6, 28, b_lho)                                 # a's local extra length
+    struct.pack_into("<I", data6, recs[0][0] + 16, struct.unpack_from("<I", recs[1][1], 16)[0])   # b's CRC
+    with open(os.path.join(d, "overlap-local.zip"), "wb") as f:
+        f.write(data6)
+    # 7. gzip: two members (as `cat a.gz b.gz` makes: one gzip file), zero padding, and trailing bytes
+    with open(os.path.join(d, "t.tar"), "rb") as f:
+        tar = f.read()
+    k = len(tar) // 3
+    for name, data in (("two.tar.gz", gzip.compress(tar[:k]) + gzip.compress(tar[k:])),
+                       ("padded.tar.gz", gzip.compress(tar) + b"\0" * 1000),
+                       ("junk.tar.gz", gzip.compress(tar) + b"junk")):
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(data)
 
 
 # ------------------------------------------------------------------------------------------------------ tests
@@ -493,6 +516,19 @@ class Policies(Base):
         self.assertIn("open docs/readme.txt", log)
         self.assertNotIn("notes/todo", log)
 
+    def test_a_hard_link_is_a_read_of_what_it_names(self):
+        # docs/ is refused; `hard` (outside it) is a hard link to docs/readme.txt: refused through the link too
+        self.ctx = self.rt.create_context("alice", (
+            'r => if any(r.resources, x => x.type == "Member" && starts_with(x.ref.path, "docs")) '
+            'then auth.deny else auth.allow'))
+        self.assertEqual(self.fault(f'cu.cat({self.m("t.tar", "docs/readme.txt")})').code, "denied")
+        f = self.fault(f'cu.cat({self.m("t.tar", "hard")})')
+        self.assertEqual(f.code, "denied")
+        self.assertIn("hard link", f.message)
+        self.assertNotIn("open hard", self.stderr())
+        bob = self.rt.create_context("bob", "auth.allow_all")
+        self.assertIn("hello", self.go(f'cu.cat({self.m("t.tar", "hard")})', ctx=bob))
+
     def test_read_only(self):
         self.ctx = self.rt.create_context("bob", READ_ONLY)
         self.assertIn("hello", self.go(f'cu.cat({self.m("t.zip", "docs/readme.txt")})'))
@@ -525,6 +561,16 @@ class Hostile(Base):
     def test_overlapping_entries_refuse_the_archive(self):
         f = self.fault(f'cu.ls({self.A("overlap.zip")})')
         self.assertIn("share data", f.message)
+
+    def test_overlap_is_found_where_the_data_really_is(self):
+        f = self.fault(f'cu.ls({self.A("overlap-local.zip")})')
+        self.assertIn("share data", f.message)
+
+    def test_gzip_members_and_what_follows_them(self):
+        for a in ("two.tar.gz", "padded.tar.gz"):
+            with self.subTest(a):
+                self.assertEqual(self.go(f'cu.cat({self.m(a, "docs/notes/todo.txt")})'), "alpha\nbeta needle\ngamma\n")
+        self.assertIn("after the gzip data", self.fault(f'cu.ls({self.A("junk.tar.gz")})').message)
 
     def test_damaged_data_is_a_read_fault_not_a_short_file(self):
         f = self.fault(f'cu.cat({self.m("crc.zip", "data.txt")})')

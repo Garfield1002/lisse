@@ -191,7 +191,7 @@ class Regex(unittest.TestCase):
 
     def test_syntax(self):
         for p in ("a(b", "a)b", "*a", "a**", "a{2", "a{3,1}", "a{1001}", "[a", "[z-a]", r"[\d-z]", "\\", r"\q",
-                  r"\1", "(?=a)", "^*", "(?:a{1000}){1000}"):
+                  r"\1", "(?=a)", "^*", "(?:a{1000}){1000}", "(?:(?:a?){1000}){12}b"):
             self.assertRaises(RegexError, compile_regex, p)
         self.assertEqual(run('intrinsic.require("regex.valid")("a{2,1}")').value, "bad repetition at 1")
         self.assertEqual(fault(run, 'intrinsic.require("regex.find")("(", "", 0)').code, "arg")

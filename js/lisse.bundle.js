@@ -7771,6 +7771,7 @@
 
   const MAX_REPEAT = 1000;
   const MAX_PROGRAM = 50000;
+  const MAX_STATE = 1 << 23;   // instructions x slots: what one step of the machine may hold
   const MAX_NEST = 100;
   const MAX_CP = 0x10FFFF;
 
@@ -8043,6 +8044,7 @@
       c.node(tree);
       c.emit(["save", 1]);
       c.emit(["match"]);
+      if (c.prog.length * c.slots > MAX_STATE) throw new RegexError("pattern too large");
       this.prog = c.prog;
       this.encl = c.encl;
       this.groups = p.groups;

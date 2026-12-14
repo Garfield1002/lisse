@@ -600,10 +600,13 @@ fn zip_index(src: &mut dyn Src, len: u64) -> Result<Index, String> {
         } else {
             None
         };
+        // where its data really is: after its *local* header, whose name and extra lengths are the ones `open` uses
+        // (they may differ from the directory's: a long local extra field would move the data into another entry's)
+        let data_end = if is_dir { lho + 30 + nl as u64 + csize } else { lho + local_skip(src, lho)? + csize };
         if !is_dir {
-            spans.push((lho, lho + 30 + nl as u64 + csize, shown_name.clone()));
+            spans.push((lho, data_end, shown_name.clone()));
         }
-        if lho + 30 + nl as u64 + csize > cd_off + shift {
+        if data_end > cd_off + shift {
             return Err(format!("a damaged zip: {shown_name}'s data runs into the directory"));
         }
         let data = if is_dir { Data::None } else { Data::Zip { lho, csize, usize, method, crc } };
@@ -620,6 +623,16 @@ fn zip_index(src: &mut dyn Src, len: u64) -> Result<Index, String> {
 }
 
 // ------------------------------------------------------------------------------------------------- open bytes
+
+/// The bytes from a zip local header (at `lho`) to its data: 30 and its own name and extra lengths.
+fn local_skip(src: &mut dyn Src, lho: u64) -> Result<u64, String> {
+    let mut h = [0u8; 30];
+    src.seek(SeekFrom::Start(lho)).map_err(|e| e.to_string())?;
+    if read_full(src, &mut h).map_err(|e| e.to_string())? < 30 || &h[..4] != b"PK\x03\x04" {
+        return Err("a damaged zip (no local header)".into());
+    }
+    Ok(30 + u16le(&h, 26) as u64 + u16le(&h, 28) as u64)
+}
 
 /// A member's bytes, a chunk at a time. `next()` gives Ok(None) at the end; a failure (damaged data, a size lie)
 /// is an Err.
@@ -699,12 +712,7 @@ pub fn open<S: Src>(idx: &Index, node: &Node, mut src: S) -> Result<Opened<S>, S
             Ok(Opened::Gz { g, left: *size })
         }
         (Data::Zip { lho, csize, usize, method, crc }, _) => {
-            let mut h = [0u8; 30];
-            src.seek(SeekFrom::Start(*lho)).map_err(|e| e.to_string())?;
-            if read_full(&mut src, &mut h).map_err(|e| e.to_string())? < 30 || &h[..4] != b"PK\x03\x04" {
-                return Err("a damaged zip (no local header)".into());
-            }
-            let skip = 30 + u16le(&h, 26) as u64 + u16le(&h, 28) as u64;
+            let skip = local_skip(&mut src, *lho)?;
             src.seek(SeekFrom::Start(*lho + skip)).map_err(|e| e.to_string())?;
             let body = src.take(*csize);
             if *method == 0 {

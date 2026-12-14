@@ -3,7 +3,8 @@
 //! may not do (spec/extension.md §5). So the provider authorizes the address it is about to connect to, after the
 //! lookup and before the connection, with a callback (`ctx.allows`), and connects to exactly that address (pinned).
 //! When connecting, any address of this machine itself (whatever its class alone: public, private, CGNAT, ULA,
-//! link-local, IPv4-mapped) is classed loopback: it reaches the same local services 127.0.0.1 does.
+//! link-local, IPv4-mapped) is also checked as loopback: it reaches the same local services 127.0.0.1 does. Both
+//! checks must allow it (`classes_connect`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs};
 
@@ -82,15 +83,18 @@ pub fn is_own(ip: IpAddr) -> bool {
     TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
-/// The class used when connecting: any address of this machine itself is loopback, whatever its class alone says
-/// (a public address, but also a private 10.x/192.168.x, a CGNAT 100.64.x, a unique-local fd00::/8, a link-local,
-/// or the IPv4-mapped form of one): connecting to it reaches services listening on this machine only, which is
-/// what a policy refusing "loopback" means to refuse.
-pub fn class_connect(ip: IpAddr) -> &'static str {
+/// The classes an address is checked as when connecting: its own class, and also loopback for any address of this
+/// machine itself (a public address, but also a private 10.x/192.168.x, a CGNAT 100.64.x, a unique-local fd00::/8, a
+/// link-local, or the IPv4-mapped form of one): connecting to it reaches services listening on this machine only,
+/// which is what a policy refusing "loopback" means to refuse. Both must be allowed, so the own-address test only
+/// ever adds a check: where it is wrong (with `net.ipv4.ip_nonlocal_bind=1` or `ip_freebind` every address can be
+/// bound, so every address looks like this machine's) a policy that allows loopback alone still refuses
+/// 169.254.169.254 as linklocal; a policy that refuses loopback then refuses everything, which fails closed.
+pub fn classes_connect(ip: IpAddr) -> Vec<&'static str> {
     match class_of(ip) {
-        "loopback" => "loopback",
-        _ if is_own(ip) => "loopback",
-        c => c,
+        "loopback" => vec!["loopback"],
+        c if is_own(ip) => vec![c, "loopback"],
+        c => vec![c],
     }
 }
 

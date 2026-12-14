@@ -108,7 +108,15 @@ pub fn exchange(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method, canc
 
 // ------------------------------------------------------------------------------------------- http:// (std only)
 
+/// A server's text quoted in a message or a value: control characters (a terminal's escape sequences, line breaks
+/// that would forge a log line) shown as `?`, at most `max` bytes.
+pub fn printable(s: &str, max: usize) -> String {
+    clip(s, max).chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// At most `max` bytes of `s`, cut on a character boundary (for untrusted text quoted in a message).
+const REASON_MAX: usize = 120; // bytes of a status line's reason phrase kept
+
 pub fn clip(s: &str, max: usize) -> &str {
     let mut i = s.len().min(max);
     while !s.is_char_boundary(i) {
@@ -274,7 +282,7 @@ fn status_line(l: &str) -> Result<(u16, String), String> {
     if code.len() != 3 || !code.bytes().all(|c| c.is_ascii_digit()) {
         return Err("a malformed status code".into());
     }
-    Ok((code.parse().unwrap(), it.next().unwrap_or("").to_string()))
+    Ok((code.parse().unwrap(), printable(it.next().unwrap_or(""), REASON_MAX)))
 }
 
 /// The body as its framing says: chunked, Content-Length, or until the connection closes. Anything ambiguous
@@ -407,7 +415,8 @@ impl<R: BufRead> Read for Chunked<R> {
 
 /// curl's own behaviour switched off: no config file (-q, first), no redirects (each hop is authorized here), no
 /// proxy (the environment is cleared too), no globbing, the path as given (it's already canonical), no other
-/// protocol, the address pinned (--resolve: the connection goes to the address that was authorized).
+/// protocol, the address pinned (--resolve: the connection goes to the address that was authorized), no decoding of
+/// the body's transfer coding (HTTP/1.1, --raw: the body is framed here, as over http://).
 fn curl_command(cfg: &Config, url: &Url, addr: SocketAddr) -> Command {
     let host = match &url.host {
         crate::url::Host::Name(n) => n.clone(),
@@ -423,6 +432,9 @@ fn curl_command(cfg: &Config, url: &Url, addr: SocketAddr) -> Command {
     let mut cmd = Command::new(&cfg.curl);
     cmd.arg("-q")
         .args(["--silent", "--show-error", "--include", "--globoff", "--path-as-is", "--max-redirs", "0"])
+        // the body as the server framed it, read as http:// reads it (`framed`): with --include, curl would write a
+        // chunked answer's trailers into its output after the body, and would accept an ambiguous framing
+        .args(["--http1.1", "--raw"])
         .args(["--proto", "=https", "--noproxy", "*", "--connect-timeout", &secs])
         .args(["--speed-limit", "1", "--speed-time", &secs, "--max-time", &max])
         .args(["--resolve", &format!("{host}:{}:{ip}", url.port)])
@@ -540,7 +552,20 @@ fn curl(cfg: &Config, url: &Url, addr: SocketAddr, method: &Method, cancel: &Can
             return Err(finish(&mut child, Some(err)).err().filter(|_| ended_by_curl).unwrap_or(e));
         }
     };
-    Ok(Response { status, reason, headers, body: Box::new(CurlBody { r, child: Some(child), err: Some(err) }) })
+    let no_body = matches!(method, Method::Head) || status == 204 || status == 304;
+    let body: Box<dyn Read> = if no_body {
+        Box::new(io::empty())
+    } else {
+        match framed(r, &headers) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = finish(&mut child, None);
+                return Err(e);
+            }
+        }
+    };
+    Ok(Response { status, reason, headers, body: Box::new(CurlBody { r: body, child: Some(child), err: Some(err) }) })
 }
 
 /// curl's exit: Ok, or its own message (stderr) when it failed.
@@ -558,7 +583,7 @@ fn finish(child: &mut Child, err: Option<JoinHandle<String>>) -> Result<(), Stri
 }
 
 struct CurlBody {
-    r: BufReader<Pumped>,
+    r: Box<dyn Read>, // curl's output after the head, framed
     child: Option<Child>,
     err: Option<JoinHandle<String>>,
 }
