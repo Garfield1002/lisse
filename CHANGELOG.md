@@ -1,6 +1,8 @@
 # Changelog
 
-## v0.1.0 — the experimental baseline (unreleased)
+## v0.1.0 — the experimental baseline (2026-12-16)
+
+Tag `v0.1.0`, commit `eef4961b3a868d8d2b78d231987228c398ef07a3`.
 
 The first tagged release: a reproducible snapshot of Lisse that shows portable programs, policy enforcement and
 provider composition, to measure [v0.2](plan/v0.2.md) against. **Everything is experimental**: v0.2 may change
@@ -44,4 +46,6 @@ cached; programs aren't transactions (a later refusal leaves earlier writes done
 
 ### Verification
 
-Test results, tool versions and the benchmark baseline for this release: [plan/v0.1-verification.md](plan/v0.1-verification.md).
+All suites pass from a clean checkout of the tagged commit: 731 core tests, 1050 conformance cases in JavaScript,
+33 Rust SDK and 31 coreutils Rust tests, 313 coreutils integration, 314 Files and 69 Chats tests. Details, tool
+versions and the benchmark baseline: [plan/v0.1-verification.md](plan/v0.1-verification.md).
