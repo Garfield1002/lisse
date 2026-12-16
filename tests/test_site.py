@@ -93,7 +93,8 @@ console.log(JSON.stringify(out));
     def test_the_repl_runs_its_examples(self):
         """repl.html's script, in Node with a tiny fake DOM, the tour's demo loaded: every example button gives a
         value, except the one that shows a refusal (the fault denied)."""
-        page = open(os.path.join(site.OUT, "repl.html"), encoding="utf-8").read()
+        with open(os.path.join(site.OUT, "repl.html"), encoding="utf-8") as f:
+            page = f.read()
         script = re.findall(r"<script>(.*?)</script>", page, re.S)[-1]
         harness = """
 const vm = require("vm"), fs = require("fs");

@@ -27,6 +27,7 @@ endpoint, a client, and a plugin that joins later.</p>
 <span class="k">python3</span> examples/notes/client.py                 <span class="c"># ... and a client</span></code></pre>
 <h2 id="1-the-app-operations-not-endpoints">1. The app: operations, not endpoints</h2>
 <p>The notes app is a provider. Each operation has Lisse types for its input and output, and says what it does to which resource, so a policy can decide on it. <code>search</code> and <code>find</code> are <em>domain</em> operations: they only look at notes the caller may read.</p>
+<p>This app's <code>search</code> returns records, <code>{ref, title}</code>, so a client can show results without reading each note; a program tags <code>h.ref</code>. (The <a href="tour.html">tour's</a> smaller demo app returns bare references, so its programs tag <code>h</code>.)</p>
 <pre class="code python"><code><span class="k">def</span> provider(notes, log):
     <span class="s">&quot;&quot;</span><span class="s">&quot;log gets one line per handler call: what the app was actually asked to do.&quot;</span><span class="s">&quot;&quot;</span>
     p = lisse.<span class="y">Provider</span>(<span class="s">&quot;org.example.notes&quot;</span>, namespace=<span class="s">&quot;notes&quot;</span>)
@@ -117,19 +118,18 @@ endpoint, a client, and a plugin that joins later.</p>
             body = self.read_body(int(size))
             <span class="k">if</span> body <span class="k">is</span> <span class="k">None</span>:
                 <span class="k">return</span> self.reply(<span class="n">408</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;too slow&quot;</span>})
-            <span class="k">with</span> <span class="y">RUN</span>:
-                <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = time.monotonic() + <span class="n">5</span>
-                <span class="k">try</span>:
-                    m = rt.evaluate_program(json.loads(body))     <span class="c"># pure: performs nothing yet</span>
-                    log(f<span class="s">&quot;{ctx.principal} runs a computation that starts with {rt.inspect(m)[&#x27;known&#x27;]}&quot;</span>)
-                    self.reply(<span class="n">200</span>, {<span class="s">&quot;result&quot;</span>: rt.encode(rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>))})
-                <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:      <span class="c"># a provider&#x27;s own failure text stays on the server</span>
-                    message = <span class="s">&quot;the operation failed&quot;</span> <span class="k">if</span> f.code <span class="k">in</span> (<span class="s">&quot;failed&quot;</span>, <span class="s">&quot;internal&quot;</span>) <span class="k">else</span> f.message
-                    self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: message}})
-                <span class="k">except</span> <span class="y">ValueError</span>:
-                    self.reply(<span class="n">400</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;not JSON&quot;</span>})
-                <span class="k">finally</span>:
-                    <span class="y">LIMIT</span>[<span class="s">&quot;deadline&quot;</span>] = float(<span class="s">&quot;inf&quot;</span>)
+            <span class="y">LIMIT</span>.deadline = time.monotonic() + <span class="n">5</span>
+            <span class="k">try</span>:
+                m = rt.evaluate_program(json.loads(body))     <span class="c"># pure: performs nothing yet</span>
+                log(f<span class="s">&quot;{ctx.principal} runs a computation that starts with {rt.inspect(m)[&#x27;known&#x27;]}&quot;</span>)
+                self.reply(<span class="n">200</span>, {<span class="s">&quot;result&quot;</span>: rt.encode(rt.execute(m, context=ctx, max_effects=<span class="n">1000</span>))})
+            <span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:      <span class="c"># a provider&#x27;s own failure text stays on the server</span>
+                message = <span class="s">&quot;the operation failed&quot;</span> <span class="k">if</span> f.code <span class="k">in</span> (<span class="s">&quot;failed&quot;</span>, <span class="s">&quot;internal&quot;</span>) <span class="k">else</span> f.message
+                self.reply(<span class="n">200</span>, {<span class="s">&quot;fault&quot;</span>: {<span class="s">&quot;code&quot;</span>: f.code, <span class="s">&quot;message&quot;</span>: message}})
+            <span class="k">except</span> <span class="y">ValueError</span>:
+                self.reply(<span class="n">400</span>, {<span class="s">&quot;error&quot;</span>: <span class="s">&quot;not JSON&quot;</span>})
+            <span class="k">finally</span>:
+                <span class="y">LIMIT</span>.deadline = float(<span class="s">&quot;inf&quot;</span>)
 
         <span class="k">def</span> read_body(self, size):
             <span class="s">&quot;&quot;</span><span class="s">&quot;The body, or None if the client takes more than 10 s in all to send it.&quot;</span><span class="s">&quot;&quot;</span>
@@ -147,7 +147,10 @@ endpoint, a client, and a plugin that joins later.</p>
             self.send_header(<span class="s">&quot;Content-Type&quot;</span>, <span class="s">&quot;application/json&quot;</span>)
             self.send_header(<span class="s">&quot;Content-Length&quot;</span>, str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            <span class="k">try</span>:
+                self.wfile.write(data)
+            <span class="k">except</span> <span class="y">ConnectionError</span>:         <span class="c"># the client left before the answer: nothing to tell it</span>
+                <span class="k">pass</span>
 
         <span class="k">def</span> log_message(self, *args):
             <span class="k">pass</span>

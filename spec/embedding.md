@@ -62,6 +62,11 @@ reaches it is appended to `host.trace` as `{caller, cmd, args, ok, result}`: the
 handler (an output that then fails its contract is still `ok` there; an async result a sync `execute` refused is
 `not_awaited`).
 
+The clock (`time.now()`, spec/text.md §7) is the runtime's: `Runtime(host, clock=f)` (JavaScript: `new Runtime(host,
+{clock})`), `f()` giving seconds since 1970, default `time.time` (`Date.now() / 1000`); an attribute, `rt.clock`.
+Every reading is authorized: by `authorize`, with a call named `time.now`, arguments `{}` and the context (a MockHost
+grant `time.*` allows it; it isn't traced, reaching no handler), after any restriction around it.
+
 ## 3. Execution
 
 `execute(plan, context, max_effects)` interprets the plan's nodes (effects.md §4). The **context** is any object the
@@ -112,3 +117,68 @@ There is no fuel and termination isn't guaranteed (spec §3). The embedder's too
   checks the clock.
 * `max_effects` (per `execute`): more invocations than that is the fault `effects`, also uncatchable.
 * Memory, CPU and isolation are not Lisse's: run untrusted programs in a process the embedder can kill.
+
+### 5.1 Cooperative scheduling
+
+Lisse code has no way to yield, and needs none: an **asynchronous** execution (`execute_async`, and every task it
+spawns) is preempted at the evaluator's own check points. Each driver holds a time **slice** (`Runtime(...,
+slice=0.01)`, seconds; JavaScript: `new Runtime(host, {slice})`; an attribute, `rt.slice`, read when each execution
+or task starts). Once the slice is spent, the execution pauses at the next check point and lets the event loop run
+(Python: `await asyncio.sleep(0)`; JavaScript: a macrotask, `setImmediate` in Node, a `MessageChannel` message in a
+browser), then resumes where it stopped with a fresh slice. The check points:
+
+* every 1024 evaluation steps of a continuation (`map`, `flat_map`, a `check` node; the machine's state is an
+  explicit stack, so the paused run is kept whole, natives suspended inside it included: `map`, `sort_by`, `reduce`
+  and the other library loops yield to the machine at least every 256 rows, dictionaries.md §5);
+* every 1024 plan steps;
+* after each invocation, if the slice is spent: a long run of invocations that never make the execution wait (a
+  synchronous handler, a standard operation such as a stream's state, a coroutine/promise that settles at once)
+  yields too.
+
+Guarantees: other coroutines, tasks, timers and I/O run at least once every `slice` seconds of an execution's work,
+give or take one check interval (1024 steps) or one native step. Pausing changes no result, fault, effect or effect
+order: only when other work runs. A paused execution is also where cancellation takes effect: cancelling the
+coroutine (`asyncio.wait_for`, `task.cancel()`) or aborting the JavaScript `signal` now stops a computation stuck in
+pure work (before, it could only be stopped by `poll`), and `async.timeout`/`async.race` stop a spawned task that
+loops. Not preempted: pure evaluation outside a plan's continuations (`run`, `evaluate`, `call`, `inspect`, a module's
+loading, which are synchronous), Lisse code a native runs on the host's behalf (a contract check of an invocation's
+input, a policy, `effects` for an approval), the host-boundary copies of arguments and results, and a single native
+step (a `sort` without a key function, `bytes.find`, a regular expression): these are bounded by their input or by
+the embedder's `poll`. The synchronous `execute` never pauses, whatever the slice.
+
+Tuning: smaller slices give other work lower latency at the cost of more event-loop turns (each a few microseconds
+in Python, below the noise of a CPU-bound benchmark at the default 10 ms); `slice=0` pauses at every check point;
+`slice=None` (JavaScript `null`) turns pausing off, so an execution runs until it waits, as before. The slice is per
+driver, so N busy executions share the loop round-robin, each running at most about one slice at a time. Lisse runs
+on one thread: for parallelism, or to bound CPU, run executions in other processes (or workers).
+## 6. Threads (Python)
+
+A `Runtime` may be used from several threads at once: `run`, `evaluate`, `call`, `inspect`, `encode`, `decode`,
+`execute` (and `execute_async` on several event loops) on one runtime, concurrently, with `register`, `unregister`,
+`prefer`, `grant` and `revoke` (spec/extension.md §2.1) on yet another thread. Nothing is serialised but what must
+be; the model:
+
+* **Per call**: an evaluation's stack and environment, and an execution's state (its context, budget, tasks, live
+  handles, the providers it used) belong to that call. Evaluations and executions on different threads share no
+  mutable state but the following.
+* **Tables, swapped whole**: what a registration changes (the commands, operations, resource types and their names
+  (spec/extension.md §5.1), registry, environment, machine, modules, canonicalization caches, keyed by canonical
+  type names) is built aside under the runtime's administrative lock (one change at a time) and published as one
+  object. Every evaluation reads the tables once, at its start; every invocation reads them once, when it looks its
+  operation up. So a thread sees the runtime before a registration or after it, never half of it. A registration on one thread doesn't wait for executions on others (an
+  execution already running finds the new provider's operations from its next invocation, as in one thread).
+* **Modules** are loaded under the module table's lock: a module needed by two threads at once is loaded once.
+* **The handle table** (spec/composition.md §2) is changed under a lock of its own; exported handle numbers are
+  unique.
+* **What isn't the runtime's**: `poll` and `audit` are called on the thread that runs the evaluation or makes the
+  decision (a per-request deadline is a thread-local or a `contextvars` value the poll reads); host handlers and
+  in-process providers are called from any thread that executes, concurrently, and must be thread-safe themselves
+  (or lock). A process provider (`lisse.sdk`) that isn't `concurrent` gets one request at a time: a call from a
+  second thread waits for the connection (a pure function or canonicalization under `execute_async` is refused
+  instead, as for a busy provider). A `Context` may be used by several executions at once; `set_policy` applies
+  from each one's next decision. A live handle imported into an execution on another thread is shared as is: two
+  threads reading one stream at once is the embedder's race.
+* Under CPython's global interpreter lock. A free-threaded build isn't supported yet.
+
+The JavaScript implementation is single-threaded: several `execute` calls interleave only at their awaits, and the
+same tables-swap rule (an invocation reads the tables when it looks its operation up) holds there.

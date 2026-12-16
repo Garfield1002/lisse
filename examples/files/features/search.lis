@@ -1,0 +1,50 @@
+// Indexed search, like Dolphin + Baloo: a thin experience over the shared `indexing` module
+// (coreutils/lib/indexing.lis, which knows nothing of files) and its store (providers/index.py, a wrapper of
+// examples/shared/providers/index.py). "Search" at the root (everywhere), "Search here" in every folder, the index's
+// status and a Reindex action. What is file-specific is here only: the results are the explorer's own file and
+// folder nodes (node_for), and paths start at the root.
+//
+// An action's result is a value, not nodes (OPEN-QUESTIONS U12): the search actions also remember their query, and
+// "Last search" is a collection that runs it again when read, whose items are the explorer's own nodes (open, edit,
+// rename, delete), so results are navigable and stay current after an action.
+
+let opts = root => {base: ref("File", root)};
+
+// one result: the explorer's own node for that file or folder (its folder: the container the store found it in)
+// (another type's result, from a store indexing several providers: its type's own node, else the generic one)
+let node_for = root => r => if !conforms(r.ref, Ref<File>) then indexing.typed_node(r)
+  else if r.kind == "dir" then experience.folder(r.ref.ref, r.name, [], root)
+  else experience.file(r.parent.ref, {ref: r.ref, name: r.name, kind: r.kind}, [], root);
+
+let search = (query, of, root) => indexing.search(query, of, opts(root));
+
+// search under `of` and keep the query as the last search; the action shows a short table
+let search_action = (title, description, of, root, hints) => ux.action({title: title, description: description,
+  effect: (query: Str) => do Extension {
+    _ <- index.remember({query: query, of: of});
+    <- Extension.map(search(query, of, root), rs => map(rs, r => {path: r.title, where: indexing.matched(r),
+                                                                  snippet: r.snippet}))
+  },
+  inputs: {query: {title: "Query", description: indexing.syntax}},
+  hints: merge({result: "table"}, hints)});
+
+// the last search, run again now
+let last = root => Extension.flat_map(index.recall({}), o => match o {
+  some(x) => search(x.query, x.of, root),
+  none => Extension.pure([])
+});
+
+let root = root => [ux.group({id: "search", title: "Search", icon: "search", hints: {role: "sidebar"}, children: [
+  search_action("Search", "everywhere under " + root, ref("File", root), root, {primary: true, shortcut: "Ctrl+F"}),
+  ux.collection({id: "last", title: "Last search", items: last(root), key: r => r.title,
+                 item: r => indexing.result_node(r, node_for(root)),
+                 hints: {layout: "table", columns: ["match.rank", "match.where", "match.snippet"],
+                         sort: {by: "match.rank", descending: false}}}),
+  ux.information({title: "Index", value: indexing.status(ref("File", root)),
+                  hints: {format: "kv", formats: {indexed_at: "date"}}}),
+  ux.action({title: "Reindex", description: "list every folder again and read the files that changed",
+             effect: () => indexing.refresh(ref("File", root), true)})
+]})];
+
+let folder = (path, root) => [search_action("Search here", "under this folder (Search > Last search keeps the results)",
+                                            ref("File", path), root, {})];

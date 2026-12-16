@@ -26,9 +26,13 @@ let Callable = refine(Any, f => native.kind_of(f) == "function" || native.kind_o
 let common = {id: Str, title: Str, description: Str, icon: Str, hints: Map};
 let common_optional = ["id", "description", "icon", "hints"];
 
-// r checked against the common fields and the kind's own (closed: a misspelt field is an error), defaults filled in
-let fields = (label, r, own, optional) => (
-  let checked = check(r, Record(merge(common, own), {optional: concat([common_optional, optional])}), label);
+// the record type of a kind's argument: the common fields and the kind's own (closed: a misspelt field is an error).
+// Built once per kind (not per node: a folder of 2000 files builds thousands of nodes)
+let shape = (own, optional) => Record(merge(common, own), {optional: concat([common_optional, optional])});
+
+// r checked against its kind's shape, defaults filled in
+let fields = (label, r, t) => (
+  let checked = check(r, t, label);
   let c = merge({id: slug(checked.title), hints: {}}, checked);
   if c.id == "" then fail({code: "contract", message: label + ": an empty id (give an id, or a title with text)"})
   else c
@@ -55,21 +59,30 @@ let ids_unique = (label, nodes) => (
   else fail({code: "ux", message: label + ": two children have the same id"})
 );
 
+let group_shape = shape({children: List<Node>}, []);
 let group = r => (
-  let c = fields("ux.group", r, {children: List<Node>}, []);
+  let c = fields("ux.group", r, group_shape);
   #ux_group(merge(c, {children: ids_unique("ux.group " + c.id, c.children)}))
 );
 
-let information = r => #ux_information(fields("ux.information", r, {value: Any}, []));
+let information_shape = shape({value: Any}, []);
+let information = r => #ux_information(fields("ux.information", r, information_shape));
 
-let collection = r => #ux_collection(fields("ux.collection", r, {items: Any, item: Callable, key: Callable}, ["item", "key"]));
+let collection_shape = shape({items: Any, item: Callable, key: Callable}, ["item", "key"]);
+let collection = r => #ux_collection(fields("ux.collection", r, collection_shape));
 
 let Input = Record({title: Str, description: Str, options: Any, default: Any},
   {optional: ["title", "description", "options", "default"]});
 
+// requires: an operation with its arguments bound (`fs.create @ {of: here}`), or a list of them: what the action
+// needs allowed, judged in place of its effect when the effect can't be judged ahead (a Lisse function, an operation
+// whose target is an input): advice for presentation, the actual invocations are decided again when they run
+let Requirement = refine(Any, f => native.kind_of(f) == "operation");
+let action_shape = shape({effect: Callable, inputs: Map<Input>, confirm: Bool, requires: Union(Requirement, List<Requirement>)},
+                         ["inputs", "confirm", "requires"]);
 let action = r => (
-  let c = merge({inputs: {}, confirm: false},
-                fields("ux.action", r, {effect: Callable, inputs: Map<Input>, confirm: Bool}, ["inputs", "confirm"]));
+  let c0 = merge({inputs: {}, confirm: false}, fields("ux.action", r, action_shape));
+  let c = if has(c0, "requires") && !conforms(c0.requires, List) then merge(c0, {requires: [c0.requires]}) else c0;
   let names = map(sig(c.effect).params, p => p.name);
   let unknown = filter(keys(c.inputs), k => !any(names, n => n == k));
   if len(unknown) > 0 then fail({code: "contract", message: "ux.action " + c.id + ": inputs: no input " +
@@ -103,10 +116,9 @@ let inputs = a => (
 
 // ------------------------------------------------------------------------------------------------ acting
 
-// the values in parameter order, up to the first one not given
-let positional = (ins, full) => reduce(ins, {done: false, args: []}, (acc, i) =>
-  if acc.done || !has(full, i.name) then {done: true, args: acc.args}
-  else {done: false, args: concat([acc.args, [full[i.name]]])}).args;
+// a Lisse function's inputs are bound by name (partial application, spec/core.md §6), so an optional input left
+// out keeps the function's own default and the inputs after it still arrive (positionally they would be dropped)
+let by_name = (f, full) => if len(keys(full)) == 0 then f else f @ full;
 
 // the Extension running action a with values (a record of its inputs by name); built now, so that its effects are
 // known before it runs (what extension.sudo shows the approve hook)
@@ -123,7 +135,7 @@ let perform = (a, values = {}) => (
     join(map(missing, i => i.name), ", ")})
   else (
     let m = if native.kind_of(r.effect) == "operation" then r.effect(full)
-      else native.call(r.effect, positional(ins, full));
+      else native.call(by_name(r.effect, full), []);
     if native.kind_of(m) == "extension" then m
     else fail({code: "ux", message: "ux.perform " + r.id + ": the effect didn't give an Extension"})
   )
@@ -131,10 +143,20 @@ let perform = (a, values = {}) => (
 
 // what the policy would decide now for the action: without values, for its effect as bound; with values (its
 // inputs), for every invocation the Extension it would run is known to make
+// the most restrictive of decisions: #denied, then #unknown, then #ask, then #allowed
+let strictest = ds => if any(ds, d => d == #denied) then #denied else if any(ds, d => d == #unknown) then #unknown
+                      else if any(ds, d => d == #ask) then #ask else #allowed;
+
+// what the policy would decide now for the action: without values, for its effect as bound; with values (its
+// inputs), for every invocation the Extension it would run is known to make. #unknown there, and the action says
+// what it `requires`: those operations, judged as bound
 let availability = (a, values = null) => (
   let r = as_kind(a, "action", "ux.availability");
-  if values == null then native.availability({effect: r.effect})
-  else native.availability({effect: r.effect, plan: perform(a, values)})
+  let judged = if values == null then native.availability({effect: r.effect})
+               else native.availability({effect: r.effect, plan: perform(a, values)});
+  if !has(r, "requires") then judged
+  else Extension.flat_map(judged, d => if d != #unknown then Extension.pure(d)
+    else Extension.map(traverse(r.requires, q => native.availability({effect: q}), Extension), strictest))
 );
 
 // ------------------------------------------------------------------------------------------------ collections
@@ -146,23 +168,35 @@ letrec has_action = n => match n {
   _ => false
 };
 
+// [{key, value}]: the items' keys, checked, without building their nodes (finding one item builds only its node)
+let keyed = (r, label) => Extension.flat_map(read(r.items), xs => defer(() => (
+  let list = check(xs, List, label + " " + r.id);
+  let out = map(range(len(list)), i => (
+    let x = list[i];
+    {key: check(if has(r, "key") then r.key(x) else str(i), Str, label + " " + r.id + ": key"), value: x}));
+  if len(unique(map(out, o => o.key))) != len(out) then failing("ux", label + " " + r.id + ": two items have the same key")
+  else Extension.pure(out)
+)));
+
+// x as an Extension giving it: x itself when it is one (read-only, as every reading: §1), else pure(x). A collection's
+// `item` may give a node or an Extension giving one (a node chosen by reading: ux.for)
+let later = x => if native.kind_of(x) == "extension" then extension.restrict(reads_only, x) else Extension.pure(x);
+
+// an item's node (an Extension giving it); without a key, positions move when the list changes: an action found
+// again by its path would act on another item
+let node_of = (r, label, k, x) => Extension.flat_map(
+  defer(() => later(if has(r, "item") then r.item(x) else information({id: k, title: k, value: x}))),
+  m => defer(() => (
+    let n = check(m, Node, label + " " + r.id + ": item");
+    if !has(r, "key") && has_action(n)
+    then failing("ux", label + " " + r.id + ": items with actions need a key (positions change between readings)")
+    else Extension.pure(n))));
+
 // [{key, value, node}]
 let items = c => (
   let r = as_kind(c, "collection", "ux.items");
-  Extension.flat_map(read(r.items), xs => defer(() => (
-    let list = check(xs, List, "ux.items " + r.id);
-    let out = map(range(len(list)), i => (
-      let x = list[i];
-      let k = check(if has(r, "key") then r.key(x) else str(i), Str, "ux.items " + r.id + ": key");
-      {key: k, value: x, node: check(if has(r, "item") then r.item(x) else information({id: k, title: k, value: x}),
-                                     Node, "ux.items " + r.id + ": item")}
-    ));
-    if len(unique(map(out, o => o.key))) != len(out) then failing("ux", "ux.items " + r.id + ": two items have the same key")
-    // positions move when the list changes: an action found again by its path would act on another item
-    else if !has(r, "key") && any(out, o => has_action(o.node))
-    then failing("ux", "ux.items " + r.id + ": items with actions need a key (positions change between readings)")
-    else Extension.pure(out)
-  )))
+  Extension.flat_map(keyed(r, "ux.items"), ks =>
+    traverse(ks, k => Extension.map(node_of(r, "ux.items", k.key, k.value), n => merge(k, {node: n})), Extension))
 );
 
 letrec locate = (n, path) =>
@@ -172,8 +206,8 @@ letrec locate = (n, path) =>
       some(c) => locate(c, drop(path, 1)),
       none => failing("not_found", "ux: " + r.id + " has no " + seg)
     },
-    #ux_collection(r) => Extension.flat_map(items(n), its => match find(its, i => i.key == seg) {
-      some(i) => locate(i.node, drop(path, 1)),
+    #ux_collection(r) => Extension.flat_map(keyed(r, "ux.items"), ks => match find(ks, i => i.key == seg) {
+      some(i) => Extension.flat_map(node_of(r, "ux.items", i.key, i.value), c => locate(c, drop(path, 1))),
       none => failing("not_found", "ux: " + r.id + " has no item " + seg)
     }),
     _ => failing("not_found", "ux: " + body(n).id + " has nothing under it")
@@ -210,12 +244,117 @@ letrec view = (n, depth = 2, path = []) => (
   }
 );
 
+// ------------------------------------------------------------------------------------------------ windows
+
+// One window of a collection, for frontends showing big ones (a table, a long list): every item's key is read, but
+// nodes are built and read only for the items in the window, and of each item only the children named in `columns`
+// (a projection: a details table reads a file's size and date, never its content).
+//   w: {offset?: Int (0), limit?: Int (100), filter?: Str (items whose key contains it, ignoring case),
+//       sort?: {by?: Str (a column: a child id, or "id.field" for a field of its value; without: the key),
+//               descending?: Bool},
+//       columns?: List<Str> (child ids of each item's node, when it is a group), depth?: Int (0: each item's view)}
+//   gives {total (items after the filter), offset, items: [{key, view, outline, cells}]}: `view` is ux.view of the
+//   item at `depth`, `outline` its children without reading them ({id, kind, title, icon?, description?, hints}),
+//   `cells` the views (depth 0: read) of its children named in `columns`.
+// The order an experience gives and the order of keys cost nothing; sorting by a column reads that column for every
+// item (it builds every node): the cost of one column over the whole collection.
+let Window = Record({offset: Int, limit: Int, filter: Str, sort: Record({by: Str, descending: Bool}, {optional: ["by", "descending"]}),
+                     columns: List<Str>, depth: Int},
+                    {optional: ["offset", "limit", "filter", "sort", "columns", "depth"]});
+
+let outline_of = c => (let b = body(c);
+  merge(pick(b, filter(["id", "title", "icon", "description", "hints"], k => has(b, k))), {kind: kind(c)}));
+let children_of = n => match n { #ux_group(r) => r.children, _ => [] };
+
+// the value a column sorts by: the cell's value (or a field of it); none for a failed read or a missing field
+let sort_value = (cell, field) => match cell {
+  some(v) => match v.value {
+    ok(x) => if field == "" then some(x) else if conforms(x, Map) && has(x, field) then some(x[field]) else none,
+    _ => none
+  },
+  _ => none
+};
+
+// the items in sort order: numbers, then strings (each sorted), then the rest (in the experience's order)
+let order = (rows, descending) => (
+  let nums = filter(rows, r => match r.by { some(x) => conforms(x, Num), _ => false });
+  let strs = filter(rows, r => match r.by { some(x) => conforms(x, Str), _ => false });
+  let rest = filter(rows, r => match r.by { some(x) => !conforms(x, Num) && !conforms(x, Str), _ => true });
+  let sorted = concat([sort_by(nums, r => match r.by { some(x) => x, _ => 0 }),
+                       sort_by(strs, r => match r.by { some(x) => lower(x), _ => "" })]);
+  concat([if descending then reverse(sorted) else sorted, rest])
+);
+
+let page = (c, w = {}, path = []) => (
+  let r = as_kind(c, "collection", "ux.page");
+  let win = check(w, Window, "ux.page " + r.id);
+  let offset = win?.offset ?? 0;
+  let limit = win?.limit ?? 100;
+  let columns = win?.columns ?? [];
+  let depth = win?.depth ?? 0;
+  let node = k => node_of(r, "ux.page", k.key, k.value);
+  // the views of an item's children named in ids (read: depth 0), by id
+  let cells_of = (n, at, ids) => Extension.map(
+    traverse(filter(children_of(n), ch => any(ids, x => x == body(ch).id)),
+             ch => Extension.map(view(ch, 0, concat([at, [body(ch).id]])), v => [body(ch).id, v]), Extension),
+    pairs => native.record(pairs));
+  let row = (k, n) => (let at = concat([path, [k.key]]); do Extension {
+    v <- view(n, depth, at);
+    cs <- cells_of(n, at, columns);
+    {key: k.key, view: v, outline: map(children_of(n), outline_of), cells: cs}
+  });
+  let built = k => Extension.flat_map(node(k), n => row(k, n));
+  Extension.flat_map(keyed(r, "ux.page"), ks => (
+    let kept = if has(win, "filter") && win.filter != "" then filter(ks, k => contains(lower(k.key), lower(win.filter))) else ks;
+    let windowed = rows => take(drop(rows, offset), limit);
+    let desc = win?.sort?.descending ?? false;
+    if has(win, "sort") && !has(win.sort, "by") then (
+      let by_key = sort_by(kept, k => lower(k.key));
+      Extension.map(traverse(windowed(if desc then reverse(by_key) else by_key), built, Extension),
+                    its => {total: len(kept), offset: offset, items: its})
+    ) else if has(win, "sort") then (
+      let parts = split(win.sort.by, ".");
+      let col = parts[0];
+      let field = join(drop(parts, 1), ".");
+      Extension.flat_map(
+        traverse(kept, k => Extension.flat_map(node(k), n => Extension.map(cells_of(n, concat([path, [k.key]]), [col]),
+                                                             cs => {k: k, n: n, by: sort_value(get_opt(cs, col), field)})),
+                 Extension),
+        rows => Extension.map(traverse(windowed(order(rows, desc)), x => row(x.k, x.n), Extension),
+                              its => {total: len(kept), offset: offset, items: its}))
+    ) else
+      Extension.map(traverse(windowed(kept), built, Extension),
+                    its => {total: len(kept), offset: offset, items: its})
+  ))
+);
+
+// ------------------------------------------------------------------------------------------------ experiences per type
+
+// What a resource type shows of its resources: node() -> its node, registered by whoever knows the type (its provider,
+// a host, an extension) as an implementation, usually a composite operation over a Lisse module's node function:
+// `implements("chats:Chat", "std.ux:Experience", {node: "node"})` with the composite `node: a => Extension.pure(
+// chats_ux.chat_node(a.of))`. Readings run read-only (§1), so its operations are read-only ones.
+let Experience = interfaces.interface("std.ux:Experience", T => {node: Fn([], Extension<Node>)});
+
+// r's node, from its type's Experience: an Extension (for a collection's `item`, or a sub-experience read when shown).
+// Without one: fallback(r) (a node, or an Extension giving one); no fallback: the fault no_implementation. A failing
+// node() is that fault, not the fallback (a node that can't be built says why).
+let for = (r, fallback = null) => Extension.flat_map(attempt(interfaces.resolve(Experience, r)), found => match found {
+  ok(d) => Extension.flat_map(d.node(), n => defer(() => Extension.pure(check(n, Node, "ux.for: what std.ux:Experience gave")))),
+  err(e) => if e.code == "no_implementation" && native.kind_of(fallback) == "function" then later(fallback(r))
+            else failing(e.code, e.message)
+});
+
 // ------------------------------------------------------------------------------------------------ navigating
 
-// the deepest node along path from n, stopping at an action: {node, path (the segments followed), rest}
-letrec resolve = (n, path, done = []) =>
-  if len(path) == 0 || kind(n) == "action" then Extension.pure({node: n, path: done, rest: path})
-  else Extension.flat_map(locate(n, [path[0]]), c => resolve(c, drop(path, 1), concat([done, [path[0]]])));
+// the deepest node along path from n, stopping at an action: {node, path (the segments followed), rest, trail
+// (the title and kind of every node passed, n first: what a frontend shows as breadcrumbs)}
+let step = n => {title: body(n).title, kind: kind(n)};
+letrec resolve_from = (n, path, done, trail) =>
+  if len(path) == 0 || kind(n) == "action" then Extension.pure({node: n, path: done, rest: path, trail: trail})
+  else Extension.flat_map(locate(n, [path[0]]),
+    c => resolve_from(c, drop(path, 1), concat([done, [path[0]]]), concat([trail, [step(c)]])));
+let resolve = (n, path) => resolve_from(n, path, [], [step(n)]);
 
 // ------------------------------------------------------------------------------------------------ customizing
 

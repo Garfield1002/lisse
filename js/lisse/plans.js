@@ -15,8 +15,8 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NOPAY, NONE, Extension, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
-  const { Call, TailCall, POLL_EVERY } = L.machine;
+  const { Fault, Tagged, NOPAY, NONE, Extension, Pure, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
+  const { Call, TailCall, Paused, now, POLL_EVERY } = L.machine;
   const S = L.stdlib;
   const T = L.types;
 
@@ -114,13 +114,75 @@
 
   const INVOKE = new Native("invoke", [["command", true], ["args", true], ["named", true]], _invoke_gen, true);
 
+  /* A provider's composite operation (spec/extension.md §4.2) as a value: a Lisse function `fn` (framed: what it
+     gives runs as the composite's invocation) called the way an operation is, with one record. Fields bound by `@`
+     (an interface's `of`, by interfaces.resolve) merge into the record it is given, as a command's do, so a
+     composite implementing an interface receives `{of, ...args}` exactly as a native operation would. Called with
+     one argument and nothing bound, it gets that argument as it is; with none, `{}`. `input` (a record type, or
+     null) is checked against the record; `output` (or null) against the result of the Extension it returns. */
+  class Composite {
+    constructor(name, fn, input_ = null, output = null) {
+      this.name = name;
+      this.fn = fn;
+      this.input = input_;
+      this.output = output;
+    }
+
+    apply(machine, args, named) {
+      return new TailCall(COMPOSITE_CALL, [this, Array.from(args), named || new Map()]);
+    }
+
+    params_of() {
+      if (this.input === null || this.input.ctor !== "Record") return [];
+      const [fields, opt] = this.input.args;
+      return rec_keys(fields).map(k => [k, !opt.has(k)]);
+    }
+
+    toString() { return "<composite " + this.name + ">"; }
+  }
+  Composite.prototype.KIND = "function";
+  Composite.prototype.open_record = true;      // `@` binds any field name (its input is a record, maybe undeclared)
+
+  function* _composite_gen(c, args, named) {
+    if (args.length > 1) throw new Fault("arity", `${c.name} takes one record (${args.length} arguments given)`);
+    named = named_map(named);
+    let arg;
+    if (named.size) {
+      const rec = args.length ? args[0] : new Map();
+      if (!(rec instanceof Map)) throw new Fault("type", `${c.name} takes a record, got ${describe(rec)}`);
+      for (const k of rec.keys()) {
+        if (named.has(k)) throw new Fault("rebind", `${quote(k)} is already bound`);
+      }
+      const merged = new Map(named);
+      for (const [k, v] of rec) merged.set(k, v);
+      arg = new Map(Array.from(merged.keys()).sort(cp_compare).map(k => [k, merged.get(k)]));
+    } else {
+      arg = args.length ? args[0] : new Map();
+    }
+    if (c.input !== null) arg = yield new Call(T.CHECK, [arg, c.input, `${c.name}: input`]);
+    if (c.output === null) return new TailCall(c.fn, [arg]);
+    const plan = as_plan(yield new Call(c.fn, [arg]));
+    if (!(plan instanceof Extension))
+      throw new Fault("type", `${c.name}: a composite gives an Extension, got ${describe(plan)}`);
+    return new Extension(["check", c.output, plan, `${c.name}: output`]);
+  }
+
+  const COMPOSITE_CALL = new Native("composite", [["composite", true], ["args", true], ["named", true]],
+    _composite_gen, true);
+
   // ---------------------------------------------------------------------------------------------------- inspection
 
   /* {known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
      dynamic is true when a continuation may add more (a flat_map: what it does depends on a result). */
+  /* v, or the Extension it stands for when it is a Pure (a pure value whose context is decided where it runs). */
+  function as_plan(v) {
+    return v instanceof Pure ? new Extension(["pure", v.value]) : v;
+  }
+
   const SEALED = new Set(["std.frame", "extension.as_provider"]);  // invocations effects reports without their arguments
 
   function* b_effects(plan) {
+    plan = as_plan(plan);
     if (!(plan instanceof Extension)) throw new Fault("type", `effects: expected an Extension, got ${describe(plan)}`);
     const known = [];
     let dynamic = false;
@@ -182,6 +244,41 @@
 
   /* What the executor asks its driver when it reaches sudo(m): may m run elevated? The driver sends back true or
      false (anything else is false). */
+  const SLICE = 0.01;      // seconds of pure work an asynchronous execution does before it lets other work run
+
+  /* The time slice of one asynchronous driver (spec/embedding.md §5): pure work stops at the first check after
+     `deadline` (now(), seconds); the driver calls reset() whenever it has let the event loop run. */
+  class Turn {
+    constructor(slice) {
+      this.slice = slice;
+      this.reset();
+    }
+
+    reset() { this.deadline = now() + this.slice; }
+
+    spent() { return now() >= this.deadline; }
+  }
+
+  /* What the executor yields when its turn's slice is spent: the driver sends back null once other work ran. */
+  const PAUSE = Object.freeze({ toString() { return "PAUSE"; } });
+
+  /* machine.call(f, args), pausing (yield PAUSE) whenever the turn's slice is spent. */
+  function* _call(machine, f, args, turn) {
+    if (turn === null) return machine.call(f, args);
+    let r = machine.call_sliced(f, args, turn.deadline);
+    while (r instanceof Paused) {
+      let ok = false;
+      try {
+        yield PAUSE;
+        ok = true;
+      } finally {
+        if (!ok) r.close();         // closed (cancelled) or a fault thrown in while paused: the run is abandoned
+      }
+      r = machine.resume(r, turn.deadline);
+    }
+    return r;
+  }
+
   class Approval {
     constructor(plan, state) {
       this.plan = plan;
@@ -231,8 +328,9 @@
      read and checked against the command's output type) or throws its fault in. Returns the plan's result. A
      failure stops the plan at once (no rollback, no later effect) unless an `attempt` node encloses it. Every
      elevation scope opened here ends when its sudo node is left, however it is left (a result, a fault, the driver
-     closing this generator with return()). */
-  function* steps(machine, plan, state = null) {
+     closing this generator with return()). Given a turn, it also yields PAUSE when the turn's slice is spent. */
+  function* steps(machine, plan, state = null, turn = null) {
+    plan = as_plan(plan);
     if (!(plan instanceof Extension)) throw new Fault("type", `execute: expected an Extension, got ${describe(plan)}`);
     const stack = [];   // frames: ["map", f] ["bind", f] ["attempt", state] ["check", T, label] ["all", plans, i, acc]
     //                             ["ctx", saved_state, scope|null]
@@ -244,7 +342,10 @@
         try {
           while (true) {
             machine.steps += 1;        // plan steps and continuation steps share the machine's poll counter
-            if (poll !== null && poll !== undefined && machine.steps % POLL_EVERY === 0) poll();
+            if ((poll !== null && poll !== undefined || turn !== null) && machine.steps % POLL_EVERY === 0) {
+              if (poll !== null && poll !== undefined) poll();
+              if (turn !== null && turn.spent()) yield PAUSE;
+            }
             if (running) {
               const node = p.node;
               const h = node[0];
@@ -291,9 +392,9 @@
             const fr = stack.pop();
             const h = fr[0];
             if (h === "map") {
-              val = machine.call(fr[1], [val]);
+              val = yield* _call(machine, fr[1], [val], turn);
             } else if (h === "bind") {
-              const q = machine.call(fr[1], [val]);
+              const q = as_plan(yield* _call(machine, fr[1], [val], turn));
               if (!(q instanceof Extension)) throw new Fault("context", `an Extension continuation gave ${describe(q)}, not an Extension`);
               p = q;
               running = true;
@@ -313,7 +414,7 @@
               cur = fr[1];
               if (fr[2] !== null) fr[2].end();
             } else {
-              val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"]);
+              val = yield* _call(machine, T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"], turn);
             }
           }
         } catch (fault) {
@@ -690,6 +791,6 @@
 
   function _legacy(j, key) { return is_rec(j) && rec_size(j) === 1 && rec_has(j, key); }
 
-  L.plans = { Command, INVOKE, _invoke_gen, b_effects, Invocation, Approval, State, Scope, steps, HOST_DEPTH, ENCODED, to_host, _parts,
+  L.plans = { Command, Composite, INVOKE, _invoke_gen, b_effects, Invocation, Approval, State, Scope, as_plan, steps, SLICE, Turn, PAUSE, HOST_DEPTH, ENCODED, to_host, _parts,
     from_host, _Reader, any_encoded, _ambiguous, _ref_from, _same, _key, _legacy, H };
 })();

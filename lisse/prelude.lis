@@ -10,8 +10,97 @@ and derive_map = (d, m, f) => d.flat_map(m, x => d.pure(f(x)))
 and derive_product = (d, a, b) => d.flat_map(a, x => op(d, "map")(b, y => [x, y]))
 and derive_apply = (d, mf, mx) => d.flat_map(mf, f => op(d, "map")(mx, f));
 
+// parse: parser combinators (spec/text.md §5). A parser is a function (text, pos) giving ok({value, pos, far}) (pos:
+// the code point after what it read) or err({pos, expected: [Str]}). Choice is ordered and backtracks (a PEG). A
+// failure keeps the farthest position reached, with what was expected there; `far` is the farthest failure a success
+// passed over (the repetition that stopped), so that a later failure reports the better of the two.
+let parse_lib = (
+  let none_yet = {pos: -1, expected: []};
+  let failed = (pos, what) => err({pos: pos, expected: [what]});
+  let farthest = (a, b) => if a.pos > b.pos then a else if b.pos > a.pos then b
+    else {pos: a.pos, expected: unique(a.expected + b.expected)};
+  let good = (v, pos, far) => ok({value: v, pos: pos, far: far});
+  let re = pattern => (s, pos) => match regex.match_at(pattern, s, pos) {
+    some(m) => good(m.text, m.end, none_yet),
+    none => failed(pos, "/" + pattern + "/")
+  };
+  let lit = word => (
+    let p = re(regex.escape(word));
+    let what = "\"" + word + "\"";
+    (s, pos) => match p(s, pos) { ok(r) => ok(r), err(_) => failed(pos, what) });
+  let succeed = v => (s, pos) => good(v, pos, none_yet);
+  let fail_with = what => (s, pos) => failed(pos, what);
+  let map_p = (p, f) => (s, pos) => match p(s, pos) { ok(r) => good(f(r.value), r.pos, r.far), e => e };
+  let bind_p = (p, f) => (s, pos) => match p(s, pos) {
+    ok(r) => match f(r.value)(s, r.pos) {
+      ok(q) => good(q.value, q.pos, farthest(r.far, q.far)),
+      err(e) => err(farthest(r.far, e))
+    },
+    e => e
+  };
+  let seq = ps => (s, pos) => (
+    letrec go = (i, at, acc, far) => if i == len(ps) then good(acc, at, far)
+      else match ps[i](s, at) {
+        ok(r) => go(i + 1, r.pos, acc + [r.value], farthest(far, r.far)),
+        err(e) => err(farthest(far, e))
+      };
+    go(0, pos, [], none_yet));
+  let alt = ps => (s, pos) => (
+    letrec go = (i, best) => if i == len(ps) then err(best)
+      else match ps[i](s, pos) { ok(r) => good(r.value, r.pos, farthest(best, r.far)), err(e) => go(i + 1, farthest(best, e)) };
+    go(0, none_yet));
+  // as many as match (none is fine); a match that reads nothing ends the repetition
+  let many = p => (s, pos) => (
+    letrec go = (at, acc, far) => match p(s, at) {
+      ok(r) => if r.pos == at then good(acc, at, farthest(far, r.far)) else go(r.pos, acc + [r.value], farthest(far, r.far)),
+      err(e) => good(acc, at, farthest(far, e))
+    };
+    go(pos, [], none_yet));
+  let many1 = p => bind_p(p, x => map_p(many(p), xs => [x] + xs));
+  let optional = p => (s, pos) => match p(s, pos) {
+    ok(r) => good(some(r.value), r.pos, r.far),
+    err(e) => good(none, pos, e)
+  };
+  let left = (p, q) => map_p(seq([p, q]), r => r[0]);
+  let right = (p, q) => map_p(seq([p, q]), r => r[1]);
+  let sep_by1 = (p, sep) => bind_p(p, x => map_p(many(right(sep, p)), xs => [x] + xs));
+  let sep_by = (p, sep) => alt([sep_by1(p, sep), succeed([])]);
+  // what p is called in errors at the position it starts from
+  let label = (p, what) => (s, pos) => match p(s, pos) {
+    ok(r) => ok(r),
+    err(e) => if e.pos == pos then failed(pos, what) else err(e)
+  };
+  // succeeds, reading nothing, where p fails
+  let not_p = (p, what = "something else") => (s, pos) => match p(s, pos) {
+    ok(_) => failed(pos, what),
+    err(_) => good(null, pos, none_yet)
+  };
+  let end = (s, pos) => if pos == len(s) then good(null, pos, none_yet) else failed(pos, "the end");
+  let ws = re("\\s*");
+  let number = label(bind_p(re("[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?"), t => match parse_num(t) {
+    some(v) => succeed(v),
+    none => fail_with("a finite number")
+  }), "a number");
+  {
+    re: re, lit: lit, succeed: succeed, fail: fail_with, map: map_p, bind: bind_p, seq: seq, alt: alt,
+    many: many, many1: many1, optional: optional, left: left, right: right,
+    between: (open, p, close) => left(right(open, p), close),
+    sep_by: sep_by, sep_by1: sep_by1, label: label, not: not_p, end: end, ws: ws,
+    token: p => left(p, ws),
+    lazy: f => (s, pos) => f()(s, pos),
+    number: number,
+    // the whole text: ok(value) or err({pos, expected, message})
+    run: (p, s) => match left(p, end)(s, 0) {
+      ok(r) => ok(r.value),
+      err(e) => (
+        let exp = sort(unique(e.expected));
+        err({pos: e.pos, expected: exp, message: "expected " + join(exp, " or ") + " at " + str(e.pos)}))
+    },
+  });
+
 {
   public: {
+    parse: parse_lib,
     flatten_m: (mm, ctx = null) => flat_map(mm, m => m, ctx),
     lift2: (f, a, b, ctx = null) => map(product(a, b, ctx), pair => match pair { [x, y] => f(x, y) }, ctx),
     map_m: (xs, f, ctx) => traverse(xs, f, ctx),

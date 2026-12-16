@@ -53,5 +53,12 @@
   {"src": "let T = List<Int>; let R = Result<T, Str>; check(ok([1]), R)", "core": ["let", {"T": ["List", "Int"]}, ["let", {"R": ["Result", "T", "Str"]}, ["check", ["ok", ["list", 1]], "R"]]], "value": {"lisse": 1, "value": {"$tag": "ok", "value": [1]}}},
   {"src": "[Int, Str] |> map(type_name)", "core": ["map", ["list", "Int", "Str"], "type_name"], "value": {"lisse": 1, "value": ["Int", "Str"]}},
   {"src": "type_name(List)", "core": ["type_name", "List"], "value": {"lisse": 1, "value": "List<Any>"}},
-  {"src": "check([1, 'a'], List)", "core": ["check", ["list", 1, ["quote", "a"]], "List"], "value": {"lisse": 1, "value": [1, "a"]}}
+  {"src": "check([1, 'a'], List)", "core": ["check", ["list", 1, ["quote", "a"]], "List"], "value": {"lisse": 1, "value": [1, "a"]}},
+  {"src": "check({a: null, b: [\"x\", null]}, {a: Str | Null, b: List<Str | Null>})", "note": "A | B is Union(A, B) in an expression too", "core": ["check", {"a": null, "b": ["list", ["quote", "x"], null]}, {"a": ["Union", "Str", "Null"], "b": ["List", ["Union", "Str", "Null"]]}], "value": {"lisse": 1, "value": {"a": null, "b": ["x", null]}}},
+  {"src": "[Str | Null | Int == Union(Str, Null, Int), type_name(Str | List<Int | Null>)]", "core": ["list", ["eq", ["Union", "Str", "Null", "Int"], ["Union", "Str", "Null", "Int"]], ["type_name", ["Union", "Str", ["List", ["Union", "Int", "Null"]]]]], "value": {"lisse": 1, "value": [true, "Str | List<Int | Null>"]}},
+  {"src": "check({}, {a: Str | Null})", "note": "a nullable field is still required: write a?: for an absent one", "core": ["check", {}, {"a": ["Union", "Str", "Null"]}], "fault": "contract"},
+  {"src": "check({}, {a?: Str | Null})", "core": ["check", {}, ["Record", {"a": ["Union", "Str", "Null"]}, {"optional": ["quote", ["a"]], "open": false}]], "value": {"lisse": 1, "value": {}}},
+  {"src": "let Maybe = T => T | Null; check(null, Maybe(Int))", "core": ["let", {"Maybe": ["fn", ["T"], ["Union", "T", "Null"]]}, ["check", null, ["Maybe", "Int"]]], "value": {"lisse": 1, "value": null}},
+  {"src": "1 | 2", "core": ["Union", 1, 2], "fault": "type"},
+  {"src": "true || false | Bool", "core": ["if", true, true, ["if", ["Union", false, "Bool"], true, false]], "value": {"lisse": 1, "value": true}}
  ]}

@@ -461,6 +461,27 @@ SOURCES.update({
     "ux_inputs_typo": 'ux.action({title: "T", effect: files.read, inputs: {off: {}}})',
     "ux_dup_override": f'ux.override({UX}, ["static"], {{id: "a"}})',
     "ux_bad_insert": f'ux.insert({UX}, [], ux.information({{title: "Z", value: 0}}), -1)',
+    # windows (ux.page): keys for all, nodes and columns only for the window; filter, key order, column order
+    "ux_page": f'Extension.flat_map(ux.locate({UX}, ["found"]), c => ux.page(c, {{limit: 1, offset: 0, columns: ["read", "overwrite"]}}, ["found"]))',
+    "ux_page_sort": 'ux.page(ux.collection({title: "C", items: [{n: "b", s: 2}, {n: "A", s: "x"}, {n: "c", s: 10}, {n: "d", s: 1}], '
+                    'key: x => x.n, item: x => ux.group({title: x.n, children: [ux.information({title: "S", value: x.s})]})}), '
+                    '{sort: {by: "s", descending: true}, columns: ["s"], filter: ""})',
+    "ux_page_keys": 'Extension.map(ux.page(ux.collection({title: "C", items: ["b", "A", "c"], key: x => x}), '
+                    '{sort: {}, filter: "C", limit: 5}), p => [p.total, map(p.items, i => i.key)])',
+    "ux_skip_optional": 'ux.perform(ux.action({title: "T", effect: (a: Str, b: Int = 2, c: Str = "z") => '
+                        'Extension.pure([a, b, c])}), {a: "x", c: "y"})',
+    "ux_page_bad": 'ux.page(ux.collection({title: "C", items: [1]}), {limt: 2})',
+    # U7: requires judged in place of a function; U8: an explicit deny with an input pending reads denied
+    "ux_requires": 'traverse([files.read @ {of: ref("File", "/public/a.md")}, files.write @ {of: ref("File", "/public/a.md")}, '
+                   '[files.read @ {of: ref("File", "/public/a.md")}, files.read @ {of: ref("File", "/private/c.md")}], []], '
+                   'q => ux.availability(ux.action({title: "T", effect: (p: Str) => files.read({of: ref("File", p)}), '
+                   'requires: q})), Extension)',
+    "ux_requires_values": 'ux.availability(ux.action({title: "T", effect: (p: Str) => Extension.flat_map(files.read({of: '
+                          'ref("File", "/public/a.md")}), _ => files.read({of: ref("File", p)})), requires: files.read @ '
+                          '{of: ref("File", "/private/c.md")}}), {p: "/public/b.md"})',
+    "ux_requires_bad": 'ux.action({title: "T", effect: files.read, requires: [1]})',
+    "ux_pending_deny": 'traverse([files.write @ {of: ref("File", "/private/c.md")}, files.write @ {of: ref("File", "/public/a.md")}], '
+                       'f => ux.availability(ux.action({title: "T", effect: f})), Extension)',
 })
 
 ASTS = {k: lisse.parse(v) for k, v in SOURCES.items()}
@@ -1544,7 +1565,9 @@ def scenarios():
         r += [w.out(k) for k in ("ux_upper", "ux_missing", "ux_unknown_input", "ux_bad_path", "ux_bad_path2", "ux_custom",
                                  "ux_kinds", "ux_dup", "ux_typo", "ux_not_ext", "ux_dup_keys", "ux_bad_override",
                                  "ux_read_write", "ux_avail_inputs", "ux_avail_fn", "ux_pos_keys", "ux_inputs_typo",
-                                 "ux_dup_override", "ux_bad_insert")]
+                                 "ux_dup_override", "ux_bad_insert",
+                                 "ux_page", "ux_page_sort", "ux_page_keys", "ux_page_bad",
+                                 "ux_skip_optional")]
         return r + [w.logs()]
 
     @sc

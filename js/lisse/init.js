@@ -105,7 +105,7 @@
   // the later modules' public names, as lisse/__init__.py re-exports them
   const later = [["runtime", ["Runtime"]], ["host", ["Host", "HostCall", "MockHost", "RefValue", "allow_all"]],
     ["modules", ["DictLoader", "DirectoryLoader"]],
-    ["extension", ["Provider", "Cell", "Reader", "Writer", "END", "Bytes", "RetainedLog"]], ["show", ["show"]]];
+    ["extension", ["Provider", "LisseProvider", "Cell", "Reader", "Writer", "END", "Bytes", "RetainedLog"]], ["show", ["show"]]];
   for (const [mod, names] of later)
     for (const n of names) if (L[mod] && L[mod][n] !== undefined) api[n] = L[mod][n];
   L.init = { standard_env, machine, evaluate, run, parse, _load_prelude };

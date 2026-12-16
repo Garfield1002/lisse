@@ -1088,7 +1088,8 @@ S.ux_experience = async () => {
   r = r.concat([w.out("ux_overwrite"), w.tree["/public/a.md"], w.approvals.length]);
   r = r.concat(["ux_upper", "ux_missing", "ux_unknown_input", "ux_bad_path", "ux_bad_path2", "ux_custom", "ux_kinds",
     "ux_dup", "ux_typo", "ux_not_ext", "ux_dup_keys", "ux_bad_override", "ux_read_write", "ux_avail_inputs",
-    "ux_avail_fn", "ux_pos_keys", "ux_inputs_typo", "ux_dup_override", "ux_bad_insert"].map(k => w.out(k)));
+    "ux_avail_fn", "ux_pos_keys", "ux_inputs_typo", "ux_dup_override", "ux_bad_insert",
+    "ux_page", "ux_page_sort", "ux_page_keys", "ux_page_bad", "ux_skip_optional"].map(k => w.out(k)));
   return r.concat([w.logs()]);
 };
 

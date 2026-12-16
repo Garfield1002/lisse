@@ -18,14 +18,16 @@ Parsing, pure evaluation, inspection and execution are separate calls; only `exe
 Cancellation and limits are the embedder's: `poll` is called regularly during evaluation and execution and may raise
 `Fault("cancelled", ...)` (nothing in Lisse catches it); `max_effects` caps the invocations one execution performs
 (fault `effects`, also uncatchable). There is no fuel: without a poll, a non-terminating program runs forever.
+`execute_async` is cooperative: every `slice` seconds of work (default 0.01; None: never) it lets the event loop run.
 """
 
 import inspect
+import time
 
 from .values import Fault
 from . import stdlib as S
 from . import types as T
-from .plans import steps, Invocation, from_host, to_host
+from .plans import steps, Invocation, from_host, to_host, SLICE
 from .host import Host, HostCall
 from .machine import Env
 from .hosting import Hosting
@@ -34,16 +36,25 @@ from .hosting import Hosting
 class Runtime(Hosting):
     """host: a Host (or None: no commands). Its environment (namespaces, domain) is read once, here."""
 
-    def __init__(self, host=None, poll=None, modules=None, audit=None):
+    def __init__(self, host=None, poll=None, modules=None, audit=None, slice=SLICE, clock=time.time):
         """modules: a loader, name -> module source (str), module envelope or None (spec/modules.md); e.g.
-        lisse.DirectoryLoader(path) or lisse.DictLoader({...}). Without one, there are no modules."""
+        lisse.DirectoryLoader(path) or lisse.DictLoader({...}). Without one, there are no modules. slice: the
+        seconds of work an execute_async (and each task it spawns) does before letting the event loop run (None:
+        it never pauses); an attribute, changeable at any time (spec/embedding.md §5). clock: what time.now reads,
+        a function giving seconds since 1970 (default the system's, time.time; a fixed one for tests and
+        reproducible runs); an attribute too."""
         import lisse
-        from .modules import Modules
         if host is not None and not isinstance(host, Host):
             raise TypeError("host must be a lisse.Host")
-        self.host = host
         self.poll = poll
+        if slice is not None and not (isinstance(slice, (int, float)) and not isinstance(slice, bool) and slice >= 0):
+            raise TypeError("slice must be a non-negative number of seconds, or None")
+        self.slice = slice
+        if not callable(clock):
+            raise TypeError("clock must be a function giving seconds since 1970")
+        self.clock = clock
         self._hosting_init(host)
+        self.host = host
         self.audit = audit
         self._env = host.values() if host is not None else {}
         for ns, rec in self._std_env.items():
@@ -53,28 +64,43 @@ class Runtime(Hosting):
         from .hosting import _info_native
         self._env["resource"] = dict(self._env["resource"], info=_info_native(self))
         self.machine = lisse.machine(self._env, poll)
-        self.modules = None if modules is None else Modules(modules, self._reserved, self._eval_module, poll)
+        self.modules = None if modules is None else self._new_modules(modules, self._t)
+
+    def _new_modules(self, loader, t):
+        """The modules of tables t: names reserved by t's environment, evaluated on t's machine."""
+        from .modules import Modules
+        return Modules(loader, lambda name: self._reserved_in(t, name),
+                       lambda e, bindings: t.machine.run(e, Env(bindings, t.machine.globals, top=True)
+                                                         if bindings else None), self.poll)
+
+    @staticmethod
+    def _reserved_in(t, name):
+        return name in t.env or name in S.LIB or name.startswith("lisse:")
 
     def _reserved(self, name):
-        return name in self._env or name in S.LIB or name.startswith("lisse:")
-
-    def _eval_module(self, e, bindings):
-        return self.machine.run(e, Env(bindings, self.machine.globals, top=True) if bindings else None)
+        return self._reserved_in(self._t, name)
 
     def load_module(self, name):
         """The record of module `name` (loading it, and what it needs, once per runtime). Fault module if it can't
         be found or loaded (no such module, a parse error, a dependency cycle, a conflict: a module above it, as
         `a` is for `a.b`, is a conflict here as it is in a program reading `a.b.x`)."""
         from .modules import valid_name, module_fault
-        if self.modules is None:
+        t = self._t
+        if t.modules is None:
             raise module_fault("this runtime has no module loader")
-        if not valid_name(name) or self._reserved(name.split(".")[0]):
+        if not valid_name(name) or self._reserved_in(t, name.split(".")[0]):
             raise module_fault(f"not a module name: {str(name)[:100]!r}")
-        return to_host(self.modules.module(name), self.poll)
+        with t.modules.lock:
+            rec = t.modules.module(name)
+        return to_host(rec, self.poll)
 
     def module_dependencies(self):
         """{name: [module names it reads]} for the modules loaded so far."""
-        return {} if self.modules is None else {k: list(v) for k, v in self.modules.deps.items()}
+        mods = self.modules
+        if mods is None:
+            return {}
+        with mods.lock:
+            return {k: list(v) for k, v in mods.deps.items()}
 
     # ----------------------------------------------------------------------------------------------- pure steps
 
@@ -86,6 +112,10 @@ class Runtime(Hosting):
     def evaluate(self, expr, values=None):
         """Evaluate a canonical expression (a record expression is a record, even one with a `lisse` key). Pure: a
         plan it produces is only a description. values: extra free names (Lisse values)."""
+        return self._evaluate_in(self._t, expr, values)
+
+    def _evaluate_in(self, t, expr, values):
+        """evaluate with tables t (the published ones, or those a registration is building)."""
         from .core import prepare, CoreError
         try:
             e = prepare(expr)
@@ -99,12 +129,14 @@ class Runtime(Hosting):
             if clash:
                 raise Fault("arg", f"values can't redefine standard names: {', '.join(clash[:5])}")
             bind.update(values)
-        if self.modules is not None:
-            plans, needed = self.modules.plan(e, exclude=bind)
-            self.modules.load(needed)
-            bind.update(self.modules.bindings(plans))
-        return to_host(self.machine.run(e, Env(bind, self.machine.globals, top=True) if bind else None),
-                       self.poll)
+        mods = t.modules
+        if mods is not None:
+            with mods.lock:             # each module loaded once, even when several threads need it at once
+                plans, needed = mods.plan(e, exclude=bind)
+                mods.load(needed)
+                bind.update(mods.bindings(plans))
+        machine = t.machine
+        return to_host(machine.run(e, Env(bind, machine.globals, top=True) if bind else None), self.poll)
 
     def evaluate_program(self, program, values=None):
         """Evaluate a program envelope {"lisse": 1, "expr": ...} (fault bad_core if it isn't one)."""

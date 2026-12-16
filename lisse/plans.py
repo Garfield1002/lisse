@@ -8,10 +8,16 @@ The executor is a loop over an explicit stack of plan frames, written as a gener
 a driver and receives its result (or has the fault thrown in). The sync and async drivers (runtime.py) share it.
 Continuations (`map`, `flat_map`) are pure Lisse functions, run by the machine one at a time: so a plan of any
 depth, or any number of dependent steps, never grows Python's stack.
+
+Given a Turn (the asynchronous driver's time slice), the executor also yields PAUSE when the slice is spent, in a
+continuation (the machine pauses it: Machine.call_sliced) or between plan steps; the driver lets other work run, then
+resumes it. Without one (the sync driver), nothing pauses.
 """
 
-from .values import Fault, Tagged, NONE, Extension, Native, describe, norm, quote, well_formed, equal
-from .machine import Call, TailCall, POLL_EVERY
+from time import monotonic
+
+from .values import Fault, Tagged, NONE, Extension, Pure, Native, describe, norm, quote, well_formed, equal
+from .machine import Call, TailCall, Paused, POLL_EVERY
 from . import stdlib as S
 from . import types as T
 
@@ -58,7 +64,66 @@ def _invoke_gen(cmd, args, named):
 INVOKE = Native("invoke", [("command", True), ("args", True), ("named", True)], _invoke_gen, True)
 
 
+class Composite:
+    """A provider's composite operation (spec/extension.md §4.2) as a value: a Lisse function `fn` (framed: what it
+    gives runs as the composite's invocation) called the way an operation is, with one record. Fields bound by `@`
+    (an interface's `of`, by interfaces.resolve) merge into the record it is given, as a command's do, so a
+    composite implementing an interface receives `{of, ...args}` exactly as a native operation would. Called with
+    one argument and nothing bound, it gets that argument as it is (a composite of any one value); with none, `{}`.
+    `input` (a record type, or None) is checked against the record; `output` (or None) against the result of the
+    Extension it returns."""
+    KIND = "function"
+    __slots__ = ("name", "fn", "input", "output")
+    open_record = True              # `@` binds any field name (its input is a record, maybe undeclared)
+
+    def __init__(self, name, fn, input_=None, output=None):
+        self.name, self.fn, self.input, self.output = name, fn, input_, output
+
+    def apply(self, machine, args, named):
+        return TailCall(COMPOSITE_CALL, [self, list(args), named or {}])
+
+    def params_of(self):
+        if self.input is None or getattr(self.input, "ctor", None) != "Record":
+            return []
+        fields, opt, _ = self.input.args
+        return [(k, k not in opt) for k in fields]
+
+    def __repr__(self):
+        return f"<composite {self.name}>"
+
+
+def _composite_gen(c, args, named):
+    if len(args) > 1:
+        raise Fault("arity", f"{c.name} takes one record ({len(args)} arguments given)")
+    if named:
+        rec = args[0] if args else {}
+        if type(rec) is not dict:
+            raise Fault("type", f"{c.name} takes a record, got {describe(rec)}")
+        for k in rec:
+            if k in named:
+                raise Fault("rebind", f"{quote(k)} is already bound")
+        arg = dict(sorted({**named, **rec}.items()))
+    else:
+        arg = args[0] if args else {}
+    if c.input is not None:
+        arg = yield Call(T.CHECK, [arg, c.input, f"{c.name}: input"])
+    if c.output is None:
+        return TailCall(c.fn, [arg])
+    plan = as_plan((yield Call(c.fn, [arg])))
+    if type(plan) is not Extension:
+        raise Fault("type", f"{c.name}: a composite gives an Extension, got {describe(plan)}")
+    return Extension(("check", c.output, plan, f"{c.name}: output"))
+
+
+COMPOSITE_CALL = Native("composite", [("composite", True), ("args", True), ("named", True)], _composite_gen, True)
+
+
 # ---------------------------------------------------------------------------------------------------- inspection
+
+def as_plan(v):
+    """v, or the Extension it stands for when it is a Pure (a pure value whose context is decided where it runs)."""
+    return Extension(("pure", v.value)) if type(v) is Pure else v
+
 
 SEALED = frozenset({"std.frame", "extension.as_provider"})     # invocations effects reports without their arguments
 
@@ -67,6 +132,7 @@ SEALED = frozenset({"std.frame", "extension.as_provider"})     # invocations eff
 def b_effects(plan):
     """{known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
     dynamic is true when a continuation may add more (a flat_map: what it does depends on a result)."""
+    plan = as_plan(plan)
     if type(plan) is not Extension:
         raise Fault("type", f"effects: expected an Extension, got {describe(plan)}")
     known, dynamic = [], False
@@ -123,6 +189,51 @@ class Invocation:
         self.name, self.args, self.state = name, args, state
 
 
+SLICE = 0.01        # seconds of pure work an asynchronous execution does before it lets other work run (Runtime.slice)
+
+
+class Turn:
+    """The time slice of one asynchronous driver (spec/embedding.md §5): pure work stops at the first check after
+    `deadline` (time.monotonic()); the driver calls reset() whenever it has let the event loop run."""
+    __slots__ = ("slice", "deadline")
+
+    def __init__(self, slice_):
+        self.slice = slice_
+        self.reset()
+
+    def reset(self):
+        self.deadline = monotonic() + self.slice
+
+    def spent(self):
+        return monotonic() >= self.deadline
+
+
+class _Pause:
+    """What the executor yields when its turn's slice is spent: the driver sends back None once other work ran."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return "PAUSE"
+
+
+PAUSE = _Pause()
+
+
+def _call(machine, f, args, turn):
+    """machine.call(f, args), pausing (yield PAUSE) whenever the turn's slice is spent."""
+    if turn is None:
+        return machine.call(f, args)
+    r = machine.call_sliced(f, args, turn.deadline)
+    while type(r) is Paused:
+        try:
+            yield PAUSE
+        except BaseException:           # closed (cancelled) or a fault thrown in while paused: the run is abandoned
+            r.close()
+            raise
+        r = machine.resume(r, turn.deadline)
+    return r
+
+
 class Approval:
     """What the executor asks its driver when it reaches sudo(m): may m run elevated? The driver sends back True or
     False (anything else is False)."""
@@ -171,12 +282,13 @@ class Scope:
         self.active = False
 
 
-def steps(machine, plan, state=None):
+def steps(machine, plan, state=None, turn=None):
     """Run a plan: yields Invocation and Approval requests; the driver sends back each result (an invocation's
     already read and checked against the command's output type) or throws its fault in. Returns the plan's result.
     A failure stops the plan at once (no rollback, no later effect) unless an `attempt` node encloses it. Every
     elevation scope opened here ends when its sudo node is left, however it is left (a result, a fault, the driver
-    closing this generator)."""
+    closing this generator). Given a turn, it also yields PAUSE when the turn's slice is spent (see Turn)."""
+    plan = as_plan(plan)
     if type(plan) is not Extension:
         raise Fault("type", f"execute: expected an Extension, got {describe(plan)}")
     stack = []          # frames: ("map", f) ("bind", f) ("attempt", state) ("check", T, label) ["all", plans, i, acc]
@@ -189,8 +301,11 @@ def steps(machine, plan, state=None):
             try:
                 while True:
                     machine.steps += 1      # plan steps and continuation steps share the machine's poll counter
-                    if poll is not None and machine.steps % POLL_EVERY == 0:
-                        poll()
+                    if (poll is not None or turn is not None) and machine.steps % POLL_EVERY == 0:
+                        if poll is not None:
+                            poll()
+                        if turn is not None and turn.spent():
+                            yield PAUSE
                     if running:
                         node = p.node
                         h = node[0]
@@ -234,9 +349,9 @@ def steps(machine, plan, state=None):
                     fr = stack.pop()
                     h = fr[0]
                     if h == "map":
-                        val = machine.call(fr[1], [val])
+                        val = yield from _call(machine, fr[1], [val], turn)
                     elif h == "bind":
-                        q = machine.call(fr[1], [val])
+                        q = as_plan((yield from _call(machine, fr[1], [val], turn)))
                         if type(q) is not Extension:
                             raise Fault("context", f"an Extension continuation gave {describe(q)}, not an Extension")
                         p, running = q, True
@@ -255,7 +370,7 @@ def steps(machine, plan, state=None):
                         if fr[2] is not None:
                             fr[2].end()
                     else:
-                        val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"])
+                        val = yield from _call(machine, T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"], turn)
             except Fault as fault:
                 if fault.fatal:
                     raise

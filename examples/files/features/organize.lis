@@ -1,0 +1,451 @@
+// Organizing files, like Dolphin's file operations, in pure Lisse over cu-fs (no provider of its own): Move to Trash
+// (freedesktop layout under ROOT/.Trash) with a Trash group (Restore, Delete permanently, Empty trash); Move to /
+// Copy to / Duplicate with name-conflict handling; batch operations on the entries of a folder matching a glob (rename
+// with a counter, find and replace, change extension, move, copy, trash); New from template; Undo of the last
+// rename/move/copy (a journal in ROOT/.Trash).
+//
+// One rule shapes this module (findings/organize.md): under the owner policy rename and remove are `ask`, and a
+// frontend elevates an action only when ux.availability(a, values) is #ask, which it is only when an invocation that
+// needs approval is among those `effects` knows *before* running. So every plan here puts its approvable invocations
+// in a statically known prefix: Extension.sequence / traverse over values known when the action is built (applicative:
+// every element's first invocation is known), never behind a flat_map on something read at run time (monadic: unknown,
+// then not elevated, then denied). What must be read first (a folder's entries, the trash, the undo journal) is read
+// by a *collection* holding the action, so that the action is built from it.
+
+let E = experience;
+let R = p => ref("File", p);
+let pure = x => Extension.pure(x);
+let failing = (code, message) => Extension.flat_map(pure(null), _ => fail({code: code, message: message}));
+
+// ------------------------------------------------------------------------------------------------ names and paths
+
+let parent_of = p => (let parts = split(p, "/"); let d = join(take(parts, len(parts) - 1), "/"); if d == "" then "/" else d);
+let join_path = (dir, name) => (if dir == "/" then "" else dir) + "/" + name;
+let chars = s => split(s, "");
+let rel = (root, p) => if p == root then "/" else join(drop(chars(p), len(root)), "");
+let abs = (root, shown) => if shown == "/" || shown == "" then root else root + (if starts_with(shown, "/") then "" else "/") + shown;
+let trash_dir = root => root + "/.Trash";
+
+// a name's stem and extension ("a.tar.gz": "a.tar", ".gz"; ".bashrc": ".bashrc", "")
+let split_ext = name => (
+  let parts = split(name, ".");
+  if len(parts) <= 1 || (len(parts) == 2 && parts[0] == "") then {stem: name, ext: ""}
+  else {stem: join(take(parts, len(parts) - 1), "."), ext: "." + parts[len(parts) - 1]});
+
+// "a.txt", 2 -> "a (2).txt" (Dolphin's "keep both")
+let numbered = (name, n) => (let s = split_ext(name); s.stem + " (" + str(n) + ")" + s.ext);
+// "a.txt" -> "a copy.txt", "a copy 2.txt"
+let copy_name = (name, n) => (let s = split_ext(name); s.stem + " copy" + (if n <= 1 then "" else " " + str(n)) + s.ext);
+
+// a glob (* and ?) matching a whole name, over character lists. Linear backtracking: only to the last * seen (st: the
+// pattern index after it, sj: where in the name it resumes), so that "*a*a*a*b" can't take exponential time
+letrec glob_at = (p, s, i, j, st, sj) =>
+  if j < len(s) && i < len(p) && p[i] != "*" && (p[i] == "?" || p[i] == s[j]) then glob_at(p, s, i + 1, j + 1, st, sj)
+  else if i < len(p) && p[i] == "*" then glob_at(p, s, i + 1, j, i + 1, j)
+  else if j < len(s) then st >= 0 && glob_at(p, s, st, sj + 1, st, sj + 1)
+  else all(drop(p, i), c => c == "*");
+let glob = (pattern, name) => glob_at(chars(pattern), chars(name), 0, 0, -1, 0);
+
+let repeat = (s, n) => join(map(range(n), _ => s), "");
+let zero_pad = (n, width) => (let t = str(n); repeat("0", width - len(t)) + t);
+
+// "photo ###" with 7 -> "photo 007": the first run of # is the counter, as wide as the run (other #s are kept)
+let counter_name = (pattern, n) => match text.index_of(pattern, "#") {
+  none => pattern + " " + str(n),
+  some(i) => (
+    let cs = chars(pattern);
+    letrec end_of = j => if j < len(cs) && cs[j] == "#" then end_of(j + 1) else j;
+    let j = end_of(i);
+    text.slice(pattern, 0, i) + zero_pad(n, j - i) + text.slice(pattern, j))
+};
+
+// ------------------------------------------------------------------------------------------------ percent-encoding
+
+// freedesktop .trashinfo paths are URI-escaped: every byte but unreserved ones and "/" as %XX
+let HEX = chars("0123456789ABCDEF");
+let plain_byte = b => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 ||
+                      b == 95 || b == 126 || b == 47;
+let pct = s => join(map(bytes.to_list(bytes.from_text(s)), b =>
+  if plain_byte(b) then bytes.text(bytes.from_list([b])) else "%" + HEX[floor(b / 16)] + HEX[b % 16]), "");
+let hex_value = c => match find(range(16), k => HEX[k] == upper(c)) { some(k) => k, none => 0 };
+letrec unpct_at = (cs, i, out) =>
+  if i >= len(cs) then out
+  else if cs[i] == "%" && i + 2 < len(cs) + 0 && i + 2 <= len(cs) - 1
+  then unpct_at(cs, i + 3, concat([out, [hex_value(cs[i + 1]) * 16 + hex_value(cs[i + 2])]]))
+  else unpct_at(cs, i + 1, concat([out, bytes.to_list(bytes.from_text(cs[i]))]));
+let unpct = s => bytes.text_lossy(bytes.from_list(unpct_at(chars(s), 0, [])));
+
+// ------------------------------------------------------------------------------------------------ small plans
+
+let write_text = E.write_text;
+
+// The standard interfaces (coreutils/lib/interfaces.lis), by id: the module `iface` (their values) and `cu` (the
+// generic consumers: cu.cp, cu.cp_r, cu.rm) can't be loaded here (server.py's loader serves examples/files only), so
+// what is used of cu is ported below. Only where no approval is needed: interfaces.resolve is a standard operation,
+// and a plan whose first invocation is one is #unknown to ux.availability, so never elevated (findings/organize.md).
+let I = {Stat: "cu.entry:Stat", Listable: "cu.tree:Listable", Creatable: "cu.tree:Creatable",
+         Openable: "cu.content:Openable", Writable: "cu.content:Writable", Removable: "cu.entry:Removable"};
+let via = (i, r, f) => Extension.flat_map(interfaces.resolve(i, r), f);
+let is_container = e => e?.container ?? (e.kind == "dir");
+
+// remove a file, a link, or a folder with everything in it (cu.rm(r, true)). Plain fs operations, not Removable /
+// Listable: this runs in approvable plans (Delete permanently, Empty trash), whose first invocation must be the
+// provider's own operation
+letrec rm_tree = (p, kind) => if kind != "dir" then fs.remove({of: R(p)}) else do Extension {
+  kids <- fs.list({of: R(p)});
+  _ <- traverse(kids, k => rm_tree(k.ref.ref, k.kind), Extension);
+  <- fs.remove({of: R(p)})
+};
+
+// cu.cp: src's bytes into dst (Openable -> Writable), natively piped by stream.copy; the destination first
+let cp = (src, dst) => do Extension {
+  w <- interfaces.resolve(I.Writable, dst);
+  out <- w.create();
+  o <- interfaces.resolve(I.Openable, src);
+  rd <- o.open();
+  <- stream.copy(rd, out)
+};
+
+// cu.cp_r, trimmed: src (a Ref of any provider: Stat, and Listable when a container) copied into the container
+// `into` (Creatable) as `name`, which must not exist (the caller decides conflicts); links and other kinds are
+// skipped. Carries on past what fails below, like cp -r: {files, dirs, skipped, errors}, never a silently partial tree
+let zero = {files: 0, dirs: 0, skipped: [], errors: []};
+let add = (a, b) => {files: a.files + b.files, dirs: a.dirs + b.dirs, skipped: concat([a.skipped, b.skipped]),
+                      errors: concat([a.errors, b.errors])};
+letrec cp_r = (src, kind, into, name) => via(I.Creatable, into, c =>
+  if is_container({kind: kind}) then do Extension {
+    d <- c.mkdir({name: name});
+    kids <- via(I.Listable, src, l => l.list());
+    rs <- traverse(kids, k => Extension.map(attempt(cp_r(k.ref, k.kind, d, k.name)), r =>
+      match r { ok(x) => x, err(e) => merge(zero, {errors: [k.ref.ref + ": " + e.code + " " + e.message]}) }), Extension);
+    <- pure(reduce(rs, merge(zero, {dirs: 1}), add))
+  }
+  else if kind == "file" then do Extension {
+    dst <- c.child({name: name});
+    _ <- cp(src, dst);
+    <- pure(merge(zero, {files: 1}))
+  }
+  else pure(merge(zero, {skipped: [src.ref]})));
+// copy the entry at path src (of kind) to the path dst (in an existing folder), refusing a folder into itself
+let copy_tree = (src, kind, dst) =>
+  if starts_with(dst + "/", src + "/") then pure(merge(zero, {errors: [dst + ": inside " + src]}))
+  else cp_r(R(src), kind, R(parent_of(dst)), E.base(dst));
+
+let stat = r => via(I.Stat, r, d => d.stat());
+let exists = p => Extension.map(attempt(stat(R(p))), x => match x { ok(_) => true, err(_) => false });
+let kind_of = p => Extension.map(stat(R(p)), s => s.kind);
+
+// the first free name in dir among name_at(1), name_at(2), ... (read at run time: a dynamic step)
+letrec free_name = (dir, name_at, n) => Extension.flat_map(exists(join_path(dir, name_at(n))), taken =>
+  if !taken then pure(name_at(n)) else if n > 999 then failing("exists", "no free name for " + name_at(1))
+  else free_name(dir, name_at, n + 1));
+
+// one line of a report: what happened to one entry
+let line = (root, from, to, result) => {from: rel(root, from), to: if to == "" then "" else rel(root, to), result: result};
+let failed = r => starts_with(r.result, "error") || r.result == "conflict";
+// a single entry's action fails when its line says it failed (so the frontend shows a fault, not a table)
+let or_fault = m => Extension.flat_map(m, rs => match find(rs, failed) {
+  some(r) => failing(if r.result == "conflict" then "exists" else "failed", r.from + " -> " + r.to + ": " + r.result +
+                     (if r.result == "conflict" then " (run again choosing skip, keep both or overwrite)" else "")),
+  none => pure(rs)
+});
+
+// ------------------------------------------------------------------------------------------------ undo journal
+
+// the last rename/move/copy, so that it can be undone: lines "rename\tFROM\tTO" (undo: rename TO back to FROM) or
+// "copy\tTO\tKIND" (undo: remove TO), paths %-escaped. It lives in .Trash (a feature can store nothing outside
+// the root without a provider of its own). Written after the operations, from their outcome: that write is a
+// stream, so it makes the plan dynamic (findings: an exact approval becomes "and what they lead to")
+let journal_path = root => trash_dir(root) + "/organize-undo";
+let ensure_trash = root => Extension.sequence([attempt(fs.mkdir({of: R(trash_dir(root))})),
+  attempt(fs.mkdir({of: R(trash_dir(root) + "/files")})), attempt(fs.mkdir({of: R(trash_dir(root) + "/info")}))]);
+let journal = (root, entries) => if len(entries) == 0 then pure(null) else do Extension {
+  _ <- ensure_trash(root);
+  <- write_text(R(journal_path(root)), join(map(entries, x => join(map(x, pct), "\t")), "\n") + "\n")
+};
+// a report (lines with abs paths kept aside) -> journal entries
+let journaled = (root, plans) => Extension.flat_map(plans, done => Extension.map(
+  journal(root, flat_map(done, d => d.undo)), _ => map(done, d => d.line)));
+
+// ------------------------------------------------------------------------------------------------ move, copy
+
+// move the entry at src into the folder dest_dir: the rename is the plan's first invocation (statically known, so
+// approvable); a conflict is handled after it fails with `exists` ("ask": report it; "skip"; "keep both": a numbered
+// name; "overwrite": remove what is there, a file only). Gives {line, undo}
+let CONFLICT = ["ask", "skip", "keep both", "overwrite"];
+let move_one = (root, src, dest_dir, name, on_conflict) => (
+  let to = join_path(dest_dir, name);
+  let done = t => {line: line(root, src, t, "moved"), undo: [["rename", src, t]]};
+  let error = (t, e) => {line: line(root, src, t, "error: " + e.code + " " + e.message), undo: []};
+  let renamed = t => Extension.map(attempt(fs.rename({of: R(src), to: R(t)})), r => match r { ok(_) => done(t), err(e) => error(t, e) });
+  if dest_dir == parent_of(src) && name == E.base(src) then pure({line: line(root, src, to, "unchanged"), undo: []})
+  else Extension.flat_map(attempt(fs.rename({of: R(src), to: R(to)})), r => match r {
+    ok(_) => pure(done(to)),
+    err(e) => if e.code != "exists" then pure(error(to, e))
+      else if on_conflict == "skip" then pure({line: line(root, src, to, "skipped (exists)"), undo: []})
+      else if on_conflict == "keep both" then Extension.flat_map(free_name(dest_dir, n => numbered(name, n), 2), n => renamed(join_path(dest_dir, n)))
+      else if on_conflict == "overwrite" then Extension.flat_map(kind_of(to), k =>
+        if k == "dir" then pure({line: line(root, src, to, "error: a folder is there (not overwritten)"), undo: []})
+        else Extension.flat_map(fs.remove({of: R(to)}), _ => renamed(to)))
+      else pure({line: line(root, src, to, "conflict"), undo: []})
+  }));
+
+// copy the entry at src (of kind) into dest_dir as name, with the same conflict choices. Gives {line, undo}
+let copy_one = (root, src, kind, dest_dir, name, on_conflict) => (
+  let to = join_path(dest_dir, name);
+  let copied = t => Extension.map(attempt(copy_tree(src, kind, t)), r => match r {
+    ok(c) => {line: line(root, src, t, if len(c.errors) == 0 && len(c.skipped) == 0 then "copied"
+               else "error: partly copied: " + join(concat([c.errors, map(c.skipped, s => s + ": skipped")]), "; ")),
+               undo: if c.files + c.dirs > 0 then [["copy", t, kind]] else []},    // nothing made: nothing to undo
+    err(e) => {line: line(root, src, t, "error: " + e.code + " " + e.message), undo: []}
+  });
+  Extension.flat_map(exists(to), taken =>
+    if !taken then copied(to)
+    else if on_conflict == "skip" then pure({line: line(root, src, to, "skipped (exists)"), undo: []})
+    else if on_conflict == "keep both" then Extension.flat_map(free_name(dest_dir, n => numbered(name, n), 2), n => copied(join_path(dest_dir, n)))
+    else if on_conflict == "overwrite" then Extension.flat_map(kind_of(to), k =>
+      if k == "dir" || kind == "dir" then pure({line: line(root, src, to, "error: folders are not overwritten"), undo: []})
+      else copied(to))                    // fs.create replaces a file in place (written aside, renamed when closed)
+    else pure({line: line(root, src, to, "conflict"), undo: []})));
+
+// ------------------------------------------------------------------------------------------------ trash
+
+// move the entry at src to ROOT/.Trash/files/NAME and write .Trash/info/NAME.trashinfo (freedesktop.org Trash
+// spec). The rename comes first (the spec writes the info file first, to reserve the name: a write is a stream, and
+// anything after it is unknown before running, so the rename would no longer be approvable). The deletion date is
+// the .Trash/files folder's modification time after the rename: Lisse has no clock. Gives {line, undo: []}
+let trash_one = (root, src) => (
+  let T = trash_dir(root);
+  let name = E.base(src);
+  let info = (n, when) => "[Trash Info]\nPath=" + pct(src) + "\nDeletionDate=" + when + "\n";
+  let iso = t => time.format(t, "%Y-%m-%dT%H:%M:%S");
+  let record = n => do Extension {
+    s <- fs.stat({of: R(T + "/files")});
+    _ <- write_text(R(T + "/info/" + n + ".trashinfo"), info(n, match s.modified { known(t) => iso(t), _ => "" }));
+    <- pure({line: line(root, src, T + "/files/" + n, "trashed"), undo: []})
+  };
+  letrec retry = n => if n > 999 then failing("exists", "no free name in the trash for " + name)
+    else Extension.flat_map(attempt(fs.rename({of: R(src), to: R(T + "/files/" + numbered(name, n))})), r => match r {
+      ok(_) => record(numbered(name, n)),
+      err(e) => if e.code == "exists" then retry(n + 1) else pure({line: line(root, src, "", "error: " + e.code + " " + e.message), undo: []})
+    });
+  Extension.flat_map(attempt(fs.rename({of: R(src), to: R(T + "/files/" + name)})), r => match r {
+    ok(_) => record(name),
+    err(e) => if e.code == "exists" then retry(2)
+      else pure({line: line(root, src, "", "error: " + e.code + " " + e.message), undo: []})
+  }));
+
+// the trash's items: [{name (in files/), path (original), date, kind}], read-only
+let parse_info = text => (
+  let field = k => match find(split(text, "\n"), l => starts_with(l, k + "=")) {
+    some(l) => join(drop(chars(l), len(k) + 1), ""), none => "" };
+  {path: unpct(field("Path")), date: replace(field("DeletionDate"), "T", " ")});
+let trashed = root => (
+  let T = trash_dir(root);
+  Extension.flat_map(attempt(fs.list({of: R(T + "/files")})), r => match r {
+    err(_) => pure([]),
+    ok(es) => traverse(es, e => Extension.map(attempt(fs.get({of: R(T + "/info/" + e.name + ".trashinfo")})), i =>
+      merge({name: e.name, kind: e.kind}, match i { ok(text) => parse_info(text), err(_) => {path: "", date: ""} })), Extension)
+  }));
+
+// ------------------------------------------------------------------------------------------------ batch plans
+
+// one statically known rename per entry; each attempted, so a failure is reported and the rest goes on. Names that
+// would collide are refused before anything runs (a pre-flight check: ux.perform builds the plan, so the fault comes
+// before any rename); when a new name is another entry's old name, renames go through temporary names (two phases)
+// existing: the names of every entry of dir (selected or not)
+let rename_plan = (root, dir, pairs, existing) => (
+  let changed = filter(pairs, p => p.from != p.to);
+  let names = map(changed, p => p.to);
+  let olds = map(changed, p => p.from);
+  let all_names = concat([existing, map(pairs, p => p.from)]);
+  let clash = filter(names, n => n == "" || n == "." || n == ".." || contains(n, "/") || count(names, m => m == n) > 1 ||
+                                 (any(all_names, o => o == n) && !any(olds, o => o == n)));
+  // shown: the name the report gives as the source (step 2 renames a temporary name: the report shows the original)
+  let one = (a, b, final, shown = a) => Extension.map(attempt(fs.rename({of: R(join_path(dir, a)), to: R(join_path(dir, b))})), r =>
+    match r { ok(_) => {line: line(root, join_path(dir, shown), join_path(dir, b), if final then "renamed" else "renamed (step 1)"),
+                         undo: [["rename", join_path(dir, a), join_path(dir, b)]]},
+              err(e) => {line: line(root, join_path(dir, shown), join_path(dir, b), "error: " + e.code + " " + e.message), undo: []} });
+  let chained = any(names, n => any(olds, o => o == n));
+  // a temporary name no entry has and no new name is (else step 1 fails and step 2 renames that entry instead)
+  let reserved = concat([all_names, names]);
+  letrec free_tmp = t => if any(reserved, o => o == t) then free_tmp(t + "~") else t;
+  let tmp = i => free_tmp(".organize-" + str(i) + "~");
+  if len(clash) > 0 then failing("conflict", "these new names collide or are taken: " + join(unique(clash), ", ") +
+                                 " (nothing was renamed)")
+  else if !chained then Extension.sequence(map(changed, p => one(p.from, p.to, true)))
+  else Extension.map(Extension.sequence(concat([
+      map(range(len(changed)), i => one(changed[i].from, tmp(i), false)),
+      map(range(len(changed)), i => one(tmp(i), changed[i].to, true, changed[i].from))])),
+    // every row's undo, step 1's too, in the order they ran (undone in reverse: step 2's first), on the first row
+    rs => (let all_undo = flat_map(rs, x => x.undo);
+           let finals = filter(rs, x => x.line.result != "renamed (step 1)");
+           map(range(len(finals)), i => {line: finals[i].line, undo: if i == 0 then all_undo else []}))));
+
+let matching = (es, pattern) => filter(es, e => e.name != ".Trash" && glob(if pattern == "" then "*" else pattern, e.name));
+
+// ------------------------------------------------------------------------------------------------ inputs
+// Every optional parameter has an input `default` too: ux.perform passes values positionally up to the first one
+// not given, so without it a value given after a gap (`only` without `replace_with`) would be dropped silently
+
+// destination folders under root, as shown paths ("/", "/docs"), read-only; the trash isn't one
+let folders = root => Extension.map(fs.find({of: R(root), name: "*"}), r =>
+  concat([["/"], map(filter(r.items, i => i.kind == "dir" && !starts_with(i.ref.ref + "/", trash_dir(root) + "/")),
+                     i => rel(root, i.ref.ref))]));
+let dest_input = root => {title: "Destination folder", options: folders(root), default: "/"};
+let conflict_input = {title: "If the name is taken", options: CONFLICT, default: "ask",
+                      description: "ask: stop and say so (run again with another choice)"};
+let report = {result: "table"};
+
+// Every action here is a Lisse function (it composes operations), so its availability can't be judged ahead:
+// `requires` names the operation a policy decides it by (spec/ux.md §2: a rename for moves, a create for copies, a
+// remove for deletions), so a guest sees it refused before giving inputs and the owner is asked for approval.
+
+// ------------------------------------------------------------------------------------------------ per entry
+
+let entry_actions = (dir, e, root) => (
+  let src = e.ref.ref;
+  [ux.group({id: "organize", title: "Organize", icon: "folder-move", hints: {collapsed: true}, children: [
+    ux.action({id: "move-to-trash", requires: fs.rename @ {of: e.ref, to: e.ref}, title: "Move to Trash", icon: "trash",
+               description: "to " + rel(root, trash_dir(root)) + ", from where it can be restored",
+               effect: () => or_fault(journaled(root, Extension.map(Extension.sequence([ensure_trash(root),
+                 trash_one(root, src)]), xs => [xs[1]]))),
+               hints: {placement: "menu", shortcut: "Delete", result: "table"}}),
+    ux.action({id: "move-to", requires: fs.rename @ {of: e.ref, to: e.ref}, title: "Move to…", effect: (dest: Str, on_conflict: Str = "ask") =>
+                 or_fault(journaled(root, Extension.map(move_one(root, src, abs(root, dest), e.name, on_conflict), x => [x]))),
+               inputs: {dest: dest_input(root), on_conflict: conflict_input}, hints: {placement: "menu", result: "table"}}),
+    ux.action({id: "copy-to", requires: fs.create @ {of: e.ref}, title: "Copy to…", effect: (dest: Str, on_conflict: Str = "ask") =>
+                 or_fault(journaled(root, Extension.map(copy_one(root, src, e.kind, abs(root, dest), e.name, on_conflict), x => [x]))),
+               inputs: {dest: dest_input(root), on_conflict: conflict_input}, hints: {placement: "menu", result: "table"}}),
+    ux.action({id: "duplicate", requires: fs.create @ {of: e.ref}, title: "Duplicate", description: "a copy next to it, named \"" + copy_name(e.name, 1) + "\"",
+               effect: () => or_fault(journaled(root, Extension.flat_map(free_name(dir, n => copy_name(e.name, n), 1), n =>
+                 Extension.map(copy_one(root, src, e.kind, dir, n, "ask"), x => [x])))),
+               hints: {placement: "menu", shortcut: "Ctrl+D", result: "table"}})
+  ]})]);
+
+let file = (dir, e, root) => if starts_with(e.ref.ref + "/", trash_dir(root) + "/") then [] else entry_actions(dir, e, root);
+
+// ------------------------------------------------------------------------------------------------ per folder
+
+// a folder's batch operations: a collection of one item, built from the folder's entries as read now, so that each
+// action's plan is built from known names (Lisse UX has no selection: a glob selects)
+let batch = (path, root) => (
+  let item = es => ux.group({id: "all", title: "Matching entries (" + str(len(es)) + " here)", children: [
+    ux.information({id: "names", title: "Entries", value: map(es, e => e.name), hints: {format: "chips"}}),
+    ux.action({id: "rename-counter", requires: fs.rename @ {of: R(path), to: R(path)}, title: "Rename with counter", description: "\"photo ###\": photo 001, photo 002… in name order",
+      effect: (pattern: Str, only: Str = "*", start: Int = 1, keep_extension: Bool = true) => (
+        let sel = matching(es, only);
+        journaled(root, rename_plan(root, path, map(range(len(sel)), i => {from: sel[i].name,
+          to: counter_name(pattern, start + i) + (if keep_extension then split_ext(sel[i].name).ext else "")}), map(es, e => e.name)))),
+      inputs: {pattern: {title: "New name", default: "file ###"}, only: {title: "Entries matching", default: "*"},
+               start: {title: "Start at", default: 1}, keep_extension: {title: "Keep extensions", default: true}},
+      hints: {result: "table"}}),
+    ux.action({id: "find-replace", requires: fs.rename @ {of: R(path), to: R(path)}, title: "Find and replace in names",
+      effect: (find: Str, replace_with: Str = "", only: Str = "*") => journaled(root, rename_plan(root, path,
+        map(matching(es, only), e => {from: e.name, to: replace(e.name, find, replace_with)}), map(es, e => e.name))),
+      inputs: {find: {title: "Find"}, replace_with: {title: "Replace with", default: ""},
+               only: {title: "Entries matching", default: "*"}},
+      hints: {result: "table"}}),
+    ux.action({id: "change-extension", requires: fs.rename @ {of: R(path), to: R(path)}, title: "Change extension",
+      effect: (from: Str, to: Str) => (
+        let dot = x => if x == "" || starts_with(x, ".") then x else "." + x;
+        journaled(root, rename_plan(root, path, map(filter(es, e => e.kind != "dir" && split_ext(e.name).ext == dot(from)),
+          e => {from: e.name, to: split_ext(e.name).stem + dot(to)}), map(es, e => e.name)))),
+      inputs: {from: {title: "From (e.g. jpeg)"}, to: {title: "To (e.g. jpg)"}}, hints: {result: "table"}}),
+    ux.action({id: "move-matching", requires: fs.rename @ {of: R(path), to: R(path)}, title: "Move matching to…",
+      effect: (only: Str, dest: Str, on_conflict: Str = "ask") => journaled(root, Extension.sequence(
+        map(matching(es, only), e => move_one(root, e.ref.ref, abs(root, dest), e.name, on_conflict)))),
+      inputs: {only: {title: "Entries matching"}, dest: dest_input(root), on_conflict: conflict_input},
+      hints: {result: "table"}}),
+    ux.action({id: "copy-matching", requires: fs.create @ {of: R(path)}, title: "Copy matching to…",
+      effect: (only: Str, dest: Str, on_conflict: Str = "ask") => journaled(root, Extension.sequence(
+        map(matching(es, only), e => copy_one(root, e.ref.ref, e.kind, abs(root, dest), e.name, on_conflict)))),
+      inputs: {only: {title: "Entries matching"}, dest: dest_input(root), on_conflict: conflict_input},
+      hints: {result: "table"}}),
+    ux.action({id: "trash-matching", requires: fs.rename @ {of: R(path), to: R(path)}, title: "Move matching to Trash", confirm: true,
+      effect: (only: Str) => Extension.map(Extension.sequence(concat([[ensure_trash(root)],
+        map(matching(es, only), e => trash_one(root, e.ref.ref))])), xs => map(drop(xs, 1), x => x.line)),
+      inputs: {only: {title: "Entries matching"}}, hints: {result: "table"}})
+  ]});
+  ux.collection({id: "batch", title: "Batch", items: Extension.map(fs.list({of: R(path)}), es => [es]),
+                 key: _ => "all", item: item, hints: {collapsed: true}}));
+
+// templates: entries of ROOT/Templates (Dolphin: ~/Templates), copied here under a new name
+let templates = root => Extension.map(attempt(fs.list({of: R(root + "/Templates")})), r => match r {
+  ok(es) => map(es, e => e.name), err(_) => [] });
+let from_template = (path, root) => ux.action({id: "new-from-template", requires: fs.create @ {of: R(path)}, title: "New from template",
+  description: "a copy of an entry of /Templates", icon: "document-new",
+  effect: (template: Str, name: Str = "") => or_fault(Extension.flat_map(kind_of(root + "/Templates/" + template), k =>
+    Extension.map(copy_one(root, root + "/Templates/" + template, k, path, if name == "" then template else name, "ask"),
+                  x => [x.line]))),
+  inputs: {template: {title: "Template", options: templates(root)}, name: {title: "Name (default: the template's)"}},
+  hints: {placement: "toolbar"}});
+
+let folder = (path, root) => if starts_with(path + "/", trash_dir(root) + "/") then []
+  else concat([[batch(path, root), from_template(path, root)], if path == root then [] else entry_actions(parent_of(path),
+    {ref: R(path), name: E.base(path), kind: "dir"}, root)]);
+
+// ------------------------------------------------------------------------------------------------ root: trash, undo
+
+let trash_group = root => (
+  let T = trash_dir(root);
+  let item = t => (
+    let at = T + "/files/" + t.name;
+    let info = T + "/info/" + t.name + ".trashinfo";
+    ux.group({id: t.name, title: (if t.path == "" then t.name else E.base(t.path)), icon: if t.kind == "dir" then "folder" else "file",
+      children: [
+        ux.information({id: "original", title: "Original location", value: if t.path == "" then "(no .trashinfo)" else rel(root, t.path)}),
+        ux.information({id: "deleted", title: "Deleted", value: t.date, hints: {format: "text"}}),
+        // two renames/removes, both known: the approval names exactly them
+        ux.action({id: "restore", requires: fs.rename @ {of: R(at), to: R(at)}, title: "Restore", description: "back to " + rel(root, t.path),
+          effect: () => if t.path == "" then failing("not_found", t.name + ": no .trashinfo, no original location")
+            else Extension.map(Extension.sequence([fs.rename({of: R(at), to: R(t.path)}), fs.remove({of: R(info)})]),
+                               _ => [line(root, at, t.path, "restored")]),
+          hints: {primary: true, result: "table"}}),
+        ux.action({id: "restore-as", requires: fs.rename @ {of: R(at), to: R(at)}, title: "Restore as…", description: "under another name, in its original folder",
+          effect: (name: Str) => Extension.map(Extension.sequence([fs.rename({of: R(at), to: R(join_path(parent_of(t.path), name))}),
+                                                                   fs.remove({of: R(info)})]),
+                                               _ => [line(root, at, join_path(parent_of(t.path), name), "restored")]),
+          inputs: {name: {title: "Name", default: E.base(t.path)}}}),
+        // the content first (a folder: listed, so "and what they lead to"), the info last: a failure keeps the item
+        ux.action({id: "delete-permanently", requires: fs.remove @ {of: R(at)}, title: "Delete permanently", confirm: true,
+          effect: () => Extension.map(Extension.sequence([rm_tree(at, t.kind), attempt(fs.remove({of: R(info)}))]),
+                                      _ => [line(root, at, "", "deleted")]),
+          hints: {result: "table"}})
+      ]}));
+  ux.group({id: "trash", title: "Trash", icon: "trash", hints: {role: "sidebar"}, children: [
+    ux.collection({id: "items", title: "Trashed", items: trashed(root), key: t => t.name, item: item,
+                   hints: {layout: "table", columns: ["original", "deleted"]}}),
+    // renaming .Trash away first: an approvable first step (listing first would make the whole plan unknown, then
+    // denied), and the trash looks empty at once even if removing takes long or fails half-way
+    ux.action({id: "empty", requires: fs.remove @ {of: R(T)}, title: "Empty trash", confirm: true, icon: "trash-empty",
+      effect: () => (let gone = root + "/.Trash-emptying"; Extension.map(Extension.sequence([
+          attempt(rm_tree(gone, "dir")), fs.rename({of: R(T), to: R(gone)}), rm_tree(gone, "dir")]), _ => null)),
+      hints: {placement: "toolbar"}})
+  ]}));
+
+// the journal, read now: [[op, a, b]]
+let journal_entries = root => Extension.map(attempt(fs.get({of: R(journal_path(root))})), r => match r {
+  ok(text) => map(filter(split(text, "\n"), l => l != ""), l => map(split(l, "\t"), unpct)), err(_) => [] });
+
+// Undo (Dolphin's Ctrl+Z, one level): the last journal, read by a collection of at most one item, so that the
+// inverse plan is built from it and known before it runs (the approval names every rename back)
+let undo_group = root => ux.collection({id: "undo", title: "Undo", hints: {role: "toolbar"},
+  items: Extension.map(journal_entries(root), js => if len(js) == 0 then [] else [js]), key: _ => "last",
+  item: js => ux.group({id: "last", title: "Last operation: " + str(len(js)) + " change" + (if len(js) == 1 then "" else "s"),
+    children: [
+      ux.information({id: "changes", title: "Changes", value: map(js, j => if j[0] == "rename"
+        then {op: "renamed", from: rel(root, j[1]), to: rel(root, j[2])} else {op: "copied", from: "", to: rel(root, j[1])}),
+        hints: {format: "table"}}),
+      ux.action({id: "undo", requires: fs.rename @ {of: R(root), to: R(root)}, title: "Undo", hints: {shortcut: "Ctrl+Z", result: "table"},
+        effect: () => Extension.map(Extension.sequence(concat([
+            map(reverse(js), j => if j[0] == "rename"
+              then Extension.map(attempt(fs.rename({of: R(j[2]), to: R(j[1])})), r =>
+                line(root, j[2], j[1], match r { ok(_) => "renamed back", err(e) => "error: " + e.code + " " + e.message }))
+              else Extension.map(attempt(rm_tree(j[1], j[2])), r =>
+                line(root, j[1], "", match r { ok(_) => "copy removed", err(e) => "error: " + e.code + " " + e.message }))),
+            [fs.remove({of: R(journal_path(root))})]])),
+          xs => take(xs, len(xs) - 1))})
+    ]})});
+
+let root = root => [trash_group(root), undo_group(root)];

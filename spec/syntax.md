@@ -93,9 +93,10 @@ From loosest to tightest; all left-associative but `??`.
 | 4 | `&&` | `["if", a, ["if", b, true, false], false]` |
 | 5 | `==` `!=`, `x is #t` | `eq`, `neq`; `is_tag(x, "t")` |
 | 6 | `<` `<=` `>` `>=` | `lt`, `lte`, `gt`, `gte` |
-| 7 | `??` | `or_else(a, () => b)`: `b` only when `a` is none (right-associative) |
-| 8 | `+` `-` | `add`, `sub` |
-| 9 | `*` `/` `%` | `mul`, `div`, `mod` |
+| 7 | `\|` | `Union(a, b)`, a chain `a \| b \| c` one `Union(a, b, c)` (a union of types, as in a type) |
+| 8 | `??` | `or_else(a, () => b)`: `b` only when `a` is none (right-associative) |
+| 9 | `+` `-` | `add`, `sub` |
+| 10 | `*` `/` `%` | `mul`, `div`, `mod` |
 | prefix | `!` `-` | `not`, `neg` (`-5` is the number) |
 | postfix | `.f` `?.f` `[i]` `(args)` `@ r` | `get(x, "f")`, `get_opt(x, "f")`, `get(x, i)`, a call, `bind(f, r)` |
 
@@ -117,7 +118,7 @@ parser writes `lisse:add` instead, a name only the library has, so operators alw
 | `if c then a else b` | `["if", c, a, b]` |
 | `match x { p => e, ... }` | `["match", x, [p, e], ...]` |
 | `{a: Int, b?: Str}`, `{a: Int, ...}` | `Record({a: Int, b: Str}, {optional: ["b"], open: false})` (a type) |
-| `List<Int>`; in an annotation also `(Int, Str) -> Bool`, `A \| B` | `List(Int)`, `Fn([Int, Str], Bool)`, `Union(A, B)` |
+| `List<Int>`, `A \| B`; in an annotation also `(Int, Str) -> Bool` | `List(Int)`, `Union(A, B)`, `Fn([Int, Str], Bool)` |
 
 **`do` blocks.** `do M { x <- m; let y = e; f(x, y) }` sequences computations in the dictionary `M` (spec/
 dictionaries.md): `x <- m` binds a result, `let` binds a value, `m;` runs `m` and ignores its result, the last line
@@ -145,8 +146,11 @@ parameter `_` names.
   matched brackets, never by trying one reading and then the other, so parsing takes linear time.
 * `x <- m` in a `do` block is a binding; anywhere else `<-` is an error (write `a < -1` to compare).
 * `{`: in an expression, a record, or a record type if it has `b?:` or `...`.
-* Function types `(A) -> B` and unions `A | B` are written only where a type is expected (after `:`); as a value,
-  write `Fn([A], B)` and `Union(A, B)`.
+* Function types `(A) -> B` are written only where a type is expected (after `:`); as a value, write `Fn([A], B)`.
+  A union `A | B` is written anywhere: in a type it is the type grammar's, in an expression the operator `|` (§3),
+  so `{a: Str | Null}` and `let T = Str | Null` are types too, and so are type strings a provider declares
+  (`input: "{a: Str | Null}"`, read as expressions). In an expression `|` binds tighter than comparisons:
+  `Str | Null == Union(Str, Null)` is `true`. `||` is still the Boolean or.
 
 ## 6. Limits
 

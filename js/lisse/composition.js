@@ -11,7 +11,7 @@
   const { Fault, Tagged, NONE, NOPAY, Extension, describe, well_formed, norm, cp_compare } = L.values;
   const T = L.types;
   const R = L.refs;
-  const { Invocation, State, steps, to_host, H } = L.plans;
+  const { Invocation, State, as_plan, steps, to_host, H } = L.plans;
   const { is_rec, rec_keys, rec_get, is_thenable } = H;
   const { Context, Execution, Operation, StreamHandle, Watch, TaskPromise, Handle, Bytes, END, _then } = L.extension;
   const HS = L.hosting;
@@ -85,11 +85,16 @@
       return e;
     }
 
-    /* Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity). */
-    ending(lifetime) {
-      const out = Array.from(this.entries.values()).filter(e => e.lifetime[0] === lifetime[0] && e.lifetime[1] === lifetime[1]);
+    /* Remove and give the entries pred(entry) holds for. */
+    take(pred) {
+      const out = Array.from(this.entries.values()).filter(pred);
       for (const e of out) this.entries.delete(_key(e.ref));
       return out;
+    }
+
+    /* Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity). */
+    ending(lifetime) {
+      return this.take(e => e.lifetime[0] === lifetime[0] && e.lifetime[1] === lifetime[1]);
     }
 
     remove(e) { this.entries.delete(_key(e.ref)); }
@@ -209,16 +214,19 @@
     },
 
     /* End a handle: a runtime resource's provider is told; a live handle is closed (a writer aborted). Gives the
-       promises of asynchronous releases. */
-    _release_entry(e) {
+       promises of asynchronous releases. tables: {rinfo, names} to read the resource type's release and names from
+       (unregister gives the ones its provider was registered with; null: the current ones). */
+    _release_entry(e, tables = null) {
       e.released = true;
       const out = [];
       try {
         let r = null;
         if (e.kind === "resource") {
-          const info = this.rinfo.get(e.ref.type);
+          const t = tables === null ? this : tables;
+          const info = t.rinfo.get(e.ref.type);
           const f = info !== undefined ? info.release : null;
-          if (f !== null && f !== undefined) r = f(typeof e.ref.ref !== "string" ? R.to_host(e.ref.ref) : e.ref.ref);
+          if (f !== null && f !== undefined)
+            r = f(typeof e.ref.ref !== "string" ? t.names.to_local(info.provider, R.to_host(e.ref.ref)) : e.ref.ref);
         } else {
           const h = e.obj;
           if (h instanceof StreamHandle && !h.closed) {
@@ -308,12 +316,13 @@
       let st, vias = [];
       try {
         if (!(ref instanceof RefValue)) ref = new RefValue(ref[0], R.from_host(ref[1], "a reference"));
+        ref = this.names.from_local(op.provider, ref);      // its own short names: its own types
         st = this._nested_state(ectx, authority, false);
         const own = this.rtypes.has(ref.type) && this.rtypes.get(ref.type)[0] === op.provider && !R.nested(ref.ref).length;
         ref = own ? ref : this._canonical(ref);
         this._usable(ref, this._authority(ex, st));
         for (let v of via || []) {
-          if (!(v instanceof RefValue)) v = new RefValue(v[0], v[1]);
+          v = this.names.from_local(op.provider, v instanceof RefValue ? v : new RefValue(v[0], v[1]));
           const mine = this.rtypes.has(v.type) && this.rtypes.get(v.type)[0] === op.provider && !R.nested(v.ref).length;
           vias.push(mine ? v : this._canonical(v));     // its own references as it gives them (E7)
         }
@@ -327,6 +336,7 @@
     },
 
     _run_ext(ex, m, st) {
+      m = as_plan(m);
       if (!(m instanceof Extension)) throw new Fault("type", `expected an Extension, got ${describe(m)}`);
       if (ex.is_async) return this._drive_async(steps(this.machine, m, st), ex);
       return this._drive_sync(steps(this.machine, m, st), ex);
@@ -337,26 +347,26 @@
       if (ex.done) throw new Fault("cancelled", "the execution has ended");
       if (typeof name !== "string") throw new Fault("type", "an operation is named by its full name (\"ns.op\")");
       const st = this._nested_state(ectx, authority);
-      const vals = _host_in(this, args, ex);
+      const pid = ectx._op.provider;
+      const vals = _host_in(this, this.names.from_local(pid, args), ex);
       const op = this.ops.get(name);
       let r;
-      if (op !== undefined && op.command === null) {       // a composite: a Lisse function of one argument
+      if (op !== undefined && op.command === null) {       // a composite: given the record, as a native operation is
         const dot = name.lastIndexOf(".");
         const fn = this._env.get(name.slice(0, dot)).get(name.slice(dot + 1));
-        const arg = vals.size === 1 && vals.has("of") ? vals.get("of") : vals;
-        r = this._run_ext(ex, this.machine.call(fn, [arg]), st);
+        r = this._run_ext(ex, this.machine.call(fn, [vals]), st);
       } else {
         if (_std_ops().has(name) || op === undefined) throw new Fault("no_command", `this host has no provider operation ${name}`);
         r = this._request(new Invocation(name, vals, st), ex);
       }
-      return _then(r, _out_host);
+      return _then(r, v => this.names.to_local(pid, _out_host(v)));
     },
 
     _nested_resolve(ectx, iface, ref) {
       const RefValue = L.host.RefValue;
       iface = _iface_id(iface);
       if (!(ref instanceof RefValue)) throw new Fault("type", `resolve: expected a Ref, got ${describe(ref)}`);
-      const found = this.registry.find(iface, ref.type);
+      const found = this.registry.find(iface, this._tname(this.names.from_local(ectx._op.provider, ref).type));
       if (found === null) throw new Fault("no_implementation", `nothing implements ${iface} for ${ref.type}`);
       const out = new Map();
       for (const k of Array.from(found[1].keys()).sort(cp_compare)) {
@@ -378,7 +388,7 @@
       const ex = ectx._exec;
       const st = this._entered(ectx);
       const r = _std_ops().get("interfaces.discover").handler(this, ex, st,
-        new Map([["args", _host_in(this, args, ex)], ["interface", iface]]));
+        new Map([["args", _host_in(this, this.names.from_local(ectx._op.provider, args), ex)], ["interface", iface]]));
       const by_handler = new Map();
       for (const [n, o] of this.ops) if (o.command === null) by_handler.set(o.handler, n);
       return _then(r, ds => ds.map(d => new Map(Array.from(d, ([k, v]) =>
@@ -389,8 +399,10 @@
       const ex = ectx._exec;
       const st = this._entered(ectx);
       const std = _std_ops().get(name);
-      const a = this.machine.call(T.CHECK, [_host_in(this, args, ex), std.command.input, `${name}: input`]);
-      return _then(std.handler(this, ex, st, a), _out_host);
+      const pid = ectx._op.provider;
+      const a = this.machine.call(T.CHECK, [_host_in(this, this.names.from_local(pid, args), ex), std.command.input,
+        `${name}: input`]);
+      return _then(std.handler(this, ex, st, a), v => this.names.to_local(pid, _out_host(v)));
     },
 
     _stream_of(ex, h) {
@@ -406,11 +418,12 @@
       if (method === "read") {
         return _then(ops.get("stream.read").handler(this, ex, st, new Map([["stream", h]])), o => {
           if (o === NONE || (o instanceof Tagged && o.value === NOPAY)) return END;
-          return o.value instanceof Bytes ? o.value : _out_host(o.value);
+          return o.value instanceof Bytes ? o.value : this.names.to_local(ectx._op.provider, _out_host(o.value));
         });
       }
       if (method === "write")
-        return ops.get("stream.write").handler(this, ex, st, new Map([["item", _host_in(this, other, ex)], ["stream", h]]));
+        return ops.get("stream.write").handler(this, ex, st,
+          new Map([["item", _host_in(this, this.names.from_local(ectx._op.provider, other), ex)], ["stream", h]]));
       if (method === "close") return ops.get("stream.close").handler(this, ex, st, new Map([["stream", h]]));
       if (method === "abort") {
         if (h.closed) return null;
@@ -427,10 +440,11 @@
       const ex = ectx._exec;
       if (!(w instanceof Watch) || !ex.sees(w)) throw new Fault("closed", "not a watch of this execution");
       const ops = _std_ops();
+      const out = v => this.names.to_local(ectx._op.provider, _out_host(v));
       if (after === null || after === undefined)
-        return _out_host(ops.get("watch.snapshot").handler(this, ex, ectx._state, new Map([["watch", w]])));
+        return out(ops.get("watch.snapshot").handler(this, ex, ectx._state, new Map([["watch", w]])));
       return _then(ops.get("watch.next").handler(this, ex, ectx._state, new Map([["after", after], ["watch", w]])),
-        _out_host);
+        out);
     },
 
     // composites and provider authority in Lisse -----------------------------------------------------------------
@@ -477,6 +491,14 @@
     const tok = a.get("token");
     if (!(tok instanceof _FrameToken)) throw new Fault("type", "a frame needs the host's token");
     const ctx = rt._authority(ex, st);
+    if (st && st.restrictions.length && rt.grants.has(_gkey(tok.provider, tok.local))) {
+      // a composite with a grant of its own may act outside the restrictions around it (extension.as_provider drops
+      // them: authorities never merge), so they decide its entry, as an operation (its declared readonly and
+      // action); without a grant every invocation it makes is decided under them anyway
+      const op = rt.ops.get(tok.full);
+      if (op === undefined || rt._decide(ex, st, op, new Map(), [], null, false, [], false, true) !== "allow")
+        throw new Fault("denied", `${tok.full} is denied by a restriction around it (it has authority of its own)`);
+    }
     const frame = { provider: tok.provider, operation: tok.full, principal: _principal(ctx), token: tok };
     return rt._run_ext(ex, a.get("computation"), (st || new State()).enter(frame));
   });
@@ -526,11 +548,15 @@
   }
 
   _std("resource.convert", (rt, ex, st, a) => {
-    const ref = _ref_arg(a.get("ref"), "resource.convert"), to = a.get("to");
+    const ref = _ref_arg(a.get("ref"), "resource.convert"), to = rt._tname(a.get("to"));
     const c = rt._canon(ref);
     let cands = (rt.conv.get(to) || []).filter(([, src]) => src === c.type || rt._implements(c.type, src));
     if (cands.length > 1) {
-      const want = rt.registry.prefer.get(JSON.stringify(["convert:" + to, c.type]));
+      let want;
+      for (const t of rt.names.spellings(to)) {
+        want = rt.registry.preferred("convert:" + t, c.type);
+        if (want !== undefined) break;
+      }
       cands = cands.filter(x => x[0] === want);
       if (cands.length !== 1) throw new Fault("ambiguous", `several conversions of ${c.type} to ${to} and no preference`);
     }
@@ -546,6 +572,7 @@
   function _handle_op(rt, ex, st, name, action, ref, args, owner_only = true) {
     const ctx = rt._authority(ex, st);
     const op = new Operation(name, "std", action, ["ref"], false, null, null);
+    ref = new L.host.RefValue(rt._tname(ref.type), ref.ref);     // a qualified spelling names the same handle
     const info = rt.rinfo.get(ref.type);
     const e = info !== undefined && info.runtime ? rt.table.get(ref) : null;
     if (e === null || !(owner_only ? e.is_owner(ctx) : e.accessible(ctx))) throw new Fault("denied", refusal(op, "deny"));

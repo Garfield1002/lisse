@@ -10,6 +10,10 @@
  *
  * A prepared AST (core.js): free identifiers are Global instances, local ones strings, records and let groups Maps,
  * a parameter a string or a Map {name, type?, default?}, quoted data Lisse values.
+ *
+ * A run may be sliced (call_sliced, resume): every POLL_EVERY steps, once the clock passes the run's deadline, the
+ * machine stops and gives a Paused (its whole state), which resume continues later: cooperative scheduling for the
+ * asynchronous executor (spec/embedding.md §5). Only the outermost run of a call_sliced pauses.
  */
 (function () {
   "use strict";
@@ -18,6 +22,27 @@
   const { Global } = L.core;
 
   const POLL_EVERY = 1024;
+  const now = typeof performance === "object" && performance !== null && typeof performance.now === "function"
+    ? () => performance.now() / 1000 : () => Date.now() / 1000;      // seconds, monotonic where the platform has it
+
+  /* A sliced run stopped at its deadline: the loop's registers and stack, continued by Machine.resume. */
+  class Paused {
+    constructor(regs, stack) {
+      this.regs = regs;
+      this.stack = stack;
+    }
+
+    /* Abandon the run: close its suspended generators, innermost first (their cleanups run now). */
+    close() {
+      const stack = this.stack || [];
+      this.stack = null;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i] instanceof GenF) {
+          try { stack[i].gen.return(); } catch (e) { /* abandoned regardless */ }
+        }
+      }
+    }
+  }
 
   class Env {
     /* A scope frame. vars: a Map. top: the frame where Global identifiers are looked up (see machine.py). */
@@ -154,28 +179,61 @@
       }
     }
 
-    _run(mode, e, env, fn, argpack) {
+    /* call, stopping once now() (seconds) passes `deadline` (checked every POLL_EVERY steps): gives the result, or a
+       Paused to pass to resume. */
+    call_sliced(f, args, deadline) {
+      try {
+        return this._run(APPLY, null, null, f, [Array.from(args), null], null, null, deadline);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw internal(ex);
+      }
+    }
+
+    /* Continue a Paused run until it ends (its result) or passes the new deadline (a Paused again). */
+    resume(paused, deadline) {
+      const stack = paused.stack;
+      paused.stack = null;
+      if (stack === null || stack === undefined) throw new Fault("internal", "this paused run was already resumed");
+      const [mode, e, env, fn, args, named, val] = paused.regs;
+      try {
+        return this._run(mode, e, env, fn, [args, named], stack, val, deadline);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw internal(ex);
+      }
+    }
+
+    _run(mode, e, env, fn, argpack, stack = null, val = null, deadline = null) {
       const prev = RUNNING.poll;
       RUNNING.poll = this.poll;
       try {
-        return this._loop(mode, e, env, fn, argpack);
+        return this._loop(mode, e, env, fn, argpack, stack, val, deadline);
       } finally {
         RUNNING.poll = prev;
       }
     }
 
-    _loop(mode, e, env, fn, argpack) {
-      const stack = [];
-      let val = null;
+    _loop(mode, e, env, fn, argpack, stack0 = null, val = null, deadline = null) {
+      const stack = stack0 === null ? [] : stack0;
       let [args, named] = argpack ? argpack : [null, null];
       let steps = this.steps;
-      const poll = this.poll;
+      const poll = this.poll === undefined ? null : this.poll;
+      // the next check point (a multiple of POLL_EVERY), or never: one comparison per step
+      let check = poll !== null || deadline !== null ? steps - steps % POLL_EVERY + POLL_EVERY : -1;
       let r;
       for (;;) {
         try {
           for (;;) {
             steps++;
-            if (poll !== null && poll !== undefined && steps % POLL_EVERY === 0) poll();
+            if (steps === check) {
+              check += POLL_EVERY;
+              if (poll !== null) poll();
+              if (deadline !== null && now() >= deadline) {
+                this.steps = steps;
+                return new Paused([mode, e, env, fn, args, named, val], stack);
+              }
+            }
             if (mode === EVAL) {
               if (e instanceof Global) {
                 val = lookup(env.top, e.name);
@@ -484,7 +542,7 @@
   }
 
   L.machine = {
-    POLL_EVERY, Env, UNINIT, lookup, Call, Eval, TailCall, TailEval, AppF, RecF, IfF, LetF, LetrecF, MatchF, GenF,
+    POLL_EVERY, Paused, now, Env, UNINIT, lookup, Call, Eval, TailCall, TailEval, AppF, RecF, IfF, LetF, LetrecF, MatchF, GenF,
     EVAL, RET, APPLY, make_closure, fn_name, native_args, Machine, _data_equal,
   };
 })();

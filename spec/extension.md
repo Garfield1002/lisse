@@ -60,6 +60,28 @@ runtime. A runtime with providers decides with a context: executed without one (
 isn't a `Context`, such as a name or a dict), every provider operation is **denied**. Allowing everything is
 explicit: `rt.create_context(name, "auth.allow_all")`. A plan that invokes nothing needs no context.
 
+### 2.1 Unregistering a provider
+
+`rt.unregister(provider_id)` (administrative; JavaScript `runtime.unregister(id)`) undoes `register`. It is
+all-or-nothing, as register is: the runtime's tables are rebuilt without the provider and published in one step
+(spec/embedding.md §6), or nothing changes and it raises (`ValueError`; JavaScript `Error`):
+
+* when no provider has that id;
+* while an execution that **used** the provider is in flight: one that invoked one of its operations (directly, through
+  an interface, a composite or a nested invocation). The host ends those executions first (its `poll`, a task's
+  cancellation) or retries later. Executions that never invoked it don't block it: from their next invocation its
+  operations are gone (fault `no_command`, as for a plan built for another host);
+* when the runtime can't be built without it (another provider's composite reads its namespace at the top level).
+
+What goes with it: its operations, pure functions and composites (a value made earlier that holds one of its pure
+functions faults `no_command` when called), its resource types (a reference of one is then refused like any unknown
+type), the implementations and conversions it registered, the preferences (`prefer`) naming it, and the grants to its
+operations (revoked: their contexts deny from then on). The handles it issued that outlive executions (promoted to a
+context's lifetime: runtime resources, and exported live handles of its streams and watches) are released as closing
+their context would release them: its `release` is called, a writer it gave is aborted. Loaded modules are reset, as
+by `register`. It returns the provider (Python), whose process the host may then close. A provider may be registered
+again afterwards (a new version: its id and namespace are free again).
+
 ## 3. Decisions, policies, restrict, sudo
 
 A **Decision** is one of the tags `auth.allow`, `auth.ask`, `auth.deny`. A **Policy** is `Request -> Decision`. A
@@ -68,6 +90,11 @@ A **Decision** is one of the tags `auth.allow`, `auth.ask`, `auth.deny`. A **Pol
 ```
 {principal, operation, provider, action, args, resources: [Ref...], elevated: Bool, readonly: Bool}
 ```
+
+The standard operations behind the standard namespaces (`std.state`, `stream.read`, `async.sleep`, ...) are the
+runtime's own and need no decision, with one exception: **`time.now`** (the clock, spec/text.md §7) is decided like
+a provider's operation, with `operation: "time.now"`, `action: "time.read"`, `provider: ""`, `readonly: true`, no
+resources (a policy may deny it to make a run reproducible).
 
 `resources` are the operation's target arguments, **canonicalized** by the resource type's provider (an alias like
 `/public/../private` reaches the policy as `/private`; a reference of an unknown resource type, or one the provider
@@ -123,13 +150,99 @@ or just its id. Implementations are registered by providers (`provider.implement
   even though its `add({of, tag})` needs a target, or is a write the context refuses. Each actual invocation is
   decided again.
 
+### 4.1 Implementing another provider's types, and many types at once
+
+A provider may implement an interface for a type it doesn't declare (a search provider making cu-fs's `File`
+`std.search:Searchable`): the world is open, and the type's own provider has no precedence. One implementation per
+(interface, type) still holds (**E4**): a second one, the type's own provider's included, makes resolution
+`ambiguous` until the administrator chooses with `runtime.prefer(interface, type, provider)`; registration order
+never decides. Another provider's type is named by its unique short name or its qualified name (`fs:File`, §5.1): an
+ambiguous short name refuses the registration.
+
+`provider.implements_any(source, interface, {op: local})` implements `interface` for **every** type whose domain
+includes `source` (an interface id, or a type name): what its provider declares (`resource_type(interfaces=...)`)
+or an explicit `implements` registers. It is expanded when the tables are built (each registration), so a type
+registered later is covered and one unregistered drops out. Rules, chosen so a wildcard never surprises an explicit
+choice: an explicit implementation of `interface` for a type (by anyone) takes precedence over every wildcard for
+that type; two wildcards meeting on one type are `ambiguous` until `prefer`; wildcards don't chain (the source is
+matched against the domain before any wildcard is applied, so `implements_any(Counted, Chained, ...)` never matches
+through another wildcard's `Counted`); and the expanded interface joins the type's domain (`resource.info`,
+`Ref<...>` checks). The operations it names must exist even while no type matches. A wildcard implementation
+receives references of any type (`x.of.type` says which), so it is usually a composite reaching the resource
+through its interfaces (§4.2).
+
+### 4.2 Composite operations: Lisse operations a provider offers
+
+A provider may offer operations written in Lisse, run by the host in its own environment (every provider's
+operations, the standard library and the runtime's modules), with that provider's identity:
+
+```python
+p.composite("search", "x => ...", input="{of: Ref<Doc>, query: Str}", output="List<Ref<Doc>>", readonly=True,
+            action="search.query", doc="...")
+p.composites = {"twice": "x => extension.pure(x * 2)"}     # the older form: name -> source (still accepted)
+```
+
+* **Calling convention: a composite is called as an operation.** It is a function of one record: called with a
+  record, it receives it; fields bound with `@` merge into it (a field given twice is `rebind`); called with nothing,
+  it receives `{}`; with one non-record argument and nothing bound, it receives that value as it is (older
+  composites of any one value). `interfaces.resolve` binds `of` to the reference, so a composite implementing an
+  interface method receives `{of, ...args}`: the very record a native operation with target `of` receives, and a
+  method of no arguments receives `{of}`. Nested calls (`ctx.invoke(name, args)`, a native provider resolving an
+  interface) pass the record as well. A contract from an interface value wraps it as it wraps a native operation.
+* **Declarations** (all optional): `input` (a record type: checked against the record, binds by `@` only its
+  fields, and gives `sig` its parameters, so an experience's action asks for them), `output` (checked against the
+  result of the Extension it returns), `doc`, `action` (default `"<provider id>/<name>"`) and `readonly`.
+* **Authorization.** A composite is not decided as a whole by the context's policy: it holds none of the context's
+  authority, and every invocation it makes is decided (policies see the composite in `request.provenance`:
+  `{provider, operation}`). The exception is a composite that **has a grant** (`runtime.grant(provider, name, ...)`,
+  spec/composition.md §4.1): `extension.as_provider` leaves the restrictions around the call behind (authorities
+  never merge), so the **restrictions** around it decide its entry, with a request naming it (`operation`, `action`,
+  `readonly`; no arguments, no resources); refused: `denied`. Hence **a composite is read-only iff it is declared
+  so**: inside an experience's read (spec/ux.md §1) an ungranted composite runs, each invocation it makes restricted
+  to read-only operations; a granted one runs only when declared `readonly` (its promise, as a native operation's).
+* **Discovery and availability.** `interfaces.discover` treats a composite as applicable when `args` meet its
+  declared input (any args without one), offers an implementation made only of composites, and judges a granted
+  composite by the restrictions as above. `effects` shows a composite's invocation sealed (`std.frame`, no
+  arguments, dynamic) and `ux.availability` of a composite-backed method is `#unknown`: what it invokes is known
+  only once it runs.
+* **Registration.** A name is a composite or an effect or a pure function, never two. A composite's source is
+  evaluated when the tables are built: a fault there refuses the registration; one reading another provider's
+  namespace at the top level keeps that provider from being unregistered (§2.1).
+* **Process providers** declare composites in their manifest (docs/PROTOCOL.md, "Composites"): the host runs them;
+  the process never sees their calls. The Python SDK serves `Provider.composites` and `implements_any`; the Rust SDK
+  has `Provider::composite(Composite::new(name, source)...)` and `Provider::implements_any`.
+
+### 4.3 Providers written in Lisse
+
+`LisseProvider` registers a Lisse module as a provider in a few lines:
+
+```python
+p = lisse.LisseProvider("org.example.search", "search", module="indexing",         # or source="let search = ...;"
+                        implements=[("File", "std.search:Searchable", {"search": "search"})],
+                        implements_any=[("std.fs:Listable", "std.search:Searchable", {"search": "search"})],
+                        exports=["refresh"], readonly=["search"])
+rt.register(p)
+```
+
+```js
+const p = new Lisse.LisseProvider("org.example.search", {namespace: "search", module: "indexing",
+  implements: [["File", "std.search:Searchable", {search: "search"}]]});
+```
+
+Each name it offers (the `exports`, and every operation the implementations name) becomes a composite: `module.NAME`
+with `module` (loaded by the runtime's module loader, spec/modules.md), or the module text's binding with `source`.
+`exports` may be a dict of declarations (`{name: {input, output, readonly, action, doc}}`). With `source` the module
+is evaluated once per composite, so each composite has its own lexical `extension.as_provider` and can use its
+grant; a module loaded by name is evaluated by the loader, outside any composite, so its code can't reach a grant.
+It is an ordinary `Provider`: native operations may be added to it.
+
 ## 5. Resources
 
 `ref(type, id)` and `Ref<T>` (stage 4) are the typed reference; `resource.ref` is the same constructor, and
 `resource.uri(text)` parses a URI purely (`ok({scheme, authority, path, query, fragment})` or `err(message)`). A
 reference names a resource; it proves nothing. Providers declare resource types and their canonicalization
 (`provider.resource_type("File", canonicalize=f)`); the domain (which types implement which interfaces) is rebuilt
-on every registration.
+on every registration. Type names are per provider: two providers may declare the same short name (§5.1).
 
 **Canonicalizers run before any policy** (a policy must decide on the canonical identity, so it can't run first):
 a client the policy will refuse can still make a provider canonicalize the references it names. So a canonicalizer
@@ -141,6 +254,40 @@ words every refusal alike, a reference its provider refuses, a policy's deny and
 refused. So whether a reference is valid is never visible to a context the policy refuses, except through time: a
 canonicalizer still runs, and its cost may differ between valid and invalid references (a known limit: keep it
 cheap, and constant where that matters).
+
+### 5.1 Resource type names
+
+Providers are written independently, so two of them may declare the same resource type name (`git` and `ssh` both
+declaring `Session`). A provider declares a **short name** (no colon); each type also has a **qualified name**, its
+provider's namespace, a colon and the short name (`git:Session`), the form interface ids already have, which the
+type syntax reads without quotes (`Ref<git:Session>`).
+
+* **Canonical name.** A type's canonical name, the one canonical references carry (what policies see in
+  `r.resources[i].type` and `locations`, what results hold), is its short name while exactly one registered provider
+  declares that short name, and its qualified name otherwise. So existing programs and policies that say `"File"`
+  are unchanged; with two `Session` providers, policies see `"git:Session"` and `"ssh:Session"`.
+* **Spellings.** Wherever a type is named (`ref(T, id)` used in an invocation, `Ref<T>`, `resource.info(T)`,
+  `resource.convert(r, T)`, `interfaces.resolve`, `runtime.prefer`, encoded values), the qualified name is always
+  accepted and the short name when it is unique; a reference is canonicalized to the canonical name, so
+  `ref("files:File", p)` and `ref("File", p)` reach a policy alike. An ambiguous short name is the fault
+  `ambiguous`, naming the qualified alternatives (when an invocation's arguments hold one, when a `Ref<T>` check
+  meets one, when `Ref<T>` or `resource.info` is given one). `ref(...)` itself stays a pure constructor and checks
+  nothing. `resource.info` gains `name` (canonical) and `qualified`.
+* **A provider's own names.** In its declarations (operation signatures, `implements`, conversions) a provider's
+  own short names name its own types (`Ref<Session>` in `git`'s signature is `git:Session`); another provider's type
+  is named by its unique short name or qualified (an ambiguous one refuses the registration, which is rolled back).
+  On the boundary the host maps: a provider receives references to its own types under their short names and may
+  give its own short names back (results, parents, canonical ids, stream items, watch values, `allows`, nested
+  calls); references to other providers' types it receives and gives under their canonical names. The wire
+  protocol is unchanged: a provider never sees a qualified name for a type of its own.
+* **Registration may change canonical names.** Registering a second provider of a short name makes the first one's
+  canonical name qualified too: programs using the short name then fault (`ambiguous`), and a policy comparing
+  `x.type == "Session"` no longer matches. An allow rule so written fails closed; a **deny rule fails open**: an
+  administrator who expects several providers of a name should write policies with qualified names (they always
+  match the canonical form when the name is ambiguous; `resource.info(x.type).qualified` gives the qualified name in
+  any case). Persisted data naming types should use qualified names for the same reason. The names are part of the
+  tables a registration publishes in one step (spec/embedding.md §6); unregistering (§2.1) recomputes them, so a
+  short name ambiguous between two providers is unique, and canonical, again once one of them is unregistered.
 
 ## 6. Targeted and domain operations
 
@@ -159,7 +306,9 @@ installed providers are trusted to keep.
   cancel}`; `await(p)`, `poll(p)` (`#pending`, `ok(v)`, `err(fault record)`, `#cancelled`), `cancel(task)`,
   `sleep(s)`, and in Lisse `race(ms)`, `all(ms)`, `timeout(m, s)`. A promise settles once; awaiting a cancelled one
   is the fault `task_cancelled`; `all` fails as soon as any task fails, cancelling the others. Tasks run in the spawning point's context (same restrictions and scopes, so they
-  can't outlive an elevation) and are cancelled when the execution ends (structured).
+  can't outlive an elevation) and are cancelled when the execution ends (structured). Tasks and executions are scheduled
+  cooperatively: a long pure computation pauses every `slice` of work so the others, timers and I/O progress
+  (spec/embedding.md §5.1).
 * **Watch**: a provider returns a `Cell` (it `publish`es values; revisions grow); the computation gets a `Watch`
   handle. `watch.snapshot(w)` and `watch.next(w, after)` (Extensions giving `{value, revision}`; `next` returns at
   once if the revision is already past `after`, so nothing is missed between a snapshot and a wait; changes may be
@@ -233,5 +382,6 @@ Out of process: `lisse.sdk.serve(p)` (Python) or the Rust crate in `sdk/rust`, r
   cases (an execution needs providers and contexts, which the JSON case format can't express): the Python and
   JavaScript runtimes are compared by `tests/test_js_extension.py` instead.
 * The Rust SDK has no `RetainedLog`: a Rust provider implements `std.stream:Retained` with its own offsets and an `Out::Stream`.
-* Lisse-defined composite operations registered by a provider (`provider.composites = {name: source}`) are
-  discoverable but undecided as a whole (each invocation inside is decided).
+* Lisse-defined composite operations (§4.2) are undecided as a whole by the context's policy (each invocation
+  inside is decided; a granted one is decided by the restrictions around it). JavaScript has in-process composites,
+  `implements_any` and `LisseProvider`, but no process protocol (so no manifest composites).

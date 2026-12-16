@@ -7,7 +7,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, describe, is_num, is_int, norm, equal,
+  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, Pure, describe, is_num, is_int, norm, equal,
     numstr, quote, SAFE, cp_compare } = L.values;
   const { Call, Eval, TailCall, Env, fn_name, make_closure } = L.machine;
   const { prepare, free_vars } = L.core;
@@ -282,9 +282,11 @@
     if (!values.size) return fn;
     const [base, bound] = fn instanceof Partial ? [fn.fn, new Map(fn.bound)] : [fn, new Map()];
     const open_names = new Set(params_of(fn).map(([n]) => n));
+    // a composite operation with no declared input takes any record (spec/extension.md §4.2): any field binds
+    const any_field = !!(base && base.open_record) && base.input === null;
     for (const k of values.keys()) {
       if (bound.has(k)) throw new Fault("rebind", `${quote(k)} is already bound`);
-      if (!open_names.has(k)) {
+      if (!open_names.has(k) && !any_field) {
         const have = params_of(fn).map(([n]) => n).join(", ") || "none";
         throw new Fault("arg", `${fn_name(fn)} has no parameter ${quote(k)} (parameters: ${have})`);
       }
@@ -312,6 +314,10 @@
       }
     } else if (method(base, "field_types") !== null) {     // a host command: its parameters are its input record's fields
       const types = base.field_types();
+      for (const k of sorted_strs(values.keys()))
+        bound.set(k, yield new Call(T.CHECK, [bound.get(k), types.get(k), `${base.name}: ${k}`]));
+    } else if (base && base.open_record && base.input !== null) {     // a composite with a declared input
+      const types = base.input.args[0];
       for (const k of sorted_strs(values.keys()))
         bound.set(k, yield new Call(T.CHECK, [bound.get(k), types.get(k), `${base.name}: ${k}`]));
     } else if (base instanceof T.Contracted) {
@@ -405,6 +411,13 @@
     return c;
   }
 
+  function resolve(v, ctx, what) {
+    /* v as a computation of the standard dictionary ctx: a Pure becomes ctx's pure, anything else is checked. */
+    if (v instanceof Pure) return DICTS.get(ctx).get("pure").impl(v.value);
+    need(v, ctx, what);
+    return v;
+  }
+
   function dict_name(d) {
     return DICT_NAMES.has(d) ? DICT_NAMES.get(d) : "this dictionary";
   }
@@ -417,23 +430,23 @@
     }
 
     function* map_(m, f) {
-      need(m, name, `${name}.map`);
+      m = resolve(m, name, `${name}.map`);
       if (m.tag !== s) return m;
       const r = yield new Call(f, [m.value]);
       return new Tagged(s, r);
     }
 
     function* flat_map(m, f) {
-      need(m, name, `${name}.flat_map`);
+      m = resolve(m, name, `${name}.flat_map`);
       if (m.tag !== s) return m;
-      const r = yield new Call(f, [m.value]);
-      need(r, name, `${name}.flat_map's function result`);
+      let r = yield new Call(f, [m.value]);
+      r = resolve(r, name, `${name}.flat_map's function result`);
       return r;
     }
 
     function product(a, b) {
-      need(a, name, `${name}.product`);
-      need(b, name, `${name}.product`);
+      a = resolve(a, name, `${name}.product`);
+      b = resolve(b, name, `${name}.product`);
       if (a.tag !== s) return a;
       if (b.tag !== s) return b;
       return new Tagged(s, [a.value, b.value]);
@@ -447,7 +460,7 @@
     }
 
     function has(value) {
-      return context_name(value) === name;
+      return context_name(value) === name || value instanceof Pure;
     }
     return { pure, map: map_, flat_map, product, apply, has };
   }
@@ -458,26 +471,26 @@
     }
 
     function* map_(m, f) {
-      need(m, "List", "List.map");
+      m = resolve(m, "List", "List.map");
       const out = [];
       for (const x of m) out.push(yield new Call(f, [x]));
       return out;
     }
 
     function* flat_map(m, f) {
-      need(m, "List", "List.flat_map");
+      m = resolve(m, "List", "List.flat_map");
       const out = [];
       for (const x of m) {
-        const r = yield new Call(f, [x]);
-        need(r, "List", "List.flat_map's function result");
+        let r = yield new Call(f, [x]);
+        r = resolve(r, "List", "List.flat_map's function result");
         for (const y of r) out.push(y);
       }
       return out;
     }
 
     function* product(a, b) {
-      need(a, "List", "List.product");
-      need(b, "List", "List.product");
+      a = resolve(a, "List", "List.product");
+      b = resolve(b, "List", "List.product");
       const out = [];
       for (const x of a) {
         for (const y of b) {
@@ -489,15 +502,15 @@
     }
 
     function* apply(mf, mx) {
-      need(mf, "List", "List.apply");
-      need(mx, "List", "List.apply");
+      mf = resolve(mf, "List", "List.apply");
+      mx = resolve(mx, "List", "List.apply");
       const out = [];
       for (const f of mf) for (const x of mx) out.push(yield new Call(f, [x]));
       return out;
     }
 
     function has(value) {
-      return Array.isArray(value);
+      return Array.isArray(value) || value instanceof Pure;
     }
     return { pure, map: map_, flat_map, product, apply, has };
   }
@@ -534,42 +547,41 @@
     }
 
     function map_(m, f) {
-      need(m, "Extension", "Extension.map");
+      m = resolve(m, "Extension", "Extension.map");
       return new Extension(["map", m, _fn("Extension.map", f)]);
     }
 
     function flat_map(m, f) {
-      need(m, "Extension", "Extension.flat_map");
+      m = resolve(m, "Extension", "Extension.flat_map");
       return new Extension(["bind", m, _fn("Extension.flat_map", f)]);
     }
 
     function product(a, b) {
-      need(a, "Extension", "Extension.product");
-      need(b, "Extension", "Extension.product");
+      a = resolve(a, "Extension", "Extension.product");
+      b = resolve(b, "Extension", "Extension.product");
       return new Extension(["all", [a, b]]);
     }
 
     function sequence(ms) {
       if (!Array.isArray(ms)) throw new Fault("type", `Extension.sequence: expected a list of plans, got ${describe(ms)}`);
-      for (const m of ms) need(m, "Extension", "Extension.sequence");
-      return new Extension(["all", ms.slice()]);
+      return new Extension(["all", ms.map(m => resolve(m, "Extension", "Extension.sequence"))]);
     }
 
     function has(value) {
-      return value instanceof Extension;
+      return value instanceof Extension || value instanceof Pure;
     }
 
     /* m, run under the current context intersected with policy (a Request -> Decision function): it can only remove
        authority (spec/extension.md §3). */
     function restrict(policy, m) {
-      need(m, "Extension", "Extension.restrict");
+      m = resolve(m, "Extension", "Extension.restrict");
       return new Extension(["restrict", _fn("Extension.restrict", policy), m]);
     }
 
     /* m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed, deny
        stays denied; the scope ends with m. */
     function sudo(m) {
-      need(m, "Extension", "Extension.sudo");
+      m = resolve(m, "Extension", "Extension.sudo");
       return new Extension(["sudo", m]);
     }
     return { pure, map: map_, flat_map, product, sequence, has, restrict, sudo };
@@ -636,12 +648,16 @@
 
   native("context_for", "value")(function b_context_for(value) {
     /* The dictionary of a computation (the first one bound in a do block fixes the block's context). */
+    if (value instanceof Pure)
+      throw new Fault("context", "do: the first computation bound has no context yet (traverse or sequence of an empty " +
+        "list): name the block's, do Extension { ... }, or pass it, traverse(xs, f, Extension)");
     return context_dict(value, "do: a statement");
   });
 
   native("in_context", "ctx value")(function* b_in_context(ctx, value) {
     /* value, checked to be a computation of ctx when ctx can tell (a final `<- e` in a do block). */
     const d = dict_of(ctx, "do");
+    if (value instanceof Pure) return new TailCall(_op(d, "pure", "do"), [value.value]);
     const has = rec_get(d, "has");
     if (has === null) return value;
     const ok = yield new Call(has, [value]);
@@ -661,11 +677,33 @@
     return new TailCall(_op(d, "pure", "pure"), [value]);
   });
 
+  function* _resolved(d, vs, what) {
+    /* vs with each Pure made d's pure (a generator: a user's pure is Lisse code). */
+    const out = [];
+    for (const v of vs) out.push(v instanceof Pure ? yield new Call(_op(d, "pure", what), [v.value]) : v);
+    return out;
+  }
+
+  function _context(vs, ctx, what) {
+    /* The dictionary of a generic operation: ctx when given, else that of the first argument with a context (a Pure
+       has none); null when every argument is a Pure. */
+    if (!(ctx === NOPAY || ctx === null)) return dict_of(ctx, what);
+    for (const v of vs) if (!(v instanceof Pure)) return context_dict(v, what);
+    return null;
+  }
+
   function _generic(op, nfn) {
-    return function impl(m, f, ctx) {
+    return function* impl(m, f, ctx) {
       if (nfn !== null) _fn(op, f);
-      const d = ctx === NOPAY || ctx === null ? context_dict(m, op) : dict_of(ctx, op);
-      return new TailCall(_op(d, op, op), [m, f]);
+      const d = _context(nfn ? [m] : [m, f], ctx, op);
+      if (d === null) {         // by the laws, in every context: map(pure x, f) = pure(f(x)), flat_map(pure x, f) = f(x),
+        if (op === "map")       // product(pure x, pure y) = pure([x, y])
+          return new Pure(yield new Call(f, [m.value]));
+        if (op === "flat_map") return new TailCall(f, [m.value]);
+        return new Pure([m.value, f.value]);
+      }
+      const args = yield* _resolved(d, [m, f], op);
+      return new TailCall(_op(d, op, op), args);
     };
   }
 
@@ -673,9 +711,11 @@
   native("flat_map", "m f ?ctx")(_generic("flat_map", 1));
   native("product", "a b ?ctx")(_generic("product", null));
 
-  native("apply", "mf mx ?ctx")(function b_apply(mf, mx, ctx) {
-    const d = ctx === NOPAY || ctx === null ? context_dict(mf, "apply") : dict_of(ctx, "apply");
-    return new TailCall(_op(d, "apply", "apply"), [mf, mx]);
+  native("apply", "mf mx ?ctx")(function* b_apply(mf, mx, ctx) {
+    const d = _context([mf, mx], ctx, "apply");
+    if (d === null) return new Pure(yield new Call(mf.value, [mx.value]));       // apply(pure f, pure x) = pure(f(x))
+    const args = yield* _resolved(d, [mf, mx], "apply");
+    return new TailCall(_op(d, "apply", "apply"), args);
   });
 
   function _pair(what, v) {
@@ -723,14 +763,12 @@
 
   native("sequence", "ms ?ctx")(function* b_sequence(ms, ctx) {
     if (!Array.isArray(ms)) throw new Fault("type", `sequence: expected a list of computations, got ${describe(ms)}`);
-    const given = !(ctx === NOPAY || ctx === null);
-    let own = given ? _own(dict_of(ctx, "sequence"), "sequence") : null;
+    const d = _context(ms, ctx, "sequence");
+    if (d === null) return new Pure(ms.map(m => m.value));    // no element tells the context (none, or only Pure ones)
+    if (ms.some(m => m instanceof Pure)) ms = yield* _resolved(d, ms, "sequence");
+    let own = !(ctx === NOPAY || ctx === null) ? _own(d, "sequence") : null;
     if (own !== null) return new TailCall(own, [ms]);
-    if (!ms.length) {
-      if (!given) throw new Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)");
-      return new TailCall(_op(dict_of(ctx, "sequence"), "pure", "sequence"), [[]]);
-    }
-    const d = given ? dict_of(ctx, "sequence") : context_dict(ms[0], "sequence");
+    if (!ms.length) return new TailCall(_op(d, "pure", "sequence"), [[]]);
     const name = DICT_NAMES.has(d) ? DICT_NAMES.get(d) : null;
     if (SUCCESS.has(name) || name === "List") {
       for (const m of ms) need(m, name, "sequence");
@@ -767,8 +805,6 @@
   native("traverse", "xs f ?ctx")(function* b_traverse(xs, f, ctx) {
     _fn("traverse", f);
     if (!Array.isArray(xs)) throw new Fault("type", `traverse: expected a list, got ${describe(xs)}`);
-    if (!xs.length && (ctx === NOPAY || ctx === null))
-      throw new Fault("context", "can't tell the context of an empty list: pass one, e.g. traverse(xs, f, Option)");
     const ms = [];
     for (const x of xs) ms.push(yield new Call(f, [x]));
     return new TailCall(LIB.get("sequence"), ctx !== NOPAY ? [ms, ctx] : [ms]);
@@ -890,8 +926,21 @@
   });
 
   native("unique", "xs")(function b_unique(xs) {
-    const out = [];
-    for (const x of _list("unique", xs)) if (!out.some(y => equal(x, y))) out.push(x);
+    // strings, numbers and booleans are found by hashing: linear for the usual lists of keys; other values are
+    // compared (equal) with the other non-scalar values kept so far. NaN equals nothing: never hashed
+    const out = [], scalars = new Set(), others = [];
+    for (const x of _list("unique", xs)) {
+      const t = typeof x;
+      if (x === null || t === "string" || t === "boolean" || (t === "number" && x === x)) {
+        const k = x === null ? "n" : t[0] + (t === "number" && Object.is(x, -0) ? "0" : String(x));
+        if (scalars.has(k)) continue;
+        scalars.add(k);
+      } else {
+        if (others.some(y => equal(x, y))) continue;
+        others.push(x);
+      }
+      out.push(x);
+    }
     return out;
   });
 
@@ -1103,6 +1152,11 @@
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, types.get(name)));
       returns = new T.Type("Extension", [base.output]);
+    } else if (base && base.open_record) {          // a composite: its declared input's fields
+      const types = base.input !== null ? base.input.args[0] : new Map();
+      for (const [name, req] of params_of(base))
+        if (!bound.has(name)) params.push(param(name, req, types.get(name)));
+      returns = new T.Type("Extension", [base.output !== null ? base.output : T.ANY]);
     } else {
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, T.ANY));

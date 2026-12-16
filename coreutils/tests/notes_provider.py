@@ -4,10 +4,12 @@ namespace (`notes`) appear nowhere in cu-utils; it implements the catalogue's in
 nothing else, and cu-utils' operations work on it unchanged (tests/test_utils.py): the "newly installed provider
 works without recompiling anything" check of spec/composition.md §6.
 
-    python3 notes_provider.py [SEED.json]
+    python3 notes_provider.py [SEED.json] [--no-journal] [--journal-size N]
 
 Notes: Readable, Openable (chunks of 5 bytes, so lines and UTF-8 sequences are cut across chunks), Writable (commit
-on close), Stat, Removable. Folders: Creatable (child, mkdir) too. Folders (ids ending in a folder's name, holding notes): Listable, Stat, Removable when
+on close), Stat, Removable, and std.change:Journal (the changes it makes itself: create/write, remove, mkdir and its
+own `rename`, in a lisse.sdk.ChangeJournal of N events, default 10000; --no-journal: a provider without one, as
+before). Folders: Creatable (child, mkdir) too. Folders (ids ending in a folder's name, holding notes): Listable, Stat, Removable when
 empty. Two special notes: "/slow" never ends (a chunk every 20 ms: for cancellation), "/secret/..." are ordinary
 notes a test's policy refuses. Seed: a JSON object {path: text or null (a folder)}; the default is below.
 """
@@ -21,7 +23,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 from lisse import Provider, RefValue, Reader, Writer, END, Bytes             # noqa: E402
-from lisse.sdk import serve                                                   # noqa: E402
+from lisse.sdk import serve, ChangeJournal, JOURNAL_TYPE                      # noqa: E402
 from lisse.values import Fault, Tagged                                        # noqa: E402
 
 SEED = {
@@ -33,8 +35,13 @@ CHUNK = 5
 
 lock = threading.Lock()
 store = {}                       # path -> bytes (a note) or None (a folder)
-if len(sys.argv) > 1:
-    with open(sys.argv[1], encoding="utf-8") as f:
+args = sys.argv[1:]
+JOURNAL = "--no-journal" not in args
+SIZE = int(args[args.index("--journal-size") + 1]) if "--journal-size" in args else 10000
+args = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--journal-size")]
+J = ChangeJournal("org.example.notes", size=SIZE)
+if args:
+    with open(args[0], encoding="utf-8") as f:
         seed = json.load(f)
 else:
     seed = SEED
@@ -110,7 +117,9 @@ class Save(Writer):
         with lock:
             if store.get(parent_of(self.path), b"") is not None:
                 raise Fault("failed", "the parent isn't a folder")
+            existed = self.path in store
             store[self.path] = bytes(self.buf)
+            record("changed" if existed else "created", self.path)
 
     def abort(self):
         self.buf = bytearray()
@@ -174,6 +183,7 @@ def remove(ctx, of):
         if store[of.ref] is None and any(k.startswith(of.ref.rstrip("/") + "/") for k in store):
             raise Fault("failed", "a folder that isn't empty")
         del store[of.ref]
+        record("deleted", of.ref)
 
 
 def child_path(folder, name):
@@ -197,7 +207,45 @@ def mkdir(ctx, of, name):
         if path in store:
             raise Fault("exists", f"{path}: already exists")
         store[path] = None
+        record("created", path)
     return RefValue("Note", path)
+
+
+def record(kind, path, to=None):
+    """A change made here, in the journal (called with `lock` held, so events are in the order of the changes)."""
+    J.record(kind, RefValue("Note", path), parent=RefValue("Note", parent_of(path)) if path != "/" else None,
+             to=RefValue("Note", to) if to else None, to_parent=RefValue("Note", parent_of(to)) if to else None)
+
+
+@p.effect(input="{of: Ref<Note>, to: Ref<Note>}", output="Null",
+          authorization={"action": "entry.rename", "target": ["of", "to"]})
+def rename(ctx, of, to):
+    """Move a note or a folder (with everything in it) to `to` (never replacing anything there). One `moved` event
+    per reference that changes: the entry, then each thing inside it."""
+    src, dst = of.ref, to.ref
+    with lock:
+        if src not in store:
+            raise Fault("not_found", f"no note {src}")
+        if dst == src or dst.startswith(src.rstrip("/") + "/") or src == "/":
+            raise Fault("invalid", f"{dst}: is {src} or inside it")
+        if dst in store:
+            raise Fault("exists", f"{dst}: already exists")
+        if store.get(parent_of(dst), b"") is not None:
+            raise Fault("failed", "the new parent isn't a folder")
+        pre = src.rstrip("/") + "/"
+        moving = [src] + sorted(k for k in store if k.startswith(pre))
+        for k in moving:
+            store[dst + k[len(src):]] = store.pop(k)
+        for k in moving:
+            record("moved", k, dst + k[len(src):])
+    return None
+
+
+@p.effect(input="{of: Ref<Note>, since: Str}", output=JOURNAL_TYPE, readonly=True,
+          authorization={"action": "change.observe", "target": "of"},
+          doc="std.change:Journal: the changes this provider made since the cursor (every note, not only under of)")
+def changes(ctx, of, since):
+    return J.changes(since)
 
 
 p.implements("Note", "std.content:Readable", {"get": "get"})
@@ -207,5 +255,7 @@ p.implements("Note", "cu.content:Writable", {"create": "create"})
 p.implements("Note", "cu.entry:Stat", {"stat": "stat"})
 p.implements("Note", "cu.tree:Listable", {"list": "list_"})
 p.implements("Note", "cu.entry:Removable", {"remove": "remove"})
+if JOURNAL:
+    p.implements("Note", "std.change:Journal", {"changes": "changes"})
 
 serve(p)

@@ -231,6 +231,35 @@ class JavaScript(unittest.TestCase):
               f"{known} known gaps", file=sys.stderr)
         self.assertEqual(bad[:5], [], f"{len(bad)} disagreements")
 
+    def test_provider_union_types_and_empty_traverse(self):
+        """A JavaScript provider declares `A | B` in its type strings (an optional pure argument left out is absent);
+        an empty traverse runs as an Extension."""
+        p = subprocess.run([NODE, "-e", PROVIDER_JS, os.path.join(ROOT, "js", "lisse.js")], capture_output=True,
+                           text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), [[None, "x", "y"], ["a"], None] + ["fault contract"] * 4 + [[], [[], []]])
+
+
+PROVIDER_JS = r"""
+const L = require(process.argv[1]);
+const { Provider, Runtime } = L;
+const p = new Provider("org.example.opt", { namespace: "opt" });
+p.pure("pick", { input: "{a: Str | Null, b?: Int | Null}", output: "Str | Null" }, a => a.get("a"));
+p.effect("keep", { input: "{names: List<Str | Null>}", output: "List<Str> | Null" }, (ctx, a) => {
+  const r = a.get("names").filter(n => n !== null); return r.length ? r : null; });
+const rt = new Runtime();
+rt.register(p);
+const ctx = rt.create_context("agent", "r => auth.allow");
+const out = [];
+const t = f => { try { out.push(f()); } catch (e) { out.push("fault " + e.code); } };
+t(() => rt.run('[opt.pick(null), opt.pick("x", null), opt.pick("y", 2)]'));
+t(() => rt.execute(rt.run('opt.keep({names: ["a", null]})'), ctx));
+t(() => rt.execute(rt.run('opt.keep({names: [null]})'), ctx));
+for (const s of ["opt.pick(1)", 'opt.pick("x", "2")', "opt.keep({names: [1]})", "opt.keep({})"]) t(() => rt.run(s));
+t(() => rt.execute(rt.run('traverse([], x => opt.keep({names: [x]}))'), ctx));
+t(() => rt.execute(rt.run('do Extension { xs <- traverse([], x => opt.keep({names: [x]})); <- Extension.map(sequence([]), ys => [xs, ys]) }'), ctx));
+console.log(JSON.stringify(out));
+"""
 
 if __name__ == "__main__":
     unittest.main()

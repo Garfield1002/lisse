@@ -36,11 +36,13 @@ pub const STOPPABLE: &str = "cu.proc:Stoppable";
 pub const SEARCHABLE: &str = "std.search:Searchable";
 pub const HASHABLE: &str = "cu.content:Hashable";
 pub const SEEKABLE: &str = "std.stream:Seekable";
+pub const JOURNAL: &str = "std.change:Journal";
 
 /// The catalogue by name, as cu.lis's `I.all` (sorted: what `caps` lists).
-pub const CATALOGUE: [(&str, &str); 10] = [
+pub const CATALOGUE: [(&str, &str); 11] = [
     ("Creatable", CREATABLE),
     ("Hashable", HASHABLE),
+    ("Journal", JOURNAL),
     ("Listable", LISTABLE),
     ("Openable", OPENABLE),
     ("Readable", READABLE),

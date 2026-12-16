@@ -1,0 +1,227 @@
+// Views and navigation, like Dolphin's: the Details table (experience.lis: the `entries` hints and every entry's
+// `details` row), Places, the timeline, Large files, an Information panel per file, Properties per folder.
+// Findings: findings/views.md.
+//
+//   root:   "Places" (sidebar): the root, well-known folders, the user's own places (kept in ROOT/.lisse-places: Lisse
+//           has no store), Trash, Recent; "Timeline" (sidebar): Modified today / yesterday / this week / this month /
+//           earlier, one walk for all of them; "Large files"
+//   folder: "Properties" (counts and size, fs.du), "Add to Places", "Filter" (the experience-side filter: an action)
+//   file:   "Information" (a panel: type, size, dates, permissions, a preview of the first lines)
+//
+// The cost rule every node here follows: a frontend drawing a table reads every item's node one level down (the
+// row), so a row holds only `details`-like values already computed; anything that reads more (a preview, a du, the
+// file's own node) sits one group deeper, read only when the user opens it.
+
+let base = experience.base;
+let stamp = experience.stamp;
+let type_of = experience.type_of;
+let rwx = experience.rwx;
+
+// a path under root, relative to it ("" for root); its parent; the experience path of its folder node
+let rel = (root, p) => if p == root then "" else if starts_with(p, root + "/") then text.slice(p, len(root) + 1) else p;
+let parent_rel = r => (let parts = split(r, "/"); join(take(parts, len(parts) - 1), "/"));
+let abs = (root, r) => if r == "" then root else root + "/" + r;
+// where the node of a path under root is in the explorer: Lisse UX has no link between nodes, so a place or a
+// timeline row says it with a hint (`target`) a frontend can follow
+let target = r => if r == "" then [] else concat(map(split(r, "/"), s => ["entries", s]));
+
+// ------------------------------------------------------------------------------------------------ places
+
+// Dolphin's default places, when the folder exists
+let well_known = ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"];
+let well_known_icons = {Desktop: "desktop", Documents: "documents", Downloads: "download", Music: "music",
+                        Pictures: "pictures", Videos: "videos"};
+
+// the user's places: a text file in the root, one relative path per line. There is no store provider, so state a
+// user adds goes where the user's own files go (it shows up as a hidden file: experience.lis hides dotfiles)
+let places_file = root => ref("File", root + "/.lisse-places");
+let user_places = root => Extension.map(attempt(fs.get({of: places_file(root)})), r => match r {
+  ok(text) => filter(map(split(text, "\n"), trim), l => l != ""),
+  err(_) => []
+});
+let write_places = (root, ps) => experience.write_text(places_file(root), join(map(ps, p => p + "\n"), ""));
+let add_place = (root, r) => Extension.flat_map(user_places(root), ps =>
+  if any(ps, p => p == r) then Extension.pure("already in Places") else write_places(root, concat([ps, [r]])));
+let remove_place = (root, r) => Extension.flat_map(user_places(root), ps => write_places(root, filter(ps, p => p != r)));
+
+// a place: the folder's own node (so it can be browsed from the sidebar), with where it is in the explorer. The
+// node is rebuilt without the other features: a hook isn't given the feature list (`feats`)
+let place = (root, r, title, icon, more) => (
+  let b = ux.body(experience.folder(abs(root, r), title, [], root));
+  ux.group(merge(b, {id: if r == "" then "/" else r, title: title, icon: icon,
+                     hints: {target: target(r), path: abs(root, r)}, children: concat([more, b.children])})));
+
+let places = root => ux.group({id: "places", title: "Places", icon: "bookmarks", hints: {role: "sidebar"}, children: [
+  ux.collection({id: "standard", title: "Places", hints: {layout: "list"},
+    items: Extension.map(fs.list({of: ref("File", root)}),
+                         es => filter(es, e => e.kind == "dir" && any(well_known, w => w == e.name))),
+    key: e => e.name, item: e => place(root, e.name, e.name, well_known_icons[e.name], [])}),
+  ux.collection({id: "mine", title: "My places", description: "added with a folder's Add to Places",
+    hints: {layout: "list"}, items: user_places(root), key: r => r,
+    item: r => place(root, r, if r == "" then base(root) else base(r), "folder", [
+      ux.action({requires: fs.create @ {of: places_file(root)}, title: "Remove from Places", effect: () => remove_place(root, r)})])}),
+  ux.group({id: "home", title: base(root), icon: "home", hints: {target: []}, children: []}),
+  // the trash is another feature's (ROOT/.Trash): a place pointing at it, whether or not it exists yet
+  ux.group({id: "trash", title: "Trash", icon: "trash", hints: {target: ["entries", ".Trash"]}, children: [
+    // the trashed items are in .Trash/files (freedesktop layout): .Trash itself holds files/, info/ and a journal
+    ux.information({title: "Items", value: Extension.map(attempt(fs.list({of: ref("File", root + "/.Trash/files")})),
+      r => match r { ok(es) => len(es), err(_) => 0 })})]}),
+  // Dolphin's recentlyused:/ is a history of opened files: nothing records one here, so Recent is the timeline
+  ux.group({id: "recent", title: "Recent", icon: "recent", hints: {target: ["timeline", "dates"]}, children: []})
+]});
+
+// ------------------------------------------------------------------------------------------------ the walk
+
+// Generic, over the coreutils interfaces (coreutils/lib/interfaces.lis), by id: cu.lis (cu.walk, cu.du, cu.head)
+// and the interface values (module `iface`) can't be loaded by this runtime (its modules are examples/files only),
+// so the few lines of cu.walk this needs are here again
+let LISTABLE = "cu.tree:Listable";
+let STAT = "cu.entry:Stat";
+let OPENABLE = "cu.content:Openable";
+let ls = r => Extension.flat_map(interfaces.resolve(LISTABLE, r), d => d.list());
+let stat = r => Extension.flat_map(interfaces.resolve(STAT, r), d => d.stat());
+let is_container = e => e?.container ?? (e.kind == "dir");
+let known_or = (k, d) => match k { known(v) => v, _ => d };
+
+// every file under r (hidden entries aside: Dolphin's timeline doesn't show them), with its stat: one list per
+// folder and one stat per file. at: its path relative to the walk's start ("" or "a/b/")
+letrec files_under = (r, at, depth) => if depth > 64 then Extension.pure([]) else
+  Extension.flat_map(ls(r), kids => Extension.map(traverse(filter(kids, k => !starts_with(k.name, ".")), k =>
+    if is_container(k) then files_under(k.ref, at + k.name + "/", depth + 1)
+    else if k.kind != "file" then Extension.pure([])
+    else Extension.map(stat(k.ref), s => [{ref: k.ref, path: at + k.name, name: k.name,
+                                           size: known_or(s.size, 0), mtime: known_or(s.modified, 0)}]),
+    Extension), concat));
+let walk = root => Extension.map(files_under(ref("File", root), "", 0), fs_ => {files: fs_});
+
+// a found file as a row: its details, already read (so a table costs nothing more), and the explorer's own file node
+// one level down (open it to edit, rename, delete)
+let row = (root, f) => ux.group({id: f.path, title: f.path, icon: "file",
+  hints: {target: target(f.path)}, children: [
+    ux.information({id: "details", title: "Details", value: {name: f.name, type: type_of(f.name, "file"),
+      size: f.size, modified: stamp(f.mtime), mtime: f.mtime, folder: false},
+      hints: {format: "kv", formats: {size: "bytes", mtime: "date"}}}),
+    // a collection of one: its node is built only when read. A group's children are nodes, built with it, and the
+    // explorer's file node (actions, hooks) costs ~2 ms to build: 2000 rows would build 2000 of them per view
+    ux.collection({id: "open", title: "Open", items: [f], key: x => x.name,
+      item: x => experience.file(abs(root, parent_rel(x.path)), {ref: x.ref, name: x.name, kind: "file"}, [], root)})]});
+let row_hints = {layout: "table", columns: ["details.type", "details.size", "details.modified"],
+                 formats: {"details.size": "bytes"}};
+
+// ------------------------------------------------------------------------------------------------ timeline
+
+// Lisse has no clock (no standard operation, no provider gives the time), so "today" is the day of the latest
+// change under root: the timeline is relative to it, and says so
+let day = t => floor(t / 86400);
+let buckets = [
+  {id: "today", title: "Modified today", within: 0},
+  {id: "yesterday", title: "Modified yesterday", within: 1},
+  {id: "week", title: "Modified this week", within: 7},
+  {id: "month", title: "Modified this month", within: 31},
+  {id: "earlier", title: "Modified earlier", within: -1}];
+// the bucket of a file (each file in one: the first whose range holds it)
+let bucket_of = (latest, t) => (let d = day(latest) - day(t);
+  if d <= 0 then "today" else if d == 1 then "yesterday" else if d < 7 then "week" else if d < 31 then "month"
+  else "earlier");
+
+// in a group: a collection directly under the root would be read (one walk) by every view of the root
+let timeline = root => ux.group({id: "timeline", title: "Timeline", icon: "recent", hints: {role: "sidebar"},
+  children: [ux.collection({id: "dates", title: "Modified", hints: {layout: "list"},
+  description: "relative to the latest change under the root (Lisse has no clock)",
+  // one walk for every bucket: sibling collections would each walk again (reads are never shared)
+  items: Extension.map(walk(root), w => (
+    let latest = reduce(w.files, 0, (m, f) => if f.mtime > m then f.mtime else m);
+    let by = group_by(w.files, f => bucket_of(latest, f.mtime));
+    map(filter(buckets, b => has(by, b.id)), b => merge(b, {files: sort_by(by[b.id], f => 0 - f.mtime),
+                                                          latest: latest})))),
+  key: b => b.id,
+  item: b => ux.group({id: b.id, title: b.title + " (" + str(len(b.files)) + ")", icon: "recent", children: [
+    ux.information({title: "Today is", value: stamp(b.latest), description: "the latest change"}),
+    ux.collection({id: "files", title: "Files", items: b.files, key: f => f.path, item: f => row(root, f),
+                   hints: merge(row_hints, {sort: {by: "details.mtime", descending: true}})})]})})]});
+
+// ------------------------------------------------------------------------------------------------ large files
+
+let large = root => ux.group({id: "large-files", title: "Large files", icon: "disk", hints: {role: "sidebar"},
+  children: [ux.collection({id: "files", title: "Largest", icon: "disk",
+  description: "the 50 largest files under the root", hints: merge(row_hints, {sort: {by: "details.size",
+  descending: true}}),
+  items: Extension.map(walk(root), w => take(sort_by(w.files, f => 0 - f.size), 50)),
+  key: f => f.path, item: f => row(root, f)})]});
+
+let root = root => [places(root), timeline(root), large(root)];
+
+// ------------------------------------------------------------------------------------------------ a folder
+
+let counts = es => {files: count(es, e => e.kind != "dir"), folders: count(es, e => e.kind == "dir"),
+                    hidden: count(es, e => starts_with(e.name, "."))};
+
+let folder = (path, root) => (let here = ref("File", path); [
+  // a group, so a table of the parent (which reads each row's children) doesn't walk every subfolder
+  ux.group({id: "properties", title: "Properties", icon: "info", hints: {collapsed: true}, children: [
+    ux.information({id: "here", title: "Here", value: Extension.map(fs.list({of: here}), counts),
+                    hints: {format: "kv"}}),
+    ux.information({id: "total", title: "In all", description: "everything below, folders included (fs.du)",
+                    value: Extension.map(fs.du({of: here}), d => {files: d.files, folders: d.dirs, size: d.bytes,
+                                                                  skipped: len(d.skipped)}),
+                    hints: {format: "kv", formats: {size: "bytes"}}})]}),
+  ux.action({requires: fs.create @ {of: places_file(root)}, title: "Add to Places", effect: () => add_place(root, rel(root, path)), hints: {placement: "menu"}}),
+  // Dolphin's filter bar, spelt by the experience: an action whose result is a list (not nodes: can't be opened).
+  // The right place for it is the frontend (the `filter` hint on the entries): see findings/views.md
+  ux.action({title: "Filter", description: "entries whose name holds the text (case-insensitive)",
+             requires: fs.list @ {of: here},
+             effect: (text: Str) => Extension.map(fs.list({of: here}), es =>
+               map(filter(es, e => contains(lower(e.name), lower(text))), e => {name: e.name, kind: e.kind})),
+             hints: {result: "table", placement: "toolbar", shortcut: "Ctrl+I"}})
+]);
+
+// ------------------------------------------------------------------------------------------------ a file
+
+let textual = t => starts_with(t, "text/") || t == "application/json" || t == "application/toml" ||
+  t == "application/yaml" || t == "application/x-shellscript" || t == "image/svg+xml";
+
+// the first chunk of r's bytes (Openable: at most 64 KiB from cu-fs), as cu.head reads: std stream, no provider named
+let first_chunk = r => do Extension {
+  o <- interfaces.resolve(OPENABLE, r);
+  rd <- o.open();
+  one <- stream.take(rd, 1);
+  chunks <- stream.collect(one);
+  <- Extension.pure(bytes.concat(chunks))
+};
+let first_lines = (b, n) => join(take(split(bytes.text_lossy(b), "\n"), n), "\n");
+
+// a view's values are JSON: Bytes are shown as "<Bytes>". An image can only reach a web frontend as text, so it is
+// spelt as a data: URL, base64 written in Lisse (there is no encoder in the standard library)
+let B64 = split("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", "");
+let base64 = b => (let xs = bytes.to_list(b); let n = len(xs);
+  join(map(range(0, floor((n + 2) / 3)), i => (
+    let a = xs[3 * i];
+    let c1 = if 3 * i + 1 < n then xs[3 * i + 1] else 0;
+    let c2 = if 3 * i + 2 < n then xs[3 * i + 2] else 0;
+    let v = a * 65536 + c1 * 256 + c2;
+    B64[floor(v / 262144)] + B64[floor(v / 4096) % 64] +
+    (if 3 * i + 1 < n then B64[floor(v / 64) % 64] else "=") + (if 3 * i + 2 < n then B64[v % 64] else "="))), ""));
+let IMAGE_MAX = 65536;
+let image_url = (r, t, size) => if size >= IMAGE_MAX then Extension.pure(null)
+  else Extension.map(first_chunk(r), b => "data:" + t + ";base64," + base64(b));
+
+// Dolphin's Information panel, one group (read when opened, not with every row of a table)
+let file = (dir, e, root) => (let t = type_of(e.name, e.kind); [
+  ux.group({id: "information", title: "Information", icon: "info", hints: {role: "panel", collapsed: true},
+    children: concat([[
+      ux.information({id: "type", title: "Type", value: t, hints: {format: "badge"}}),
+      ux.information({id: "stat", title: "File", value: Extension.map(fs.info({of: e.ref}), i =>
+        {size: i.size, modified: i.modified, permissions: rwx(i.mode), mode: i.mode, links: i.links,
+         target: match i.target { some(x) => x, _ => null }}),
+        hints: {format: "kv", formats: {size: "bytes", modified: "date"}}}),
+      ux.information({id: "location", title: "Location", value: "/" + rel(root, dir),
+                      hints: {target: target(rel(root, dir))}})
+    ],
+    if textual(t) then [ux.information({id: "preview", title: "Preview", description: "the first 10 lines",
+                                         value: Extension.map(first_chunk(e.ref), b => first_lines(b, 10)),
+                                         hints: {format: "text"}})]
+    else if starts_with(t, "image/") then [ux.information({id: "preview", title: "Preview",
+      description: "a data: URL (images under 64 KiB)",
+      value: Extension.flat_map(stat(e.ref), s => image_url(e.ref, t, known_or(s.size, IMAGE_MAX))),
+      hints: {format: "image"}})]
+    else []])})]);

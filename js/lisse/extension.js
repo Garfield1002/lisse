@@ -82,7 +82,9 @@
 
   /* One policy's decision on a request (a Lisse record), failing closed: a fault, an exception, or an answer that
      isn't a Decision is deny. Fatal faults (cancelled, ...) still stop the execution. */
-  function evaluate_policy(machine, policy, request) {
+  // failed: what a failing policy (a fault, or an answer that isn't a decision) gives: deny, or for a caller that must
+  // tell a failure from a refusal (ux.availability) "failed"
+  function evaluate_policy(machine, policy, request, failed = "deny") {
     let out;
     try {
       if (typeof policy === "function") {                     // the administrator's JavaScript policy
@@ -92,9 +94,10 @@
       } else out = machine.call(policy, [request]);
     } catch (f) {
       if (f instanceof Fault && f.fatal) throw f;
-      return "deny";
+      return failed;
     }
-    return decision_name(out);
+    const d = decision_name(out);
+    return d === "deny" && !(out instanceof Tagged && out.tag === "deny" && out.value === NOPAY) ? failed : d;
   }
 
   // ------------------------------------------------------------------------------------------------ live handles
@@ -415,8 +418,10 @@
       this.pures = new Map();            // local name -> {input, output, handler, doc}
       this.resource_types = new Map();   // name -> {canonicalize, interfaces}
       this.implementations = [];         // [resource_type, interface_id, Map {op: local name}]
-      this.composites = new Map();       // name -> a Lisse function's source text (or its canonical AST)
+      this.composites = new Map();       // name -> a Lisse function's source text (or its AST, or a function), or a
+                                         // declaration {source, input, output, readonly, action, doc}: composite
       this.conversions = [];             // {to: type, source: interface id or type}
+      this.implementations_any = [];     // [source interface, interface id, Map {op: local name}]: implements_any
     }
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the
@@ -484,8 +489,101 @@
       this.implementations.push([resource_type, iface, ops]);
     }
 
+    /* Register an implementation of interface for every resource type whose domain includes the interface `source`
+       (declared by its provider or implemented explicitly), whoever provides it (spec/extension.md §4.1): an
+       explicit implementation of interface for a type takes precedence over this one. */
+    implements_any(source, iface, operations) {
+      for (const [x, what] of [[source, "the source interface"], [iface, "an interface"]])
+        if (typeof x !== "string" || !x) throw new TypeError(`${what} is named by its stable id (a non-empty string)`);
+      const ops = new Map();
+      for (const k of rec_keys(operations)) ops.set(k, rec_get(operations, k));
+      this.implementations_any.push([source, iface, ops]);
+    }
+
+    /* A composite operation (spec/extension.md §4.2): a Lisse function of one record, `source` (text, its AST or a
+       function), run in the runtime's environment with this provider's `extension.as_provider`. input/output
+       (types, optional) are checked as an effect's are (output: the result of the Extension it returns). readonly:
+       true declares that it changes nothing. action: what a restriction sees (default "<provider id>/<name>"). */
+    composite(name, source, { input = null, output = null, readonly = false, action = null, doc = "" } = {}) {
+      this._new(name);
+      this.composites.set(name, { source, input, output, readonly: !!readonly, action, doc });
+    }
+
     _new(n) {
-      if (this.effects.has(n) || this.pures.has(n)) throw new Error(`${this.id}: ${JSON.stringify(n)} is already declared`);
+      if (this.effects.has(n) || this.pures.has(n) || (this.composites && this.composites.has(n)))
+        throw new Error(`${this.id}: ${JSON.stringify(n)} is already declared`);
+    }
+  }
+
+  /* A composite's declaration {source, input, output, readonly, action, doc}, from its source alone (text, AST or
+     function) or a declaration (provider.composite's form: a plain object or Map with `source`). */
+  function composite_decl(p, name, c) {
+    const FIELDS = ["source", "input", "output", "readonly", "action", "doc", "name"];
+    let d;
+    const isdecl = (c instanceof Map && c.has("source")) ||
+      (c !== null && typeof c === "object" && !Array.isArray(c) && !(c instanceof Map) &&
+       Object.prototype.hasOwnProperty.call(c, "source"));
+    if (isdecl) {
+      const get = k => { const v = c instanceof Map ? c.get(k) : c[k]; return v === undefined ? null : v; };
+      const keys = c instanceof Map ? Array.from(c.keys()) : Object.keys(c);
+      const unknown = keys.filter(k => !FIELDS.includes(k));
+      if (unknown.length) throw new Error(`${p.id}: composite ${JSON.stringify(name)}: unknown fields ${unknown.sort().join(", ")}`);
+      d = { source: get("source"), input: get("input"), output: get("output"), readonly: get("readonly") === true,
+        action: get("action"), doc: get("doc") || "" };
+    } else {
+      d = { source: c, input: null, output: null, readonly: false, action: null, doc: "" };
+    }
+    if (d.action !== null && !(typeof d.action === "string" && d.action))
+      throw new Error(`${p.id}: composite ${JSON.stringify(name)}: action is a non-empty string`);
+    if (typeof d.doc !== "string") throw new Error(`${p.id}: composite ${JSON.stringify(name)}: doc is a string`);
+    if (d.action === null) d.action = `${p.id}/${name}`;
+    return d;
+  }
+
+  /* A provider written in Lisse (spec/extension.md §4.3): its operations are composites, the functions a Lisse module
+     exports. module: a module name the runtime's loader resolves; or source: a module's text (`let f = ...; ...`),
+     evaluated once per composite (each has its own lexical extension.as_provider). exports: names, or {name:
+     {input?, output?, readonly?, action?, doc?}}; every operation named by implements/implements_any is offered too.
+     readonly: names declared read-only. implements: [[type, interface, {method: name}]]; implements_any: [[source
+     interface, interface, {method: name}]].
+
+       const p = new Lisse.LisseProvider("org.example.search", { namespace: "search", module: "indexing",
+         implements: [["File", "std.search:Searchable", { search: "search" }]] });
+  */
+  class LisseProvider extends Provider {
+    constructor(id, { namespace = null, source = null, module = null, exports = [], implements: impls = [],
+      implements_any = [], readonly = [], version = "0" } = {}) {
+      super(id, { namespace, version });
+      if ((source === null) === (module === null))
+        throw new TypeError("LisseProvider: give exactly one of source (a module's text) and module (its name)");
+      if (module !== null && !(typeof module === "string" && module)) throw new TypeError("LisseProvider: module is a module name");
+      if (source !== null && typeof source !== "string") throw new TypeError("LisseProvider: source is a module's text");
+      const decls = new Map();
+      if (Array.isArray(exports)) for (const n of exports) decls.set(n, {});
+      else for (const k of rec_keys(exports)) decls.set(k, rec_get(exports, k));
+      for (const [r, i, ops] of impls) {
+        this.implements(r, i, ops);
+        for (const n of this.implementations[this.implementations.length - 1][2].values())
+          if (!decls.has(n)) decls.set(n, {});
+      }
+      for (const [src, i, ops] of implements_any) {
+        this.implements_any(src, i, ops);
+        for (const n of this.implementations_any[this.implementations_any.length - 1][2].values())
+          if (!decls.has(n)) decls.set(n, {});
+      }
+      const ro = typeof readonly === "string" ? [readonly] : Array.from(readonly);
+      for (const n of ro)
+        if (!decls.has(n)) throw new Error(`LisseProvider: ${JSON.stringify(n)} is declared read-only but not offered`);
+      const body = source !== null ? L.parser.parse_module(source) : null;
+      for (const n of Array.from(decls.keys()).sort()) {
+        if (typeof n !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n))
+          throw new Error(`LisseProvider: ${JSON.stringify(n)} is not an exported name`);
+        const d = decls.get(n) || {};
+        const opt = {};
+        for (const k of rec_keys(d)) opt[k] = rec_get(d, k);
+        if (ro.includes(n)) opt.readonly = true;
+        this.composite(n, module !== null ? `${module}.${n}` : ["get", body, ["quote", n]], opt);
+      }
     }
   }
 
@@ -550,7 +648,13 @@
 
     discover(iface, args = null) { return this._rt._nested_discover(this, iface, _args(args)); }
 
-    convert(ref, to) { return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]])); }
+    convert(ref, to) {
+      if (typeof to === "string") {     // its own short name names its own type (spec/extension.md §5.1)
+        const own = this._rt.names.local.get(this._op.provider);
+        if (own && own.has(to)) to = own.get(to);
+      }
+      return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]]));
+    }
 
     /* The next item of a host stream (a StreamHandle or a stream dictionary), or END. */
     read(stream) { return this._rt._nested_stream(this, "read", stream); }
@@ -594,6 +698,7 @@
       this.done = false;
       this.is_async = false;
       this.imported = [];       // live handles of other executions imported here (handle.import)
+      this.used = new Set();    // the providers whose operations it invoked (unregister refuses them meanwhile)
       this.rt = null;
     }
 
@@ -614,6 +719,16 @@
     constructor() {
       this.impls = new Map();
       this.prefer = new Map();
+      this.names = null;          // the runtime's resource type names (TypeNames): preferences under any spelling
+    }
+
+    /* The administrator's choice for (key, canonical type rtype), however `prefer` spelled the type. */
+    preferred(key, rtype) {
+      for (const s of this.names !== null ? this.names.spellings(rtype) : [rtype]) {
+        const k = JSON.stringify([key, s]);
+        if (this.prefer.has(k)) return this.prefer.get(k);
+      }
+      return undefined;
     }
 
     add(iface, rtype, provider, ops) {
@@ -626,7 +741,7 @@
       const k = JSON.stringify([iface, rtype]);
       let cands = this.impls.get(k) || [];
       if (cands.length > 1) {
-        const want = this.prefer.get(k);
+        const want = this.preferred(iface, rtype);
         cands = cands.filter(c => c[0] === want);
         if (cands.length !== 1)
           throw new Fault("ambiguous", `several implementations of ${iface} for ${rtype} and no preference ` +
@@ -652,5 +767,5 @@
 
   L.extension = { ALLOW, ASK, DENY, RANK, NAMES, decision_name, intersect, Context, _check_policy, evaluate_policy,
     Handle, Bytes, is_raw, Promise: TaskPromise, TaskPromise, Cell, Watch, Reader, Writer, END, RetainedLog,
-    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec, _then };
+    _RetainedReader, StreamHandle, Operation, Auth, Provider, LisseProvider, composite_decl, EffectContext, Execution, Registry, is_rec, _then };
 })();

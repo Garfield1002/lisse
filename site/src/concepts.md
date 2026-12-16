@@ -64,8 +64,9 @@ A program is data. It contains no keys, no tokens and no permissions. When the h
 **context**, typically from the client's credentials, and that context's policy is the only source of authority.
 The same program run in two contexts can have two different outcomes, and that is intended.
 
-There is also nothing ambient. A program has no file system, network or clock unless some provider exposes them
-as operations, and then each use goes through the policy like any other step.
+There is also nothing ambient. A program has no file system or network unless some provider exposes them as
+operations, and then each use goes through the policy like any other step. Even the clock is such an operation:
+`time.now()` is supplied by the runtime, but the policy decides each reading (action `time.read`).
 
 ## 3. Every step is decided when it happens
 

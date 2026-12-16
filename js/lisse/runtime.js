@@ -18,19 +18,29 @@
   const { Fault, cp_compare, well_formed, FATAL } = L.values;
   const { Env } = L.machine;
   const T = L.types;
-  const { steps, Invocation, from_host, to_host, H } = L.plans;
+  const { steps, Invocation, from_host, to_host, H, SLICE } = L.plans;
   const { Host, HostCall } = L.host;
   const { is_rec, rec_keys, rec_has, rec_get, is_thenable, js_type, lib_has, lib_get } = H;
 
-  /* new Runtime(host = null, {poll, modules, audit} = {}). host: a Host (or null: no commands); its environment
-     (namespaces, domain) is read once, here. modules: a loader, name -> source | module envelope | null
+  /* new Runtime(host = null, {poll, modules, audit, slice, clock} = {}). host: a Host (or null: no commands); its
+     environment (namespaces, domain) is read once, here. slice: seconds of work an execute_async (and each task it
+     spawns) does before letting the event loop run (null: never; default 0.01). clock: what time.now reads, a
+     function giving seconds since 1970 (default the system's, Date.now() / 1000; a fixed one for tests and
+     reproducible runs); an attribute, as slice is. modules: a loader, name -> source | module envelope | null
      (spec/modules.md), e.g. DictLoader({...}) or DirectoryLoader(path). */
+  const system_clock = () => Date.now() / 1000;
+
   class Runtime extends L.hosting.Hosting {
-    constructor(host = null, { poll = null, modules = null, audit = null } = {}) {
+    constructor(host = null, { poll = null, modules = null, audit = null, slice = SLICE, clock = system_clock } = {}) {
       super();
       if (host !== null && host !== undefined && !(host instanceof Host)) throw new TypeError("host must be a Lisse Host");
       this.host = host === undefined ? null : host;
       this.poll = poll;
+      if (slice !== null && !(typeof slice === "number" && slice >= 0))
+        throw new TypeError("slice must be a non-negative number of seconds, or null");
+      this.slice = slice;      // execute_async lets the event loop run every `slice` seconds of work (spec/embedding.md §5)
+      if (typeof clock !== "function") throw new TypeError("clock must be a function giving seconds since 1970");
+      this.clock = clock;      // what time.now reads (spec/text.md §7)
       this._hosting_init(this.host);
       this._env = this.host !== null ? this.host.values() : new Map();
       for (const [ns, rec] of this._std_env) {

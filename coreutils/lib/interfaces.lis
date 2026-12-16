@@ -14,7 +14,8 @@
 //   A chunk may end anywhere, even inside a UTF-8 sequence or a line.
 // * Actions (what a policy sees as request.action): reading is `content.read` (get, open), `entry.read` (stat),
 //   `tree.read` (list) or `search` (a domain search); changing is `content.write` (create), `entry.remove` (remove),
-//   `proc.stop` (stop). A read-only policy allows exactly the actions `search` and `*.read`. A provider with finer
+//   `proc.stop` (stop); following a provider's changes is `change.observe` (Journal: not a read, see below). A
+//   read-only policy allows exactly the actions `search` and `*.read`. A provider with finer
 //   actions keeps that suffix (`fs.content.read` is a read, `fs.chmod` is not).
 // * Kinds (stat's and list's `kind`): "file" (has content), "dir" (has children: Listable), "link", "other".
 //   Having children is not a kind: a stat record or a list entry may say `container: true` (it is Listable: walks
@@ -71,7 +72,49 @@ let Searchable = interfaces.interface("std.search:Searchable", T => {search: Fn<
 // cu.hash asks for this and fails (no_implementation) where it is missing, rather than give a weaker digest.
 let Hashable = interfaces.interface("cu.content:Hashable", T => {digest: Fn<{algorithm: Str}, Extension<Str>>});
 
+// Added by the tagging workstream (examples/files/findings/ROUND2.md, tags.md "Round 2"; consumers: lib/tagging.lis):
+
+// A resource's own metadata, Dolphin's model: tags (a set of non-empty texts without commas, kept in order, case
+// and spaces inside preserved), a rating 0..10 (10 = five stars; 0 = none) and a comment. get() -> the three;
+// set_tags({tags}) replaces the tags and gives them (deduplicated); rate({rating}) 0..10 (else `arg`); comment({text})
+// ("" removes it). Actions: `meta.read` (get), `meta.write` (the rest). An implementation may also offer
+// add_tags({tags}) / remove_tags({tags}) -> the tags after: an atomic read-modify-write (tagging.add/remove use them
+// when present; without them two concurrent writers can lose a tag). A type that doesn't implement Tagged is tagged
+// through the sidecar store (tagging.info): Tagged is for metadata that lives with the resource (a file's xattrs).
+let Tagged = interfaces.interface("std.meta:Tagged", T => {get: Fn([], Extension<{tags: List<Str>, rating: Int,
+  comment: Str}>), set_tags: Fn<{tags: List<Str>}, Extension<List<Str>>>, rate: Fn<{rating: Int}, Extension<Int>>,
+  comment: Fn<{text: Str}, Extension<Str>>});
+
+// Every tagged or rated item under a container (the container itself excluded, at any depth), whatever its type:
+// tagged() -> List<{ref, tags, rating, ...}> (extra fields allowed: a file's path, name, kind), only the items the
+// caller's policy allows `meta.read` for (a domain read: denied items are never seen, not filtered afterwards).
+// What tag browsing (tagging.tags_under, tagging.matching) is computed from without walking the tree from Lisse.
+let TagIndex = interfaces.interface("std.meta:TagIndex", T => {tagged: Fn([], Extension<List<{ref: Any,
+  tags: List<Str>, rating: Int, ...}>>)});
+
+// Added by the change-journal workstream (examples/files/findings/ROUND2.md "As built: change journal"; consumers:
+// lib/indexing.lis, lib/tagging.lis):
+
+// What a provider changed, as a pull journal with a cursor, so the services that keep state about resources (the
+// search index, the sidecar tag store) catch up by themselves instead of every feature telling them. Resolved on any
+// resource of the type, but the journal is the provider's whole domain for that type (not only under `of`):
+// changes({since}) -> {journal, cursor, complete, events}. `since: ""` starts following (no events, the current
+// cursor, complete true); otherwise the events after `since`, oldest first, and the cursor to ask from next time.
+// complete false: events were lost (the cursor is older than what the provider keeps, malformed, or from an earlier
+// run of the provider: providers put an epoch in their cursors), events is then empty and the consumer resyncs what
+// it can (the index walks). journal: a stable name for the journal (several types of a provider may share one: a
+// consumer keeps one cursor per journal). An event is {kind, ref} plus, when the provider knows them, parent (ref's
+// container) and, for a move, to and to_parent: kind "created", "changed" (content or metadata), "deleted", "moved"
+// (ref became to; one event per resource whose reference changes, its descendants too when the provider can list
+// them). References only, never content. Only the provider's own changes are there (an editor writing a file is
+// not): consumers keep a backstop (the index's max_age walk). Action: `change.observe`, deliberately not a `.read`
+// (the events name resources the caller may not be allowed to see, so read-only and guest policies don't grant it
+// implicitly), and readonly (the provider doesn't change), so services may pull it inside UX reads. A caller denied
+// it just doesn't get the journal: consumers fall back to what they did without one.
+let Journal = interfaces.interface("std.change:Journal", T => {changes: Fn<{since: Str}, Extension<{journal: Str,
+  cursor: Str, complete: Bool, events: List<{kind: Str, ref: Any, parent?: Any, to?: Any, to_parent?: Any}>}>>});
+
 // Every interface above, by name (for tables and the matrix).
 let all = {Readable: Readable, Openable: Openable, Writable: Writable, Stat: Stat, Listable: Listable,
            Removable: Removable, Stoppable: Stoppable, Searchable: Searchable, Hashable: Hashable,
-           Creatable: Creatable};
+           Creatable: Creatable, Tagged: Tagged, TagIndex: TagIndex, Journal: Journal};

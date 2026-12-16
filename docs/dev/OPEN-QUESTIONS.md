@@ -111,10 +111,19 @@ names resolve in the decoder's library.)
 
 ## Known gaps in the implementation
 
-* (Twig) The old JavaScript evaluator is gone; Lisse's (`js/`) is complete, see [`PORTABILITY.md`](PORTABILITY.md).
-* Watch/Promise are specified, not implemented (`await` needs a host with promises).
-* `matches`, `glob`, `duration`, `bytes` from v1 not ported; no `to_text` printer.
-* No cancellation mechanism yet (the `cancelled` fault code is reserved and fatal).
+Reconciled with the implementation for v0.1.0 (2026-12-16); the user-facing list is site/src/status.md.
+
+* (Twig) The old JavaScript evaluator is gone; Lisse's (`js/`) is complete, see [`PORTABILITY.md`](../PORTABILITY.md).
+* ~~Watch/Promise are specified, not implemented~~ Implemented (spec/extension.md §7, Python and JavaScript); they
+  still have no types (`Stream<T>`, `Watch<T>`, `Promise<T>`: below, open).
+* ~~`matches`, `glob`, `duration`, `bytes` not ported~~ Regular expressions and globs are intrinsics
+  (spec/composition.md §7.2), civil time and text are the text library (spec/text.md), `bytes` is a standard
+  module. Still missing: a duration type (measuring durations is the host's business, spec/text.md §7).
+* ~~No cancellation mechanism~~ Protocol cancellation is implemented (`{"cancel": n}`, docs/PROTOCOL.md; decided
+  2026-12-11, below).
+* Authorization decisions aren't cached (every step runs the policy); a cache needs a revocation story.
+* JavaScript hosts in-process providers only: no `ProcessProvider`, so Rust and other out-of-process providers need a
+  Python host.
 
 ## Extension standard library (GROVY_PLAN.md), provisional
 
@@ -135,7 +144,8 @@ Taken without the user (overnight); each can be reversed. Details in spec/extens
   canonicalizes them; asking it again deadlocked the protocol).
 * **E8** `stream.take`, `concat` and `of_list` give `Extension<Reader>` (their state is host-held); async needs
   `execute_async` (the fault `unsupported` otherwise); awaiting a cancelled task is the fault `task_cancelled`.
-* **E9** The extension library is Python-only for now; the JavaScript evaluator has the rename only.
+* **E9** ~~The extension library is Python-only for now~~ Superseded: JavaScript implements it too, compared with
+  Python by `tests/test_js_extension.py`; only hosting out-of-process providers is Python-only.
 * **Module names are at most 1024 characters** (stage 5 review: every prefix of a path is asked of the loader, so
   an unbounded path costs quadratic text); a path stops there, as at a key that isn't an identifier.
 * **Types without equality are shared by identity in encodings** (stage 5 review), and checking a function against
@@ -173,6 +183,15 @@ findings (not decided here) are in docs/dev/COMPOSITION-REPORT.md.
   `"context"`); a converted resource's default parent is its source.
 * **C10** `fail` can't raise `denied` or a fatal code, and marks its faults `origin: "program"`; the regular
   expression dialect and its limits are in spec/composition.md §7.2.
+* **C11** (resolved 2026-12-15) Resource type names are per provider (spec/extension.md §5.1): a type's qualified
+  name is `namespace:Short` (colon, not dot: the form of interface ids and of `archive:Member` in this spec, and
+  `Ref<git:Session>` parses while `Ref<git.Session>` doesn't); its canonical name is the short name while unique,
+  else the qualified one, so every existing program and policy is unchanged. Ambiguous short names are the fault
+  `ambiguous`; providers keep seeing and giving their own short names (the host maps; the protocol is unchanged);
+  short names may not contain a colon. Known cost: registering a second provider of a short name changes what
+  policies see for the first one (a deny rule on the short name then fails open; documented). The names are part
+  of the tables a registration publishes atomically (spec/embedding.md §6), and unregister recomputes them: a short
+  name ambiguous between two providers is unique again once one of them is unregistered.
 
 ## Lisse UX (2026-12-14), spec/ux.md
 
@@ -201,5 +220,139 @@ Taken while building (can be revisited):
   their providers declare `readonly` (new in the provider SDKs, manifests and policy requests). Without it, merely
   showing an experience could run any effect the policy allows. Collection items holding actions need a `key`
   (positions move between readings), and frontends run the node they found, never re-locating it by path.
-* **Open**: experiences registered by providers or for interfaces; live watches in frontends; a web frontend;
-  results of actions as nodes; pagination.
+* **Taken (2026-12-16)**: experiences per type: a type implements `std.ux:Experience` (`node()`), usually as a
+  composite its provider or a host registers; `ux.for(r, fallback?)` gives r's node, and a collection's `item` may
+  give an Extension giving a node (read read-only), so a search's results and a tag browser's items open as their
+  type's node (tagging.typed_node, indexing.result_node).
+* **Open**: experiences for interfaces (one for every resource implementing one); live watches in frontends; a web frontend;
+  results of actions as nodes. (Pagination: `ux.page`, 2026-12-15: windows of a collection with a projection
+  of columns, key filter and sort; `locate` builds only the item it finds.)
+
+Dogfooding: the file explorer (examples/files: cu-fs + an experience + a generic web frontend, 2026-12-14). It
+worked with no change to the four primitives. Fixed: cu-fs declared no operation `readonly`, so every read of an
+experience over it was denied; `ux.resolve` now also gives `trail` (titles and kinds along the path), so a frontend
+opened on a deep link can show breadcrumbs without reading again. Still open, in order of how much they hurt:
+
+* **U7** (done, 2026-12-16: `ux.action({..., requires})`, an operation with its arguments bound or a list of them,
+  judged in place of an effect that can't be judged ahead; spec/ux.md §2–3) Actions whose effect is a Lisse function (Edit, New file, Rename: almost every real action, as soon as it
+  composes two operations or computes a target) are always `#unknown` before their inputs are given: a guest sees
+  them enabled and is refused on submit. Possibly: an optional `ux.action({..., requires: fs.create @ {of}})`
+  judged in their place, or `effects` of the function applied to placeholder inputs.
+* **U8** (done, 2026-12-16: a policy's failure is told from its refusal; only a failure with an input pending is
+  `#unknown`) U4's rule hides explicit denials: `fs.mkdir_in @ {of: here}` with `name` unbound is `#unknown` for a guest
+  whose policy denies on the action alone. `_decide` (Python and JS) could tell "the policy answered deny" from "the
+  policy failed", and only the latter be `#unknown`.
+* **U9** An input's `default` is a value, never read: an Edit form can't be prefilled with the current content.
+  The explorer uses a frontend hint (`prefill: {text: "content"}`, a sibling information's id). `default` could
+  accept what `options` accepts (an Extension, read read-only).
+* **U10** A stateless web frontend can't keep the node it showed: each request resolves the path again (keys make
+  that the same file, but not the same node value). Recording that is fine for keyed items; worth a sentence in
+  spec/ux.md §3 for HTTP frontends.
+* **U11** A collection nested in a group puts its id in every path (`entries/docs/entries/a.txt`); the frontend
+  skips collection segments in its breadcrumbs. No values have display types: a time is a number (the explorer
+  formats it in Lisse; there is no date function in the standard library).
+* **U12** After an action, a frontend can't know where the node it shows went (a rename, a delete): the explorer
+  falls back to the parent on `not_found`. "Results of actions as nodes" (above) would cover it.
+
+## Resolved gaps (2026-12-14)
+
+* **An empty `traverse`/`sequence` without a dictionary is a Pure** (spec/dictionaries.md §2), no longer the fault
+  `context`. It is `pure(value)` with the context left open, a return-type-polymorphic `pure` resolved dynamically:
+  standard dictionary operations (and their `flat_map` results), the generic functions (with `ctx`, the other
+  arguments' context, or the laws when there is none), a `do` block's bindings and final `<- e`, the executor
+  (`execute`, continuations, `async.spawn`, `effects`) and checks against `Extension<T>` all resolve it with
+  `d.pure`, so the laws hold. Chosen over inferring from `f`'s declared return type (rarely written; the everyday
+  `e => fs.stat(...)` has none) and over a dynamic "enclosing do block" (not lexical); the do-block case is covered
+  anyway because bindings go through the block's dictionary. Not silent: as data, against other types, as the
+  first binding of an unnamed `do` block and inside a user's dictionary called directly, it fails (`type`,
+  `contract`, `context`); `traverse(xs, f, ctx)` is unchanged. Not encodable (`unencodable`).
+* **`A | B` is `Union(A, B)` in expressions too** (spec/syntax.md §3, precedence 7: tighter than comparisons, looser
+  than `??` and arithmetic), not only in annotations, so type strings (read as expressions) such as a provider's
+  `input: "{a: Str | Null}"` parse. `||` is unchanged. A nullable field stays required: `a: Str | Null` must be
+  present, `a?: Str` may be absent, `a?: Str | Null` both (spec/types.md §1): records tell absent from null, so
+  types do. Found on the way and fixed: a provider's pure function called without one of its optional fields
+  faulted `internal` (the missing argument reached the input check); the field is now absent.
+## Resolved (2026-12-14)
+
+* **Cooperative scheduling of pure work** (spec/embedding.md §5.1). A long pure computation inside an Extension
+  (a continuation's `map` over 100k rows, a recursive loop) used to block every other execution, task, timer and I/O
+  of the event loop until it ended, and couldn't be cancelled except by `poll`. Decided: asynchronous executions are
+  preempted by time slice, with no change to Lisse programs. The machine gained `call_sliced(f, args, deadline)` and
+  `resume(paused, deadline)`: at its existing check point (every 1024 steps) it compares the clock to the deadline
+  and, past it, returns a `Paused` holding its registers and explicit stack (suspended natives included). The
+  executor (`steps`) runs continuations that way when given a `Turn` and yields `PAUSE`; the async driver awaits
+  `asyncio.sleep(0)` (JavaScript: a macrotask) and resumes. The driver also yields after an invocation answered
+  without waiting once the slice is spent. Only the outermost run pauses (a run nested in a native has host frames
+  above it). Slice: `Runtime(slice=0.01)`, seconds, `None` to turn off; the synchronous `execute`, `run`, `call`
+  never pause. Rejected: a step budget (time adapts to the host's speed and to slow natives), and pausing from
+  `poll` (poll is per runtime, shared by sync callers that can't pause). Overhead: one clock read per 1024 steps
+  and one event-loop turn per 10 ms; the machine's per-step check became one comparison against the next check point
+  (it was a modulo), so a sliced run of a 100k-row map/reduce costs the same as a plain one (Python 0.454 s vs 0.449 s,
+  JavaScript 216 ms vs 216 ms, best of 15).
+## Resolved
+
+* **Text, regular expressions, parsing and civil time are standard library (2026-12-15)**. spec/text.md. The file
+  explorer's round 1 lacked them (examples/files/findings/REPORT.md); added, pure, in both languages:
+  `regex` (`valid test search match match_at find_all replace split escape`), `text` (`normalize fold words slice
+  index_of last_index_of codes from_codes pad_start pad_end repeat`), `parse_num` `parse_int` `parse_json`
+  (`Option`/`Result`, never a fault on bad text), `parse` (parser combinators written in Lisse, in the prelude), and
+  `time` (`civil from_civil format parse`). **Regex engine**: the intrinsics' Pike VM, not Python's `re` /
+  JavaScript's `RegExp` behind a validator: both backtrack (exponential, unbounded but by killing the thread) and
+  differ in details a validator would have to forbid one by one (`$` before a final newline, Unicode `\w`/`\b`, case
+  folding, successive empty matches); the shared engine is linear, polls the deadline and gives the same results
+  by construction. Its dialect gains, in the `regex` namespace only, named groups, `\b \B \A \z` and the flags
+  `i` (Unicode simple case folding), `m`, `s` (leading `(?ims)` or scoped `(?i:...)`); the intrinsics keep the
+  strict dialect cu-utils implements natively. No backreferences or lookaround (not linear). Patterns are strings
+  (cached), not compiled values (no new opaque kind). Successive matches follow Python's `re` (3.7+). `text.fold`
+  is NFKD + per-code-point `lower(upper(c))` + marks removed + NFC (no final sigma, so it is context-free).
+  Portability: Unicode data is the platform's; Python 15.1 and Node 17.0 differ on code points assigned since.
+  Breaking only for names: `text`, `regex`, `time`, `parse`, `parse_num`, `parse_int`, `parse_json` can no longer
+  be host names or module names (locals still shadow them).
+* **A clock: `time.now` (2026-12-16, done)**. Reading the time is an effect, so not a library function:
+  `time.now()` is an Extension invoking the standard operation `time.now` (spec/text.md §7), supplied by the runtime
+  (no provider needed) and decided like a provider's operation: action `time.read`, read-only (a read-only policy
+  and a UX read allow it; a policy denying it makes a run reproducible), `denied` when refused; on a plain Host's
+  runtime its `authorize` decides too. The embedder supplies the clock: `Runtime(clock=f)` / `new Runtime(host,
+  {clock: f})` (default the system clock). Decided against the proposal: the result is a plain `Num` (seconds since
+  1970, fractions allowed), not `{seconds: Num}`: the unit the rest of `time` uses, so `time.format(t)` takes it as
+  it is, and nothing else would go in the record (no monotonic reading, no zone: the host's business). The name is
+  `time.now`, not `std.clock`: the operation is named where programs see it, so policies and audits read
+  `operation: "time.now"`. Tests: tests/test_clock.py (JavaScript against Python).
+
+* **Unregistering providers and threads (2026-12-14)**. `Runtime.unregister(id)` (Python and JavaScript; spec/
+  extension.md §2.1) undoes `register` all-or-nothing: it removes the provider's operations, pure functions,
+  composites, resource types, implementations, conversions, the preferences naming it and the grants to its
+  operations; releases the context-lifetime handles it issued; resets modules. It is **refused** while an execution
+  that invoked one of the provider's operations is in flight (rather than waiting, which would deadlock a handler
+  that unregisters, or letting the execution reach a provider the host is about to close); executions that never
+  used it see it gone (`no_command`) from their next invocation. Threads (Python; spec/embedding.md §6): the runtime
+  is safe to use from several threads without a global lock. What a registration changes is built aside under an
+  administrative lock and published as one tables object (atomic swap); an invocation looks its operation up and
+  marks its provider used under a small lock that unregister's check-and-swap also takes; modules load under the
+  module table's lock (each once); the handle table has its own lock. Evaluation and execution state was already
+  per call. Rejected: one lock serialising every entry point (simple, but it serialises long-running executions and
+  deadlocks a handler that calls back into the runtime on another thread). `examples/notes/server.py` no longer
+  holds a lock around requests (its deadline is per thread). Not done: free-threaded CPython; `Machine.steps` (the
+  poll cadence counter) is shared best-effort.
+
+* **Extensions written in Lisse offer interfaces (2026-12-15)**. spec/extension.md §4.1-§4.3, docs/PROTOCOL.md
+  "Composites". (1) **A composite is called as an operation**: a function of one record, `@`-bound fields merged in,
+  so `interfaces.resolve` binds `of` and a composite implementing a method receives `{of, ...args}` (a method of no
+  arguments `{of}`), exactly as a native operation; nested `ctx.invoke` passes the record too (breaking: a nested
+  call with only `of` used to pass the bare reference, and `resolve` used to give a zero-argument thunk, which made
+  every composite method with arguments fault `arity`). A composite called directly with one non-record argument
+  still gets it as is. (2) **Declarations**: `provider.composite(name, source, input, output, readonly, action,
+  doc)` (the `composites = {name: source}` form still works). (3) **Read-only iff declared**: a composite isn't
+  decided as a whole by the context's policy (each invocation inside is); one with a grant is decided by the
+  restrictions around it (`as_provider` leaves them behind), so inside an experience's read a granted composite
+  runs only if declared `readonly`, an ungranted one always runs with its invocations restricted. Rejected:
+  deciding every composite invocation by the context's policy (every default-deny policy would have to learn each
+  composite's name, and it adds nothing: what it does is decided anyway). (4) **Cross-provider implementations**
+  were already allowed (open world); the type's own provider has no precedence: two implementations are
+  `ambiguous` until `prefer`. (5) **`implements_any(source, interface, ops)`**: every type whose domain includes
+  `source`; explicit implementations win, two wildcards are ambiguous, wildcards don't chain (matched against the
+  pre-wildcard domain, so no fixpoint and no order dependence), expanded at each table build. (6) **Process
+  providers** declare `composites` and `implements_any` in the manifest (optional fields, no version bump); Python
+  `serve` and the Rust SDK emit them. JavaScript has no process protocol. (7) **`LisseProvider`** (Python, JS):
+  a module (by name or text) as a provider in one call. Left open: `ux.availability` of a composite stays
+  `#unknown` (it would need running it); a module loaded by name can't reach its provider's grant (use `source=`).

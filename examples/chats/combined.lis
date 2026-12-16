@@ -1,0 +1,56 @@
+// Files and chats in one runtime (loaded as `chats_combined`; server.py `Both`): one search box and one tag browser
+// over a Place that lists the explorer's root folder and the chat Library (server.py's `places` provider, written in
+// Lisse). The shared modules are unchanged: indexing walks the Place through Listable like any container.
+
+// ------------------------------------------------------------------------------------------------ policies
+// The explorer's policies (examples/files/policies.lis) compare every reference's id with the root as a path,
+// whatever its type: a chat ("/lisse/c0001") is "outside the root" there, so they refuse every chat. These check the
+// type first.
+let is_chats = x => x.type == "Library" || x.type == "Project" || x.type == "Chat";
+let inside = (root, x) => x.type == "File" && (x.ref == root || starts_with(x.ref, root + "/"));
+let known = (root, x) => x.type == "Place" || is_chats(x) || inside(root, x);
+
+let owner = root => r =>
+  if !all(r.resources, x => known(root, x)) then auth.deny
+  else if r.action == "entry.remove" || r.action == "entry.rename" then auth.ask
+  else if r.action == "entry.write" then auth.deny
+  else auth.allow;
+
+let guest = (root, hidden) => r =>
+  if !all(r.resources, x => known(root, x)) || any(r.resources, x => chats_policies.in_projects(hidden, x))
+  then auth.deny
+  else if chats_policies.reading(r) then auth.allow
+  else auth.deny;
+
+// ------------------------------------------------------------------------------------------------ the experience
+
+let kind_of = r => if r.ref.type == "File" then "file" else if is_chats(r.ref) then "chat" else r.ref.type;
+
+// a mixed result: the explorer's own node for a file or folder (features/search.lis), the chat node for a chat,
+// the generic node else (the one place where the two experiences meet: a dispatch on the reference's type)
+// (a tagged file's entry has no parent: the generic node)
+let node_for = (root, lib) => r => if r.ref.type == "File" then (if has(r, "parent")
+    then features.search.node_for(root)(r) else indexing.generic_node(merge({title: r.ref.ref}, r)))
+  else chats_ux.node_for(lib)(r);
+
+let results = (query, place) => Extension.map(indexing.search(query, place),
+  rs => map(rs, r => {path: r.title, type: kind_of(r), where: indexing.matched(r), snippet: r.snippet}));
+
+let app = (root, place) => (let lib = ref("Library", "/"); ux.group({id: "everything", title: "Everything",
+  icon: "search", children: [
+    ux.group({id: "search", title: "Search everything", icon: "search", hints: {role: "sidebar"}, children: [
+      ux.action({id: "search", title: "Search", description: "files and chats",
+                 effect: (query: Str) => do Extension {
+                   _ <- index.remember({query: query, of: place});
+                   <- results(query, place)
+                 }, inputs: {query: {title: "Query", description: indexing.syntax}},
+                 hints: {result: "table", primary: true}}),
+      ux.collection({id: "last", title: "Last search", key: r => r.title,
+                     items: Extension.flat_map(index.recall({}), o => match o {
+                       some(x) => indexing.search(x.query, x.of), none => Extension.pure([]) }),
+                     item: r => indexing.result_node(r, node_for(root, lib)),
+                     hints: {layout: "table", columns: ["match.rank", "match.where", "match.snippet"]}})]}),
+    tagging.browser(place, {node_for: node_for(root, lib), columns: ["tags", "rating"]}),
+    experience.app(root, []),
+    chats_ux.app(lib)
+  ]}));

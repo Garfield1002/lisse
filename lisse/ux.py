@@ -22,6 +22,7 @@ from .show import show
 
 RESOLVE = "ux.resolve(e, p)"
 VIEW = "ux.view(n, d, p)"
+PAGE = "ux.page(n, w, p)"
 AVAILABILITY = "ux.availability(a, v)"
 PERFORM = "ux.perform(a, v)"
 SUDO = "extension.sudo(ux.perform(a, v))"
@@ -46,14 +47,21 @@ class Frontend:
     def view(self, node, path, depth=1):
         return self._run(VIEW, n=node, p=list(path), d=depth)
 
+    def page(self, collection, path, window):
+        """One window of a collection (spec/ux.md §3, ux.page): {total, offset, items: [{key, view, outline, cells}]}."""
+        return self._run(PAGE, n=collection, p=list(path), w=window)
+
     def elevation(self, action, view, values):
-        """The action's availability: the view's, or, when that was #unknown, judged again with its inputs."""
+        """The action's availability: the view's, or, when that was #unknown or #ask, judged again with its inputs
+        (what they make known decides: a rename whose target the policy refuses is #denied, not an approval to ask
+        for; an `ask` that came from the action's `requires` stays when the inputs say no more)."""
         a = availability(view)
-        if a == "unknown":
+        if a in ("unknown", "ask"):
             try:
-                a = self._run(AVAILABILITY, a=action, v=values).tag
+                b = self._run(AVAILABILITY, a=action, v=values).tag
             except Fault:
-                a = "unknown"           # perform reports the actual problem
+                b = "unknown"           # perform reports the actual problem
+            a = b if a == "unknown" or b == "denied" else a
         return a
 
     def perform(self, action, values, elevate=False):

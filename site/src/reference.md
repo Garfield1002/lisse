@@ -29,6 +29,10 @@ Always available, in any runtime:
 | lists | `map` `filter` `reduce` `find` `first` `last` `len` `take` `drop` `reverse` `sort` `sort_by` `group_by` `unique` `zip` `concat` `range` `sum` `min` `max` `count` `any` `all` |
 | records | `keys` `values` `entries` `merge` `pick` `omit` `has` `get` |
 | strings | `len` `upper` `lower` `trim` `split` `join` `contains` `starts_with` `ends_with` `replace` `str` |
+| `text` | `normalize` `fold` `words` `slice` `index_of` `last_index_of` `codes` `from_codes` `pad_start` `pad_end` `repeat` ([spec/text.md](../spec/text.md)) |
+| `regex` | `valid` `test` `search` `match` `match_at` `find_all` `replace` `split` `escape`: a linear-time dialect with flags `i` `m` `s`, named groups, `\b` |
+| parsing | `parse_num` `parse_int` `parse_json` (`Option`/`Result`, never a fault on bad text); `parse`: parser combinators (`re` `lit` `seq` `alt` `many` `sep_by` `token` `run` ...) |
+| `time` | `civil` `from_civil` `format` `parse`: seconds since 1970 to and from civil dates; `now()`: the clock, an Extension giving seconds since 1970, decided by the policy like an operation (action `time.read`, read-only) |
 | numbers | `abs` `round` `floor` `ceil` `clamp` (`min` and `max` take a list) |
 | tags | `some` `none` `ok` `err` `known` `unknown` `tag` `to_option` `to_result` |
 | computations | `pure` `map` `flat_map` `product` `apply` `sequence` `traverse` `attempt` `effects` `context_of` |

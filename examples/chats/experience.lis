@@ -1,0 +1,132 @@
+// LLM chats as an experience (spec/ux.md): projects -> chats -> messages, and what can be done to them, over the
+// `chats` provider (examples/chats/provider.py). Search and tags come from the shared modules, unchanged:
+// `indexing` (coreutils/lib/indexing.lis) and `tagging` (coreutils/lib/tagging.lis), which know nothing of chats.
+// server.py loads this module as `chats_ux` (a host's module names are one namespace: examples/files already has an
+// `experience`).
+//
+//   app(lib)            the whole experience over the Library reference lib (ref("Library", "/"))
+//   chat(r, name, lib)  one chat's node; project(e, lib) one project's (e: a Library list entry)
+//   node_for(lib)       a search result or tagged entry -> its node (chats get chat(), anything else the generic one)
+//
+// Glue this experience needs because the shared modules can't know (examples/chats/FINDINGS.md):
+//   * after a change, `fresh(r)`: tell the search index now (indexing.touch), else a search within its max_age
+//     (10 s) still sees the old state;
+//   * Move changes a chat's reference: `tagging.move(old, new)` carries its tags (the sidecar store keys references);
+//   * Delete is the bare operation (`chats.remove @ {of: r}`): wrapped in a Lisse function its availability reads
+//     #unknown and the owner's "ask" can't be approved (OPEN-QUESTIONS U7), so it can't also empty the chat's
+//     metadata. The store keeps an orphan entry; server.py's published TagIndex drops entries whose Stat says
+//     not_found, so tag browsing doesn't list it.
+
+let stamp = t => time.format(t, "%Y-%m-%d %H:%M UTC");
+
+// x, then the search index told that r changed (nothing when no `indexing` module or index store is there)
+let fresh = (x, r) => Extension.flat_map(x, v =>
+  Extension.map(attempt(ux.defer(() => indexing.touch(r))), _ => v));
+
+let roles = ["user", "assistant", "system"];
+
+// ------------------------------------------------------------------------------------------------ nodes
+
+let message = m => ux.information({id: "m" + str(m.n), title: str(m.n) + ". " + m.role + " · " + stamp(m.time),
+  value: m.text, hints: {format: "markdown"}});
+
+let chat_details = r => Extension.map(chats.chat_stat({of: r}), s => {title: s.title, messages: s.messages,
+  created: stamp(s.created), modified: stamp(match s.modified { known(t) => t, _ => 0 }),
+  size: match s.size { known(n) => n, _ => 0 }});
+
+let project_slugs = lib => Extension.map(chats.projects({of: lib}), ps => map(ps, p => p.slug));
+
+let chat = (r, name, lib) => ux.group({id: name, title: name, icon: "chat", children: [
+  ux.information({id: "details", title: "Details", value: chat_details(r),
+                  hints: {format: "kv", formats: {size: "bytes"}}}),
+  ux.collection({id: "messages", title: "Messages", items: chats.messages({of: r}), key: m => "m" + str(m.n),
+                 item: message, hints: {layout: "list"}}),
+  ux.information({id: "transcript", title: "Transcript", value: chats.transcript({of: r}),
+                  hints: {format: "markdown", collapsed: true}}),
+  ux.group({id: "metadata", title: "Tags, rating, comment",
+            children: tagging.panel(r, some(tagging.in_use(lib)))}),
+  ux.action({id: "reply", title: "Add message",
+             effect: (text: Str, role: Str = "user") => fresh(chats.append({of: r, role: role, text: text}), r),
+             inputs: {text: {title: "Message"}, role: {title: "Role", options: roles, default: "user"}},
+             hints: {multiline: ["text"], primary: true}}),
+  ux.action({id: "rename", title: "Rename", effect: (title: Str) => fresh(chats.rename({of: r, title: title}), r),
+             inputs: {title: {title: "Title", default: name}}, hints: {shortcut: "F2"}}),
+  ux.action({id: "move", title: "Move to project",
+             description: "its reference changes: its tags, rating and comment are carried (tagging.move)",
+             effect: (project: Str) => do Extension {
+               to <- chats.move({of: r, to: ref("Project", "/" + project)});
+               _ <- if to == r then Extension.pure(null) else tagging.move(r, to);
+               _ <- fresh(Extension.pure(null), r);
+               <- fresh(Extension.pure(to), to)
+             },
+             inputs: {project: {title: "Project", options: project_slugs(lib)}}}),
+  ux.action({id: "delete", title: "Delete", confirm: true, effect: chats.remove @ {of: r}})
+]});
+
+// a search's results as a short table (the action's value; OPEN-QUESTIONS U12: not nodes)
+let results = (query, under) => Extension.map(indexing.search(query, under),
+  rs => map(rs, r => {path: r.title, where: indexing.matched(r), snippet: r.snippet, tags: r.tags}));
+
+let project = (e, lib) => ux.group({id: e.slug, title: e.name, icon: "folder", children: [
+  ux.information({id: "details", title: "Details", value: chats.project_stat({of: e.ref}), hints: {format: "kv",
+                  formats: {modified: "date"}}}),
+  ux.collection({id: "chats", title: "Chats", items: chats.chats({of: e.ref}), key: c => c.name,
+                 item: c => chat(c.ref, c.name, lib),
+                 hints: {layout: "table", columns: ["details.messages", "details.modified"],
+                         sort: {by: "details.modified", descending: true}, filter: "title"}}),
+  ux.action({id: "new-chat", title: "New chat",
+             effect: (title: Str, text: Str = "") => fresh(chats.new_chat(if text == "" then {of: e.ref, title: title}
+                                                                      else {of: e.ref, title: title, text: text}), e.ref),
+             inputs: {title: {title: "Title"}, text: {title: "First message"}}, hints: {multiline: ["text"]}}),
+  ux.action({id: "search-here", title: "Search here", effect: (query: Str) => results(query, e.ref),
+             inputs: {query: {title: "Query", description: indexing.syntax}}, hints: {result: "table"}}),
+  ux.action({id: "delete", title: "Delete project", description: "only an empty one", confirm: true,
+             effect: () => fresh(chats.remove_project({of: e.ref}), lib)})
+]});
+
+// ------------------------------------------------------------------------------------------------ search and tags
+
+
+// a result or a tagged entry: a chat's own node (titled by the entry's name when it has one), the generic one else
+let node_for = lib => e => if e.ref.type == "Chat"
+  then (let name = if has(e, "name") then e.name else e.ref.ref;
+        let b = ux.body(chat(e.ref, name, lib));
+        // the entry's tags and rating first, as tagging.default_node has them (the browser's columns name them)
+        ux.group(merge(b, {id: if has(e, "title") then e.title else e.ref.ref,
+                           title: if has(e, "title") then e.title else if has(e, "path") then e.path else name,
+                           children: concat([[
+                             ux.information({id: "tags", title: "Tags", value: e.tags, hints: {format: "chips"}}),
+                             ux.information({id: "rating", title: "Rating", value: e.rating,
+                                             hints: {format: "rating"}})], b.children])})))
+  else indexing.generic_node(merge({title: str(e.ref.ref)}, e));
+
+let search = lib => ux.group({id: "search", title: "Search", icon: "search", hints: {role: "sidebar"}, children: [
+  ux.action({id: "search", title: "Search", description: "every chat: words, \"a phrase\", tag:work, rating:>=6, " +
+             "name:w, content:w, modified:<7d",
+             effect: (query: Str) => do Extension {
+               _ <- index.remember({query: query, of: lib});
+               <- results(query, lib)
+             },
+             inputs: {query: {title: "Query", description: indexing.syntax}},
+             hints: {result: "table", primary: true, shortcut: "Ctrl+F"}}),
+  ux.collection({id: "last", title: "Last search", key: r => r.title,
+                 items: Extension.flat_map(index.recall({}), o => match o {
+                   some(x) => indexing.search(x.query, x.of),
+                   none => Extension.pure([]) }),
+                 item: r => indexing.result_node(r, node_for(lib)),
+                 hints: {layout: "table", columns: ["match.rank", "match.where", "match.snippet"]}}),
+  ux.information({id: "index", title: "Index", value: indexing.status(lib),
+                  hints: {format: "kv", formats: {indexed_at: "date"}, collapsed: true}}),
+  ux.action({id: "reindex", title: "Reindex", effect: () => indexing.refresh(lib, true)})
+]});
+
+// ------------------------------------------------------------------------------------------------ the experience
+
+let app = lib => ux.group({id: "chats", title: "Chats", icon: "chat", children: [
+  ux.collection({id: "projects", title: "Projects", items: chats.projects({of: lib}), key: e => e.slug,
+                 item: e => project(e, lib), hints: {layout: "list"}}),
+  ux.action({id: "new-project", title: "New project", effect: (title: Str) => fresh(chats.new_project({of: lib,
+             title: title}), lib), inputs: {title: {title: "Title"}}}),
+  search(lib),
+  tagging.browser(lib, {node_for: node_for(lib), columns: ["tags", "rating"]})
+]});

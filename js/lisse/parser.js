@@ -37,7 +37,7 @@
     "strict"]);
   const CONSTANTS = new Map([["true", true], ["false", false], ["null", null]]);
   const BINARY = new Map([["||", 3], ["&&", 4], ["==", 5], ["!=", 5], ["<", 6], ["<=", 6], [">", 6], [">=", 6],
-    ["??", 7], ["+", 8], ["-", 8], ["*", 9], ["/", 9], ["%", 9]]);
+    ["|", 7], ["??", 8], ["+", 9], ["-", 9], ["*", 10], ["/", 10], ["%", 10]]);
   const LIB = new Map([["+", "add"], ["-", "sub"], ["*", "mul"], ["/", "div"], ["%", "mod"], ["==", "eq"],
     ["!=", "neq"], ["<", "lt"], ["<=", "lte"], [">", "gt"], [">=", "gte"]]);
   const BLOCKED = new Map([["lambda", "`_` inside `x => ...`: name the outer value instead of `_`"],
@@ -774,7 +774,7 @@
     }
 
     binary(minp) {
-      let left = this.unary();
+      let left = this.unary(), union = null;      // union: the Union(...) node `A | B` built here, extended by `| C`
       while (true) {
         const t = this.tok;
         if (t.kind === "name" && t.value === "is" && minp <= 5) {
@@ -791,7 +791,12 @@
           return left;
         this.i += 1;
         let right = this.nested(p => this.binary(p), BINARY.get(t.value) + (t.value !== "??" ? 1 : 0));   // ?? is right-associative
-        if (t.value === "&&" || t.value === "||") {
+        if (t.value === "|") {                    // A | B | C is Union(A, B, C), as in a type
+          if (left === union)
+            union.push(right);
+          else
+            left = union = [this.lib("Union"), left, right];
+        } else if (t.value === "&&" || t.value === "||") {
           right = ["if", right, true, false];
           left = t.value === "&&" ? ["if", left, right, false] : ["if", left, true, right];
         } else {

@@ -1,0 +1,329 @@
+// tagging: tags, ratings (0..10) and comments for ANY reference, Dolphin's model (examples/files/findings/ROUND2.md).
+// Loaded by hosts as the module `tagging`; reads the catalogue as the module `iface`.
+//
+// Where metadata lives, per reference r:
+//   * r's type implements iface.Tagged (metadata kept with the resource: a file's extended attributes): that, always;
+//   * otherwise the generic sidecar store (provider namespace `metastore`, examples/shared/providers/metastore.py),
+//     keyed by r's canonical reference: a note, a chat, a git commit or an archive entry is tagged without its
+//     provider's help. The store keys a *name*: a rename by r's provider leaves the metadata behind (`move`),
+//     unless r's type implements the change journal (below).
+//
+// Freshness of the store (std.change:Journal, coreutils/lib/interfaces.lis). For a store-backed reference r (its type
+// has no Tagged) whose type implements Journal, info(r), every write, move, tagged(c) and stored_under(c) first bring
+// the store up to date with that journal: the store's `state` gives r's metadata and the cursor where the journal was
+// left (one call), the provider's `changes` what happened since (one call: when nothing did, that is all, the
+// metadata from `state` is the answer); otherwise `metastore.apply` carries moved entries' metadata to their new
+// references and forgets deleted ones, atomically with the cursor and only from the cursor the events were pulled
+// from (two concurrent syncs never apply a batch twice: see metastore.py). So a rename or a delete made through such
+// a provider keeps or drops its tags with no feature calling move or forget. No Journal, a caller refused
+// change.observe (a guest) or meta.sync / meta.write on what would change: the store is used as it is (as without a
+// journal); `move` stays for providers without one. Only the journal of r's type (of c's, for browsing) is followed.
+// Tag browsing under a container c: iface.TagIndex when c's type implements it (a file folder: one walk where the
+// files are), plus the store's entries lying under c (resource.within), types implementing Tagged excluded.
+//
+// Every function gives an Extension (a computation); running it decides each invocation in the caller's context.
+// Bad input (an empty tag, a comma, a malformed expression) is the fault `arg` with a message.
+//
+//   info(r) -> {tags, rating, comment}        where(r) -> "own" | "store"        source(r) -> the dictionary used
+//   add(r, tag)  remove(r, tag) -> tags       set(r, tags) -> tags    rate(r, n) -> n    comment(r, text) -> text
+//   add_all(refs, tag) / remove_all(refs, tag) -> [{ref, tags}]       move(from, to) -> {tags, rating, comment}
+//   tagged(c) -> [{ref, tags, rating, ...}]   tags_under(c) -> [{tag, count}]   in_use(c) -> [tag]
+//   matching(c, expr) -> [entry]              add_matching(c, expr, tag) / remove_matching(c, expr, tag)
+//   parse(expr) -> (entry => Bool)            counts(entries) -> [{tag, count}]          check(tag) -> the tag
+//   panel(r, in_use) -> [Node]                default_node(entry) -> Node        browser(c, opts) -> Node
+//   typed_node(entry) -> Extension<Node>: the entry's type's own node (ux.for), else default_node
+
+let I = iface;
+let Meta = {tags: List<Str>, rating: Int, comment: Str};
+
+// ------------------------------------------------------------------------------------------------ resolution
+
+// some(d) when r's type implements i, none when nothing does; other faults (ambiguous) are raised
+let resolve_opt = (i, r) => Extension.flat_map(attempt(interfaces.resolve(i, r)), x => match x {
+  ok(d) => Extension.pure(some(d)),
+  err(e) => if e.code == "no_implementation" then Extension.pure(none)
+            else Extension.map(interfaces.resolve(i, r), some)
+});
+
+// the sidecar store bound to r, as a Tagged dictionary (with the store's atomic add_tags / remove_tags)
+let sidecar = r => {
+  get: () => metastore.get({of: r}),
+  set_tags: a => metastore.set_tags({of: r, tags: a.tags}),
+  rate: a => metastore.rate({of: r, rating: a.rating}),
+  comment: a => metastore.comment({of: r, text: a.text}),
+  add_tags: a => metastore.add_tags({of: r, tags: a.tags}),
+  remove_tags: a => metastore.remove_tags({of: r, tags: a.tags}),
+  where: "store"};
+
+// the dictionary holding r's metadata: Tagged when r's type implements it (it wins), else the store
+let source = r => Extension.map(resolve_opt(I.Tagged, r), o => match o {
+  some(d) => merge(d, {where: "own"}),
+  none => sidecar(r)
+});
+// ------------------------------------------------------------------------------------------------ the change journal
+
+// r's type's Journal, or none (no implementation, or any fault resolving it: then the store is used as it is)
+let journal_of = r => Extension.map(attempt(interfaces.resolve(I.Journal, r)), x => match x {
+  ok(d) => some(d), err(_) => none });
+let meta_of = s => {tags: s.tags, rating: s.rating, comment: s.comment};
+let later = f => Extension.flat_map(Extension.pure(null), u => f());    // `metastore` may be unbound: fails inside
+
+// bring the store up to date with r's type's journal. some(meta): r's metadata, known current (nothing applied that
+// could change it); none: read it again (events were applied, or there is no journal or no store state)
+let sync = r => Extension.flat_map(journal_of(r), o => match o {
+  none => Extension.pure(none),
+  some(j) => Extension.flat_map(attempt(later(() => metastore.state({of: r}))), st => match st {
+    err(_) => Extension.pure(none),
+    ok(s) => Extension.flat_map(attempt(j.changes({since: s.cursor})), c => match c {
+      err(_) => Extension.pure(some(meta_of(s))),          // refused change.observe: the store as it is
+      ok(ch) => if ch.complete && len(ch.events) == 0 && ch.journal == s.journal && ch.cursor == s.cursor
+                then Extension.pure(some(meta_of(s)))
+                else Extension.map(attempt(metastore.apply({of: r, journal: ch.journal, since: s.cursor,
+                                     cursor: ch.cursor, complete: ch.complete, events: ch.events})),
+                                   _ => if len(ch.events) == 0 then some(meta_of(s)) else none)
+    })
+  })
+});
+
+// sync for a store-backed dictionary (d from source), nothing for Tagged
+let synced = (r, d) => if d.where == "store" then sync(r) else Extension.pure(none);
+
+let with = (r, f) => Extension.flat_map(source(r), d => Extension.flat_map(synced(r, d), _ => f(d)));
+let where = r => Extension.map(source(r), d => d.where);
+let info = r => Extension.flat_map(source(r), d => Extension.flat_map(synced(r, d), m => match m {
+  some(x) => Extension.pure(x), none => d.get() }));
+
+// ------------------------------------------------------------------------------------------------ changing
+
+let bad_tag = (t, why) => fail({code: "arg", message: "tag " + t + ": " + why});
+// a tag as stored: trimmed; non-empty, no comma (Dolphin's separator in user.xdg.tags), no line breaks or tabs
+// (Lisse can't see other control characters: the providers refuse them), at most 255 characters is the providers'
+let check = tag => (let t = trim(tag);
+  if t == "" then bad_tag("\"" + tag + "\"", "a tag can't be empty")
+  else if contains(t, ",") then bad_tag(t, "a tag can't hold a comma (Dolphin separates tags with commas)")
+  else if contains(t, "\n") || contains(t, "\r") || contains(t, "\t") then bad_tag(t, "a tag is one line")
+  else t);
+
+let set = (r, tags) => (let ts = unique(map(tags, check)); with(r, d => d.set_tags({tags: ts})));
+
+// add / remove: the implementation's atomic add_tags / remove_tags when it has them, else read-modify-write (two
+// concurrent writers can then lose a tag: Tagged's contract makes them optional)
+let add = (r, tag) => (let t = check(tag); with(r, d =>
+  if has(d, "add_tags") then d.add_tags({tags: [t]})
+  else Extension.flat_map(d.get(), m => if contains(m.tags, t) then Extension.pure(m.tags)
+                                        else d.set_tags({tags: concat([m.tags, [t]])}))));
+let remove = (r, tag) => (let t = trim(tag); with(r, d =>
+  if has(d, "remove_tags") then d.remove_tags({tags: [t]})
+  else Extension.flat_map(d.get(), m => if contains(m.tags, t) then d.set_tags({tags: filter(m.tags, x => x != t)})
+                                        else Extension.pure(m.tags))));
+
+let rate = (r, n) => if n < 0 || n > 10 || floor(n) != n
+  then fail({code: "arg", message: "rating " + str(n) + ": a rating is 0..10 (10 is five stars)"})
+  else with(r, d => d.rate({rating: n}));
+let comment = (r, text) => with(r, d => d.comment({text: text}));
+
+// several references, one invocation each (each decided by the policy on its own). The first fault stops the
+// rest, with its own code (a guest's `denied`): the ones before it are done
+let add_all = (refs, tag) => (let t = check(tag);
+  traverse(refs, r => Extension.map(add(r, t), ts => {ref: r, tags: ts}), Extension));
+let remove_all = (refs, tag) => traverse(refs, r => Extension.map(remove(r, tag), ts => {ref: r, tags: ts}), Extension);
+
+// carry a's metadata to b (after a rename a provider made without telling anyone): both in the store, the store's
+// atomic move; otherwise b gets a's tags added, a's rating and comment where b has none, and a is emptied
+let move = (a, b) => do Extension {
+  da <- source(a);
+  db <- source(b);
+  _ <- synced(a, da);
+  _ <- synced(b, db);
+  <- if da.where == "store" && db.where == "store" then metastore.move({from: a, to: b}) else do Extension {
+    m <- da.get();
+    n <- db.get();
+    tags <- db.set_tags({tags: unique(concat([n.tags, m.tags]))});
+    rating <- if n.rating == 0 && m.rating > 0 then db.rate({rating: m.rating}) else Extension.pure(n.rating);
+    text <- if n.comment == "" && m.comment != "" then db.comment({text: m.comment}) else Extension.pure(n.comment);
+    _ <- da.set_tags({tags: []});
+    _ <- da.rate({rating: 0});
+    _ <- da.comment({text: ""});
+    <- {tags: tags, rating: rating, comment: text}
+  }
+};
+
+// ------------------------------------------------------------------------------------------------ under a container
+
+// c's TagIndex: {entries, store} (store: the implementation is the store itself, tagging's published composite
+// (examples/shared/tagindex.py), which says so by also mapping `includes_store`: then the store isn't read twice)
+let own_index = c => Extension.flat_map(resolve_opt(I.TagIndex, c), o => match o {
+  some(d) => Extension.map(d.tagged(), es => {entries: es, store: has(d, "includes_store")}),
+  none => Extension.pure({entries: [], store: false})
+});
+
+// the store's entries under c (not c itself) whose type doesn't implement Tagged (resolved once per type)
+// the store's entries the policy lets the caller read; [] when no store is registered (the name `metastore` is
+// unbound: a host with Tagged types only). Another fault (a policy refusing meta.read) is raised by asking again
+let store_all = Extension.flat_map(attempt(ux.defer(() => metastore.all({}))), x => match x {
+  ok(es) => Extension.pure(es),
+  err(e) => if e.code == "unbound" then Extension.pure([]) else metastore.all({})
+});
+// (the store first brought up to date with c's type's journal, when c's type is store-backed and has one)
+let sync_under = c => Extension.flat_map(resolve_opt(I.Tagged, c), o => match o {
+  some(_) => Extension.pure(none), none => sync(c) });
+let stored_under = c => Extension.flat_map(sync_under(c), _ => Extension.flat_map(store_all, es => Extension.flat_map(
+  traverse(es, e => Extension.map(resource.within(e.ref, c), w => if w && e.ref != c then [e] else []), Extension),
+  inside => (let by_type = group_by(concat(inside), e => e.ref.type);
+    Extension.map(traverse(keys(by_type), t => Extension.map(resolve_opt(I.Tagged, by_type[t][0].ref), o => match o {
+      some(_) => [],
+      none => by_type[t]
+    }), Extension), concat)))));
+
+// every tagged or rated item under c: [{ref, tags, rating, ...}] (TagIndex's first, then the store's)
+let tagged = c => Extension.flat_map(own_index(c), a => if a.store then Extension.pure(a.entries)
+  else Extension.map(stored_under(c), b => concat([a.entries, filter(b, e => !any(a.entries, x => x.ref == e.ref))])));
+
+let counts = entries => (let g = group_by(flat_map(entries, e => e.tags), t => t);
+  map(sort_by(keys(g), t => lower(t) + "\n" + t), t => {tag: t, count: len(g[t])}));
+let tags_under = c => Extension.map(tagged(c), counts);
+let in_use = c => Extension.map(tags_under(c), cs => map(cs, x => x.tag));
+let having = (c, tag) => Extension.map(tagged(c), es => filter(es, e => contains(e.tags, tag)));
+let rated = (c, min) => Extension.map(tagged(c), es => sort_by(filter(es, e => e.rating >= min), e => 0 - e.rating));
+
+// ------------------------------------------------------------------------------------------------ tag expressions
+
+// red AND (work OR "big project") AND NOT draft. Adjacent terms are ANDed; NOT binds tightest, then AND, then OR;
+// keywords in any case; a quoted text is always a tag ("AND", "a b", "rating>=3"); * is "has a tag";
+// rating>=N, rating>N, rating<=N, rating<N, rating=N (N in 0..10). Matching is exact (case and inner spaces
+// count), as tags are stored. Total: any text gives a predicate or the fault `arg` saying what is wrong and where.
+// Lisse has no characters or number parsing: words come from split, quoted tags from splitting on the quote, a
+// number from comparing str(n) for n in 0..10
+let expr_fault = m => fail({code: "arg", message: "tag expression: " + m});
+let spaced = s => replace(replace(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), "(", " ( "), ")", " ) ");
+let words = s => map(filter(split(spaced(s), " "), w => w != ""),
+  w => (let u = upper(w); if u == "AND" || u == "OR" || u == "NOT" then {k: u, v: w}
+                          else if w == "(" || w == ")" then {k: w, v: w} else {k: "word", v: w}));
+let tokens = expr => (let segs = split(expr, "\"");
+  if len(segs) % 2 == 0 then expr_fault("a quote isn't closed")
+  else flat_map(range(len(segs)), i => if i % 2 == 1
+    then (if trim(segs[i]) == "" then expr_fault("an empty quoted tag") else [{k: "tag", v: trim(segs[i])}])
+    else words(segs[i])));
+
+let comparisons = [{op: ">=", f: (a, b) => a >= b}, {op: "<=", f: (a, b) => a <= b}, {op: ">", f: (a, b) => a > b},
+                   {op: "<", f: (a, b) => a < b}, {op: "=", f: (a, b) => a == b}];
+let rating_term = w => match find(comparisons, c => starts_with(w, "rating" + c.op)) {
+  some(c) => match find(range(11), n => w == "rating" + c.op + str(n)) {
+    some(n) => e => c.f(e.rating, n),
+    none => expr_fault(w + ": a rating is a whole number 0..10")
+  },
+  none => none
+};
+let term = t => if t.k == "tag" then (e => contains(e.tags, t.v))
+  else if t.v == "*" then (e => len(e.tags) > 0)
+  else match rating_term(t.v) { none => (e => contains(e.tags, t.v)), p => p };
+
+let peek = (ts, i) => if i < len(ts) then ts[i].k else "end";
+let unexpected = (ts, i) => expr_fault(if i < len(ts) then "unexpected " + ts[i].v + " (token " + str(i + 1) + ")"
+                                       else "it ends too early");
+let starts_term = k => k == "NOT" || k == "word" || k == "tag" || k == "(";
+
+letrec disj = (ts, i) => more_or(ts, conj(ts, i))
+and more_or = (ts, a) => if peek(ts, a.i) == "OR" then (let b = conj(ts, a.i + 1);
+    more_or(ts, {p: e => a.p(e) || b.p(e), i: b.i})) else a
+and conj = (ts, i) => more_and(ts, neg(ts, i))
+and more_and = (ts, a) => (let k = peek(ts, a.i);
+  if k == "AND" || starts_term(k) then
+    (let b = neg(ts, if k == "AND" then a.i + 1 else a.i); more_and(ts, {p: e => a.p(e) && b.p(e), i: b.i}))
+  else a)
+and neg = (ts, i) => (let k = peek(ts, i);
+  if k == "NOT" then (let a = neg(ts, i + 1); {p: e => !a.p(e), i: a.i})
+  else if k == "(" then (let a = disj(ts, i + 1); if peek(ts, a.i) == ")" then {p: a.p, i: a.i + 1}
+                                                  else unexpected(ts, a.i))
+  else if k == "word" || k == "tag" then {p: term(ts[i]), i: i + 1}
+  else unexpected(ts, i));
+
+// a predicate over entries {tags, rating, ...}
+let parse = expr => (let ts = tokens(expr);
+  if len(ts) == 0 then expr_fault("empty (try a tag, * or rating>=8)")
+  else (let r = disj(ts, 0); if r.i == len(ts) then r.p else unexpected(ts, r.i)));
+
+let matching = (c, expr) => (let p = parse(expr); Extension.map(tagged(c), es => filter(es, p)));
+let add_matching = (c, expr, tag) => Extension.flat_map(matching(c, expr), es => add_all(map(es, e => e.ref), tag));
+let remove_matching = (c, expr, tag) => Extension.flat_map(matching(c, expr),
+  es => remove_all(map(es, e => e.ref), tag));
+
+// ------------------------------------------------------------------------------------------------ experience nodes
+
+let ratings = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+let field = (r, k) => Extension.map(info(r), m => m[k]);
+
+// what an item shows and does about its metadata: Tags, Rating, Comment; Add tag (options: in_use, an
+// Extension<List<Str>> or none), New tag, Remove tag, Rate, Set comment. Every action is a Lisse function (U7: its
+// availability reads #unknown)
+let panel = (r, in_use) => [
+  ux.information({title: "Tags", value: field(r, "tags"), hints: {format: "chips"}}),
+  ux.information({title: "Rating", value: field(r, "rating"), hints: {format: "rating"}}),
+  ux.information({title: "Comment", value: field(r, "comment"), hints: {format: "text"}}),
+  ux.action(merge({title: "Add tag", effect: (tag: Str) => add(r, tag)},
+                  match in_use { some(o) => {inputs: {tag: {title: "Tag", options: o}}},
+                                 _ => {inputs: {tag: {title: "Tag"}}} })),
+  ux.action({title: "New tag", description: "a tag not used yet", effect: (tag: Str) => add(r, tag),
+             inputs: {tag: {title: "Tag"}}}),
+  ux.action({title: "Remove tag", effect: (tag: Str) => remove(r, tag),
+             inputs: {tag: {title: "Tag", options: field(r, "tags")}}}),
+  ux.action({title: "Rate", description: "0 to 10 (half stars); 0 removes the rating",
+             effect: (rating: Int) => rate(r, rating),
+             inputs: {rating: {title: "Rating", options: ratings}}, hints: {prefill: {rating: "rating"}}}),
+  ux.action({title: "Set comment", effect: (text: Str) => comment(r, text),
+             inputs: {text: {title: "Comment"}}, hints: {multiline: ["text"], prefill: {text: "comment"}}})
+];
+
+// an entry's key and label: its path when the index gives one, else its reference's id when that is text, else
+// its type and position-free JSON-ish text (str)
+let label = e => if has(e, "path") then e.path
+  else if conforms(e.ref.ref, Str) then e.ref.ref else str(e.ref.ref);
+
+// the generic node for a tagged entry, from the interfaces only: Tags and Rating (from the entry: nothing read
+// again), Details (Stat) and Content (Readable) when the type has them (read when shown), and the metadata actions
+let maybe = (i, r, f) => Extension.flat_map(resolve_opt(i, r), o => match o {
+  some(d) => f(d),
+  none => Extension.pure(null)
+});
+let default_node = e => ux.group({id: label(e), title: label(e), icon: "tag", children: [
+  ux.information({id: "tags", title: "Tags", value: e.tags, hints: {format: "chips"}}),
+  ux.information({id: "rating", title: "Rating", value: e.rating, hints: {format: "rating"}}),
+  ux.information({id: "details", title: "Details", value: maybe(I.Stat, e.ref, d => d.stat()), hints: {format: "kv"}}),
+  ux.information({id: "content", title: "Content", value: maybe(I.Readable, e.ref, d => d.get())}),
+  ux.group({id: "metadata", title: "Tags, rating, comment", children: panel(e.ref, none)})]});
+
+// an entry's own node when its type registers one (ux.for: std.ux:Experience, so a tagged chat opens as a chat
+// wherever it is browsed), else default_node: an Extension giving the node
+let typed_node = e => ux.for(e.ref, _ => default_node(e));
+
+// n (a node, or an Extension giving one) with more: the browser's own nodes for the entry (Untag) appended to its
+// children; an Extension giving the node
+let with_more = (n, more) => Extension.map(ux.later(n), m => if len(more) == 0 then m else (let b = ux.body(m);
+  ux.group(merge(b, {children: concat([filter(b.children, c => !any(more, x => ux.body(x).id == ux.body(c).id)),
+                                       more])}))));
+
+// tags:/ for a container. opts (all optional): id, title, node_for: entry => Node or Extension<Node> (typed_node),
+// columns (the collections' columns), min_rating (the "rated" collection's threshold, default 8: four stars)
+let browser = (c, opts) => (
+  let node_for = opts?.node_for ?? typed_node;
+  let min = opts?.min_rating ?? 8;
+  let columns = opts?.columns ?? ["tags", "rating"];
+  let items = (es, more) => ux.collection({id: "items", title: "Items", items: es, key: label,
+    item: e => with_more(node_for(e), more(e)), hints: {layout: "table", columns: columns}});
+  ux.group({id: opts?.id ?? "tags", title: opts?.title ?? "Tags", icon: "tag", hints: {role: "sidebar"}, children: [
+    ux.collection({id: "all", title: "All tags", items: tags_under(c), key: t => t.tag,
+      item: t => ux.group({id: t.tag, title: t.tag + " (" + str(t.count) + ")", icon: "tag", children: [
+        items(having(c, t.tag), e => [ux.action({id: "untag", title: "Untag", description: "remove " + t.tag,
+                                                 effect: () => remove(e.ref, t.tag)})]),
+        ux.action({title: "Untag all", description: "remove " + t.tag + " from every item", confirm: true,
+                   effect: () => Extension.flat_map(having(c, t.tag), es => remove_all(map(es, e => e.ref), t.tag))})
+      ]}),
+      hints: {layout: "list"}}),
+    ux.group({id: "rated", title: "Rated " + str(min / 2) + " stars or more", icon: "star", children: [
+      items(rated(c, min), e => [])]}),
+    ux.action({title: "Find by tags", description: "red AND (work OR \"big project\") AND NOT draft, rating>=8, *",
+               effect: (expr: Str) => matching(c, expr), inputs: {expr: {title: "Tags"}}, hints: {result: "table"}}),
+    ux.action({title: "Tag matching", description: "add a tag to every item a tag expression finds", confirm: true,
+               effect: (expr: Str, tag: Str) => add_matching(c, expr, tag),
+               inputs: {expr: {title: "Items (tag expression)"}, tag: {title: "Tag"}}, hints: {result: "table"}})
+  ]}));

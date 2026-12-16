@@ -33,7 +33,33 @@ same name (spec/types.md §1): `Option.pure(1)`, `Option.flat_map(m, f)`. Their 
 `map(m, f, ctx?)`, `flat_map(m, f, ctx?)`, `product(a, b, ctx?)`, `apply(mf, mx, ctx?)`, `pure(ctx, value)`,
 `sequence(ms, ctx?)`, `traverse(xs, f, ctx?)`. Without `ctx`, the dictionary is found from the value: lists are
 `List`, well-formed `#some/#none` `Option`, `#ok/#err` `Result`, `#known/#unknown` `Known`. A user's computations
-(functions, records) can't be recognised: pass the dictionary. An empty list has no context: pass one.
+(functions, records) can't be recognised: pass the dictionary.
+
+**An empty list without a dictionary.** `traverse([], f)` and `sequence([])` can't tell their context (no element
+shows it), so they give a **Pure**: `pure([])` in a context decided later, by the dictionary it meets. A Pure is a
+value of its own (kind `pure`, described as `Pure`; it compares by its value, and has no encoding) that stands for
+`d.pure(value)` in whichever dictionary `d` it reaches:
+
+* every operation of a standard dictionary (`Option.map`, `List.flat_map`, `Extension.product`, ...) takes a Pure
+  where it takes a computation, including as the result of a `flat_map`'s function, and `has` says yes to it;
+* the generic functions resolve it with their dictionary: `ctx` when given (a user's too, through its `pure`), else
+  that of the first other argument with a context (`product(sequence([]), some(1))` is `some([[], 1])`; `sequence`
+  of a list holding Pures and other computations resolves the Pures in the others' context). With no context
+  anywhere they apply the laws, which hold in every context: `map(pure x, f)` is `pure(f(x))`, `flat_map(pure x, f)`
+  is `f(x)`, `product` and `apply` of Pures and `sequence` of a list of Pures are Pures;
+* in a `do` block, a binding (`xs <- traverse(...)`) goes through the block's dictionary `C.flat_map`, so a standard
+  dictionary resolves it, and a final `<- e` with a Pure is `C.pure(value)` (any dictionary); a Pure as the
+  **first** binding of a block without a named context is the fault `context` (it can't fix the block's context):
+  name it, `do Extension { ... }`;
+* the executor runs a Pure as `Extension.pure(value)` (`execute`, a continuation's result, `async.spawn`,
+  `effects`), and a check against `Extension<T>` makes it one.
+
+Elsewhere it is not resolved, and fails rather than guessing: as data (`len(sequence([]))` is the fault `type`, a
+`match` reaches only a catch-all arm), against a type other than `Extension<T>` (`Option<T>`: the fault
+`contract`), and in a user's dictionary called directly (`State.flat_map(sequence([]), f)`, so also
+`do State { xs <- sequence([]); ... }`), whose code receives the Pure as it is: pass the dictionary there
+(`sequence([], State)`). Passing `ctx` is never wrong: `traverse(xs, f, Option)` of an empty list is `some([])` as
+before.
 
 Prelude helpers (Lisse): `flatten_m(mm, ctx?)`, `lift2(f, a, b, ctx?)`, `map_m(xs, f, ctx)` (= `traverse`),
 `fold_m(xs, init, f, ctx)`.
@@ -44,7 +70,7 @@ Prelude helpers (Lisse): `flatten_m(mm, ctx?)`, `lift2(f, a, b, ctx?)`, `map_m(x
 a user's dictionary; `C` must be a dictionary: a record or a constructor carrying one, else the fault `type`; the
 check is the library function `as_dictionary`). A do block holds at most 250 statements, nested blocks included
 (each statement nests the rest of the block): split longer ones into functions. Each `x <- m` is `C.flat_map(m, x => rest)`; the final expression `e` is `C.pure(e)`; a final
-`<- e` is `e` itself (checked with `C.has` when the dictionary has one). The dictionary is held in a hygienic
+`<- e` is `e` itself (checked with `C.has` when the dictionary has one; a Pure is `C.pure` of its value, §2). The dictionary is held in a hygienic
 variable, so user names can't capture it.
 
 ```lisse
@@ -57,7 +83,9 @@ traverse(["a", "b"], name => do State { i <- tick; name + "#" + str(i) }, State)
 
 ## 4. Laws
 
-Dictionaries are expected (not checked) to satisfy the functor, applicative and monad laws. `tests/test_lisse_dicts.py`
+Dictionaries are expected (not checked) to satisfy the functor, applicative and monad laws. Resolving a Pure
+preserves them: every rule above is `d.pure` applied where the context becomes known, or a law that holds in every
+lawful dictionary (left identity, `map` of a `pure`). `tests/test_lisse_dicts.py`
 checks them for the standard dictionaries, a State monad and a dictionary with only `pure` and `flat_map` (so the
 derivations are tested too).
 

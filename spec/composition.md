@@ -24,7 +24,9 @@ ref("Var", bytes.from_list([0xff, 0x41]))                         // a non-UTF-8
 ref("archive:Member", {archive: ref("archive:Archive", {of: ref("File", "/srv/a.tar")}), path: "docs/x.md"})
 ```
 
-`Ref<I>` and the domain are unchanged. On the wire a reference is `{"$ref": {"type": T, "ref": W}}` where `W` is the
+`Ref<I>` and the domain are unchanged. A type is named by its short name when unique, or qualified by its
+provider's namespace (`archive:Member`): spec/extension.md §5.1; canonical references, chains (`locations`,
+`resource.ancestors`) and conversions carry canonical names, and providers see their own types under short names. On the wire a reference is `{"$ref": {"type": T, "ref": W}}` where `W` is the
 id in wire form (bytes as `{"$bytes": b64}`, nested references as `$ref`, records with `$` keys escaped). Encoded
 values (spec/values.md) carry the id as data (`Bytes` ids are as encodable as Bytes are: not, today — **C1**: a
 `Bytes` id is still a valid reference, it just can't cross a value envelope; the provider protocol carries it).
@@ -46,7 +48,7 @@ guarantees, as metadata the host reports and policies may read, never as a diffe
 | `"content"` | the id determines the content (a git blob hash): the content never changes |
 
 `resource.info(type)` (pure, from the domain snapshot) gives `{provider, identity, interfaces, hierarchical,
-runtime}` or `none` for an unknown type. A content-addressed id that is a digest is still just data: a type that
+runtime, name, qualified}` or `none` for an unknown type. A content-addressed id that is a digest is still just data: a type that
 claims `"content"` promises its provider verifies it.
 
 ### 1.3 Hierarchy
@@ -107,7 +109,9 @@ Interfaces keep exactly one implementation per (interface, resource type) (**E4*
 The converted resource's provider reaches the source **through the source's interfaces** (§3), never through the
 source's provider directly: an archive provider opens `{of: r}` as `cu.content:Openable`, so an archive on an http
 `Url`, in a git blob, a program's output or a newly installed provider's resource works the same, with no staging.
-Per-reference dispatch (FINDINGS G1's proposal) is not adopted: a consumer that wants to descend into archives says
+An interface may also be implemented for every type implementing another one (`implements_any`, spec/extension.md
+§4.1): that is one implementation per type still, explicit ones taking precedence. Per-reference dispatch (FINDINGS
+G1's proposal) is not adopted: a consumer that wants to descend into archives says
 so (`walk(..., {via: e => ... resource.convert(e.ref, "archive:Archive")})`), naming a type, never an id grammar.
 
 ## 2. Runtime resources (§2)
@@ -192,7 +196,7 @@ ctx.pipe(rd, wr)                                     # host-side copy: bytes nev
   gets a Watch; a provider given a watch observes it with `snapshot`/`next` callbacks.
 * **Scheduling** is the provider's: the host imposes no order across concurrent requests beyond the protocol's.
 
-The same composition in Lisse (a composite operation registered by a provider, spec/extension.md §10), in native code
+The same composition in Lisse (a composite operation registered by a provider, spec/extension.md §4.2), in native code
 (a handler using `ctx.invoke`) or in compiled Lisse must decide the same invocations with the same authority. The
 conformance tests run the same composition both ways (§8).
 
@@ -237,7 +241,9 @@ bound to that operation, and usable only while an invocation of it runs. The lib
 (what any other code, a caller's callback included, refers to) has no grant and is refused, so a function a
 caller gives a composite never reaches the composite's grant even though it runs inside it. For the same reason
 `effects` shows a composite's invocation without its arguments (`{cmd: "std.frame", args: {}}`, dynamic): what it
-runs holds the grant.
+runs holds the grant. And because `as_provider` leaves the caller's restrictions behind, a composite that has a grant
+is itself decided by the restrictions around its call (never by the context's policy): inside a read-only
+restriction (an experience's read) it runs only if declared `readonly` (spec/extension.md §4.2).
 
 ### 4.2 Provenance
 
@@ -356,7 +362,8 @@ follow Python `re` (an iteration that matched nothing ends the repetition). `reg
 fault `arg`, with a start past the end `none`. In `glob.match` an unclosed `[` is a literal and a reversed range
 matches nothing. A `Digest` is an
 opaque immutable value (no equality, not encodable). The shared conformance cases are in
-`conformance/intrinsics.json`.
+`conformance/intrinsics.json`. The standard namespace `regex` (spec/text.md §2) runs the same engine on an extended
+dialect (flags, named groups, `\b`, `\A`, `\z`); the intrinsics keep this one.
 
 ## 8. Validation (§8)
 

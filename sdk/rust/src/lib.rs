@@ -618,6 +618,49 @@ impl Effect {
     }
 }
 
+/// A composite operation (spec/extension.md §4.2, docs/PROTOCOL.md "Composites"): Lisse source the host runs
+/// itself, in its own environment, as an operation of this provider (a function of one record; implementing an
+/// interface method, it receives `{of, ...args}` as a native operation would). The provider never sees its calls.
+pub struct Composite {
+    name: String,
+    source: String,
+    input: Option<String>,
+    output: Option<String>,
+    readonly: bool,
+    action: Option<String>,
+    doc: String,
+}
+
+impl Composite {
+    pub fn new(name: &str, source: &str) -> Composite {
+        Composite { name: name.into(), source: source.into(), input: None, output: None, readonly: false,
+                    action: None, doc: String::new() }
+    }
+    /// Its input, a Lisse record type checked against the record it is given.
+    pub fn input(mut self, t: &str) -> Composite {
+        self.input = Some(t.into());
+        self
+    }
+    /// The type of the result of the Extension it returns.
+    pub fn output(mut self, t: &str) -> Composite {
+        self.output = Some(t.into());
+        self
+    }
+    /// It changes nothing (a promise, as for an effect: a restriction sees it when the composite has a grant).
+    pub fn readonly(mut self) -> Composite {
+        self.readonly = true;
+        self
+    }
+    pub fn action(mut self, a: &str) -> Composite {
+        self.action = Some(a.into());
+        self
+    }
+    pub fn doc(mut self, d: &str) -> Composite {
+        self.doc = d.into();
+        self
+    }
+}
+
 type LocalHandler = Box<dyn FnMut(&mut Ctx, &Json) -> Result<Out, EffectError>>;
 pub(crate) type SharedHandler = Arc<dyn Fn(&mut Ctx, &Json) -> Result<Out, EffectError> + Send + Sync>;
 pub(crate) enum Handler {
@@ -703,13 +746,16 @@ pub struct Provider {
     pub(crate) rtypes: Vec<ResourceType>,
     implements: Vec<(String, String, Vec<(String, String)>)>,
     conversions: Vec<(String, String)>,
+    composites: Vec<Composite>,
+    implements_any: Vec<(String, String, Vec<(String, String)>)>,
     pub(crate) concurrent: bool,
 }
 
 impl Provider {
     pub fn new(id: &str, namespace: &str, version: &str) -> Provider {
         Provider { id: id.into(), namespace: namespace.into(), version: version.into(), effects: vec![],
-                   rtypes: vec![], implements: vec![], conversions: vec![], concurrent: false }
+                   rtypes: vec![], implements: vec![], conversions: vec![], composites: vec![],
+                   implements_any: vec![], concurrent: false }
     }
 
     /// An operation, served on the serving thread (one request at a time). Not allowed in a concurrent provider.
@@ -766,6 +812,18 @@ impl Provider {
         self.conversions.push((to.into(), source.into()));
     }
 
+    /// A composite operation, written in Lisse, run by the host (`Composite`).
+    pub fn composite(&mut self, c: Composite) {
+        self.composites.push(c);
+    }
+
+    /// Implement an interface for every resource type whose domain includes the interface `source` (whoever
+    /// provides it); an explicit implementation for a type takes precedence (spec/extension.md §4.1).
+    pub fn implements_any(&mut self, source: &str, interface: &str, ops: &[(&str, &str)]) {
+        self.implements_any.push((source.into(), interface.into(),
+                                  ops.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()));
+    }
+
     pub fn manifest(&self) -> Json {
         let ops = self.effects.iter().map(|(e, _)| {
             Json::obj(&[
@@ -796,7 +854,26 @@ impl Provider {
         let convs = self.conversions.iter().map(|(to, source)| {
             Json::obj(&[("to", Json::str(to)), ("source", Json::str(source))])
         });
-        Json::obj(&[
+        let opt = |o: &Option<String>| o.as_deref().map(Json::str).unwrap_or(Json::Null);
+        let comps = self.composites.iter().map(|c| {
+            Json::obj(&[
+                ("name", Json::str(&c.name)),
+                ("source", Json::str(&c.source)),
+                ("input", opt(&c.input)),
+                ("output", opt(&c.output)),
+                ("readonly", Json::Bool(c.readonly)),
+                ("action", Json::str(c.action.as_deref().unwrap_or(&format!("{}/{}", self.id, c.name)))),
+                ("doc", Json::str(&c.doc)),
+            ])
+        });
+        let anys = self.implements_any.iter().map(|(s, i, ops)| {
+            Json::obj(&[
+                ("source", Json::str(s)),
+                ("interface", Json::str(i)),
+                ("operations", Json::Obj(ops.iter().map(|(a, b)| (a.clone(), Json::str(b))).collect())),
+            ])
+        });
+        let mut man = Json::obj(&[
             ("id", Json::str(&self.id)),
             ("namespace", Json::str(&self.namespace)),
             ("version", Json::str(&self.version)),
@@ -808,7 +885,17 @@ impl Provider {
             ("conversions", Json::Arr(convs.collect())),
             ("write_frames", Json::Bool(true)),
             ("cancel", Json::Bool(true)),
-        ])
+        ]);
+        if let Json::Obj(m) = &mut man {
+            // only when declared, as the Python SDK does (a version-0 host ignores fields it doesn't know)
+            if !self.composites.is_empty() {
+                m.insert("composites".into(), Json::Arr(comps.collect()));
+            }
+            if !self.implements_any.is_empty() {
+                m.insert("implements_any".into(), Json::Arr(anys.collect()));
+            }
+        }
+        man
     }
 
     /// Serve the protocol on stdin/stdout until stdin closes. Writers still open then are aborted.

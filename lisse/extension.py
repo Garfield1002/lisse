@@ -79,9 +79,11 @@ def _check_policy(p):
         raise TypeError("a policy is a Lisse function or a Python callable: request -> allow | ask | deny")
 
 
-def evaluate_policy(machine, policy, request):
+def evaluate_policy(machine, policy, request, failed="deny"):
     """One policy's decision on a request (a Lisse record), failing closed: a fault, an exception, or an answer that
-    isn't a Decision is deny. Fatal faults (cancelled, ...) still stop the execution."""
+    isn't a Decision is deny (or `failed`, for a caller that must tell a policy's failure from its refusal:
+    ux.availability, where a policy reading an input not given yet fails). Fatal faults (cancelled, ...) still stop
+    the execution."""
     from .stdlib import is_fn
     try:
         if is_fn(policy):
@@ -93,10 +95,12 @@ def evaluate_policy(machine, policy, request):
     except Fault as f:
         if f.fatal:
             raise
-        return "deny"
+        return failed
     except Exception:
-        return "deny"
-    return decision_name(out)
+        return failed
+    if type(out) is Tagged and not out.has_value and out.tag in RANK:
+        return out.tag
+    return failed
 
 
 # ------------------------------------------------------------------------------------------------- live handles
@@ -370,6 +374,8 @@ class Provider:
         self.resource_types = {}    # name -> dict(canonicalize, interfaces)
         self.implementations = []   # (resource_type, interface_id, {op: local name})
         self.conversions = []       # {"to": type, "source": interface id or type}
+        self.composites = {}        # local name -> Lisse source text (or its AST), or a declaration dict (composite)
+        self.implementations_any = []   # (source interface, interface id, {op: local name}): implements_any
 
     def effect(self, name=None, input="{}", output="Any", authorization=None, domain=False, readonly=False, doc=""):
         """An operation whose calls build Extensions; the handler `handler(ctx, **args)` runs only when an execution
@@ -429,8 +435,28 @@ class Provider:
             raise TypeError("an interface is named by its stable id (a non-empty str)")
         self.implementations.append((resource_type, interface, dict(operations)))
 
+    def implements_any(self, source, interface, operations):
+        """Register an implementation of interface for every resource type whose domain includes the interface
+        `source` (declared by its provider or implemented explicitly), whoever provides it (spec/extension.md §4.1):
+        an explicit implementation of interface for a type takes precedence over this one."""
+        for x, what in ((source, "the source interface"), (interface, "an interface")):
+            if not isinstance(x, str) or not x:
+                raise TypeError(f"{what} is named by its stable id (a non-empty str)")
+        self.implementations_any.append((source, interface, dict(operations)))
+
+    def composite(self, name, source, input=None, output=None, readonly=False, action=None, doc=""):
+        """A composite operation (spec/extension.md §4.2): a Lisse function of one record, `source` (text, or its
+        AST), run in the runtime's environment (other providers' operations, modules) with this provider's
+        `extension.as_provider`. input/output (Lisse type source, optional) are checked as an effect's are (output:
+        the result of the Extension it returns). readonly=True declares that it changes nothing (a promise, as for
+        an effect: experiences may read it, and a restriction sees it). action: what a restriction sees as
+        `request.action` (default "<provider id>/<name>")."""
+        self._new(name)
+        self.composites[name] = {"source": source, "input": input, "output": output, "readonly": bool(readonly),
+                                 "action": action, "doc": doc}
+
     def _new(self, n):
-        if n in self.effects or n in self.pures:
+        if n in self.effects or n in self.pures or n in getattr(self, "composites", {}):
             raise ValueError(f"{self.id}: {n!r} is already declared")
 
     def manifest(self):
@@ -447,7 +473,92 @@ class Provider:
                                    for n, r in sorted(self.resource_types.items())],
                 "implements": [{"resource_type": r, "interface": i, "operations": ops}
                                for r, i, ops in self.implementations],
-                "conversions": list(self.conversions)}
+                "conversions": list(self.conversions),
+                **({"implements_any": [{"source": s, "interface": i, "operations": ops}
+                                       for s, i, ops in self.implementations_any]}
+                   if getattr(self, "implementations_any", None) else {}),
+                **({"composites": [dict(composite_decl(self, n, c), name=n)
+                                   for n, c in sorted(self.composites.items())]}
+                   if getattr(self, "composites", None) else {})}
+
+
+class LisseProvider(Provider):
+    """A provider written in Lisse (spec/extension.md §4.3): its operations are composites, the functions a Lisse
+    module exports, registered like any provider's (interface implementations included).
+
+        p = lisse.LisseProvider("org.example.search", "search", module="indexing",
+                                implements=[("File", "std.search:Searchable", {"search": "search"})])
+        rt.register(p)
+
+    module: a module name the runtime's loader resolves (a composite `NAME` is `module.NAME`); or source: a module's
+    text (`let f = ...; ...`, spec/modules.md), evaluated once per composite, so each has its own lexical
+    `extension.as_provider` (a module loaded by name is evaluated by the loader, outside any composite: its code
+    can't reach a grant). exports: the names to offer, a list or {name: {input?, output?, readonly?, action?, doc?}};
+    every operation named by `implements`/`implements_any` is offered too. readonly: names declared read-only.
+    implements: [(resource type, interface, {method: name})]; implements_any: [(source interface, interface,
+    {method: name})]."""
+
+    def __init__(self, id, namespace=None, source=None, module=None, exports=(), implements=(), implements_any=(),
+                 readonly=(), version="0"):
+        super().__init__(id, namespace=namespace, version=version)
+        if (source is None) == (module is None):
+            raise TypeError("LisseProvider: give exactly one of source (a module's text) and module (its name)")
+        if module is not None and not (isinstance(module, str) and module):
+            raise TypeError("LisseProvider: module is a module name")
+        if source is not None and not isinstance(source, str):
+            raise TypeError("LisseProvider: source is a module's text")
+        decls = dict(exports) if isinstance(exports, dict) else {n: {} for n in exports}
+        for r, i, ops in implements:
+            self.implements(r, i, ops)
+            decls.update({n: decls.get(n, {}) for n in ops.values()})
+        for src, i, ops in implements_any:
+            self.implements_any(src, i, ops)
+            decls.update({n: decls.get(n, {}) for n in ops.values()})
+        if isinstance(readonly, str):
+            readonly = (readonly,)
+        for n in readonly:
+            if n not in decls:
+                raise ValueError(f"LisseProvider: {n!r} is declared read-only but not offered")
+        if source is not None:
+            from .parser import parse_module
+            body = parse_module(source)
+        for n, d in sorted(decls.items()):
+            if not isinstance(n, str) or not n.isidentifier():
+                raise ValueError(f"LisseProvider: {n!r} is not an exported name")
+            if not isinstance(d, dict):
+                raise TypeError(f"LisseProvider: {n!r}'s declaration is a dict")
+            src = f"{module}.{n}" if module is not None else ["get", body, ["quote", n]]
+            d = dict(d)
+            if n in readonly:
+                d["readonly"] = True
+            self.composite(n, src, **d)
+
+
+def composite_decl(p, name, c):
+    """A composite's declaration as a dict {source, input, output, readonly, action, doc}, from its source alone (text
+    or AST) or a dict (provider.composite's form, or a manifest entry). ValueError if malformed."""
+    if isinstance(c, dict):
+        unknown = set(c) - {"source", "input", "output", "readonly", "action", "doc", "name"}
+        if unknown:
+            raise ValueError(f"{p.id}: composite {name!r}: unknown fields {sorted(unknown)}")
+        if "source" not in c:
+            raise ValueError(f"{p.id}: composite {name!r} has no source")
+        d = {"source": c["source"], "input": c.get("input"), "output": c.get("output"),
+             "readonly": c.get("readonly") is True, "action": c.get("action"), "doc": c.get("doc") or ""}
+    else:
+        d = {"source": c, "input": None, "output": None, "readonly": False, "action": None, "doc": ""}
+    for k in ("input", "output", "action"):
+        if d[k] is not None and not (isinstance(d[k], str) and d[k]):
+            raise ValueError(f"{p.id}: composite {name!r}: {k} is a non-empty str")
+    if not isinstance(d["doc"], str):
+        raise ValueError(f"{p.id}: composite {name!r}: doc is a str")
+    if d["action"] is None:
+        d["action"] = f"{p.id}/{name}"
+    if isinstance(d["source"], str):
+        pass
+    elif not isinstance(d["source"], (list, dict)):
+        raise ValueError(f"{p.id}: composite {name!r}: its source is Lisse text (or its AST)")
+    return d
 
 
 def _src(t):
@@ -511,6 +622,8 @@ class EffectContext:
         return self._rt._nested_discover(self, interface, dict(args or {}))
 
     def convert(self, ref, to):
+        if isinstance(to, str):         # its own short name names its own type (spec/extension.md §5.1)
+            to = self._rt.names.local.get(self._op.provider, {}).get(to, to)
         return self._rt._nested_std(self, "resource.convert", {"ref": ref, "to": to})
 
     def read(self, stream):
@@ -563,6 +676,7 @@ class Execution:
         self.waits = []             # asynchronous releases started during the execution, awaited at its end
         self.imported = []          # live handles of other executions imported here (handle.import)
         self.wire = {}              # provider id -> {number: handle} given to that provider process
+        self.used = set()           # the providers whose operations it invoked (unregister refuses them meanwhile)
 
     def own(self, h):
         self.handles.append(h)
@@ -581,14 +695,22 @@ class Registry:
 
     def __init__(self):
         self.impls, self.prefer = {}, {}
+        self.names = None           # the runtime's resource type names (TypeNames): preferences under any spelling
 
     def add(self, iface, rtype, provider, ops):
         self.impls.setdefault((iface, rtype), []).append((provider, ops))
 
+    def preferred(self, key, rtype):
+        """The administrator's choice for (key, canonical type rtype), however `prefer` spelled the type."""
+        for s in (self.names.spellings(rtype) if self.names is not None else [rtype]):
+            if (key, s) in self.prefer:
+                return self.prefer[(key, s)]
+        return None
+
     def find(self, iface, rtype):
         cands = self.impls.get((iface, rtype), [])
         if len(cands) > 1:
-            want = self.prefer.get((iface, rtype))
+            want = self.preferred(iface, rtype)
             cands = [c for c in cands if c[0] == want]
             if len(cands) != 1:
                 raise Fault("ambiguous", f"several implementations of {iface} for {rtype} and no preference "
@@ -603,6 +725,6 @@ class Registry:
         return out
 
 
-__all__ = ["ALLOW", "ASK", "DENY", "Context", "Provider", "EffectContext", "Cell", "Watch", "Reader", "Writer",
+__all__ = ["ALLOW", "ASK", "DENY", "Context", "Provider", "LisseProvider", "EffectContext", "Cell", "Watch", "Reader", "Writer",
            "END", "Bytes", "RetainedLog", "Handle", "Promise", "StreamHandle", "Operation", "Registry", "Execution", "intersect",
            "decision_name", "evaluate_policy"]

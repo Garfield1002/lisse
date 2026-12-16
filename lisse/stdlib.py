@@ -7,8 +7,9 @@ generator yielding Call requests to the machine (see machine.py), so it never re
 import inspect
 import math
 
-from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, FUNCTIONS, describe, is_num,
+from .values import (Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, Pure, FUNCTIONS, describe, is_num,
                      is_int, norm, equal, numstr, quote, SAFE)
+from .values import kind as _kind
 from .machine import Call, Eval, TailCall, Env, fn_name
 from .core import prepare
 
@@ -279,10 +280,12 @@ def b_bind(fn, values):
         return fn
     base, bound = (fn.fn, dict(fn.bound)) if isinstance(fn, Partial) else (fn, {})
     open_names = {n for n, _ in params_of(fn)}
+    # a composite operation with no declared input takes any record (spec/extension.md §4.2): any field binds
+    any_field = getattr(base, "open_record", False) and base.input is None
     for k in values:
         if k in bound:
             raise Fault("rebind", f"{quote(k)} is already bound")
-        if k not in open_names:
+        if k not in open_names and not any_field:
             have = ", ".join(n for n, _ in params_of(fn)) or "none"
             raise Fault("arg", f"{fn_name(fn)} has no parameter {quote(k)} (parameters: {have})")
     bound.update(values)
@@ -308,6 +311,10 @@ def b_bind(fn, values):
             settled.add(p.name)
     elif hasattr(base, "field_types"):          # a host command: its parameters are its input record's fields
         types = base.field_types()
+        for k in sorted(values):
+            bound[k] = yield Call(CHECK, [bound[k], types[k], f"{base.name}: {k}"])
+    elif getattr(base, "open_record", False) and base.input is not None:     # a composite with a declared input
+        types = base.input.args[0]
         for k in sorted(values):
             bound[k] = yield Call(CHECK, [bound[k], types[k], f"{base.name}: {k}"])
     elif isinstance(base, T.Contracted):
@@ -413,6 +420,14 @@ def need(v, ctx, what):
     return c
 
 
+def resolve(v, ctx, what):
+    """v as a computation of the standard dictionary ctx: a Pure becomes ctx's pure, anything else is checked."""
+    if type(v) is Pure:
+        return DICTS[ctx]["pure"].impl(v.value)
+    need(v, ctx, what)
+    return v
+
+
 def dict_name(d):
     return DICT_NAMES.get(id(d), "this dictionary")
 
@@ -424,23 +439,23 @@ def _tagged_dict(name):
         return Tagged(s, value)
 
     def map_(m, f):
-        need(m, name, f"{name}.map")
+        m = resolve(m, name, f"{name}.map")
         if m.tag != s:
             return m
         r = yield Call(f, [m.value])
         return Tagged(s, r)
 
     def flat_map(m, f):
-        need(m, name, f"{name}.flat_map")
+        m = resolve(m, name, f"{name}.flat_map")
         if m.tag != s:
             return m
         r = yield Call(f, [m.value])
-        need(r, name, f"{name}.flat_map's function result")
+        r = resolve(r, name, f"{name}.flat_map's function result")
         return r
 
     def product(a, b):
-        need(a, name, f"{name}.product")
-        need(b, name, f"{name}.product")
+        a = resolve(a, name, f"{name}.product")
+        b = resolve(b, name, f"{name}.product")
         if a.tag != s:
             return a
         if b.tag != s:
@@ -455,7 +470,7 @@ def _tagged_dict(name):
         return Tagged(s, y)
 
     def has(value):
-        return context_name(value) == name
+        return context_name(value) == name or type(value) is Pure
     return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "apply": apply, "has": has}
 
 
@@ -464,24 +479,24 @@ def _list_dict():
         return [value]
 
     def map_(m, f):
-        need(m, "List", "List.map")
+        m = resolve(m, "List", "List.map")
         out = []
         for x in m:
             out.append((yield Call(f, [x])))
         return out
 
     def flat_map(m, f):
-        need(m, "List", "List.flat_map")
+        m = resolve(m, "List", "List.flat_map")
         out = []
         for x in m:
             r = yield Call(f, [x])
-            need(r, "List", "List.flat_map's function result")
+            r = resolve(r, "List", "List.flat_map's function result")
             out.extend(r)
         return out
 
     def product(a, b):
-        need(a, "List", "List.product")
-        need(b, "List", "List.product")
+        a = resolve(a, "List", "List.product")
+        b = resolve(b, "List", "List.product")
         out = []
         for x in a:
             for y in b:
@@ -491,8 +506,8 @@ def _list_dict():
         return out
 
     def apply(mf, mx):
-        need(mf, "List", "List.apply")
-        need(mx, "List", "List.apply")
+        mf = resolve(mf, "List", "List.apply")
+        mx = resolve(mx, "List", "List.apply")
         out = []
         for f in mf:
             for x in mx:
@@ -500,7 +515,7 @@ def _list_dict():
         return out
 
     def has(value):
-        return type(value) is list
+        return type(value) is list or type(value) is Pure
     return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "apply": apply, "has": has}
 
 
@@ -527,38 +542,36 @@ def _plan_dict():
         return Extension(("pure", value))
 
     def map_(m, f):
-        need(m, "Extension", "Extension.map")
+        m = resolve(m, "Extension", "Extension.map")
         return Extension(("map", m, _fn("Extension.map", f)))
 
     def flat_map(m, f):
-        need(m, "Extension", "Extension.flat_map")
+        m = resolve(m, "Extension", "Extension.flat_map")
         return Extension(("bind", m, _fn("Extension.flat_map", f)))
 
     def product(a, b):
-        need(a, "Extension", "Extension.product")
-        need(b, "Extension", "Extension.product")
+        a = resolve(a, "Extension", "Extension.product")
+        b = resolve(b, "Extension", "Extension.product")
         return Extension(("all", [a, b]))
 
     def sequence(ms):
         if type(ms) is not list:
             raise Fault("type", f"Extension.sequence: expected a list of plans, got {describe(ms)}")
-        for m in ms:
-            need(m, "Extension", "Extension.sequence")
-        return Extension(("all", list(ms)))
+        return Extension(("all", [resolve(m, "Extension", "Extension.sequence") for m in ms]))
 
     def has(value):
-        return type(value) is Extension
+        return type(value) is Extension or type(value) is Pure
 
     def restrict(policy, m):
         """m, run under the current context intersected with policy (a Request -> Decision function): it can only
         remove authority (spec/extension.md §3)."""
-        need(m, "Extension", "Extension.restrict")
+        m = resolve(m, "Extension", "Extension.restrict")
         return Extension(("restrict", _fn("Extension.restrict", policy), m))
 
     def sudo(m):
         """m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed,
         deny stays denied; the scope ends with m."""
-        need(m, "Extension", "Extension.sudo")
+        m = resolve(m, "Extension", "Extension.sudo")
         return Extension(("sudo", m))
     return {"pure": pure, "map": map_, "flat_map": flat_map, "product": product, "sequence": sequence, "has": has,
             "restrict": restrict, "sudo": sudo}
@@ -638,6 +651,9 @@ def b_context_of(value):
 @native("context_for", "value")
 def b_context_for(value):
     """The dictionary of a computation (the first one bound in a do block fixes the block's context)."""
+    if type(value) is Pure:
+        raise Fault("context", "do: the first computation bound has no context yet (traverse or sequence of an empty "
+                    "list): name the block's, do Extension { ... }, or pass it, traverse(xs, f, Extension)")
     return context_dict(value, "do: a statement")
 
 
@@ -645,6 +661,8 @@ def b_context_for(value):
 def b_in_context(ctx, value):
     """value, checked to be a computation of ctx when ctx can tell (a final `<- e` in a do block)."""
     d = dict_of(ctx, "do")
+    if type(value) is Pure:
+        return TailCall(_op(d, "pure", "do"), [value.value])
     has = d.get("has")
     if has is None:
         return value
@@ -669,12 +687,38 @@ def b_pure(ctx, value):
     return TailCall(_op(d, "pure", "pure"), [value])
 
 
+def _resolved(d, vs, what):
+    """vs with each Pure made d's pure (a generator: a user's pure is Lisse code)."""
+    out = []
+    for v in vs:
+        out.append((yield Call(_op(d, "pure", what), [v.value])) if type(v) is Pure else v)
+    return out
+
+
+def _context(vs, ctx, what):
+    """The dictionary of a generic operation: ctx when given, else that of the first argument with a context (a Pure
+    has none); None when every argument is a Pure."""
+    if not (ctx is NOPAY or ctx is None):
+        return dict_of(ctx, what)
+    for v in vs:
+        if type(v) is not Pure:
+            return context_dict(v, what)
+    return None
+
+
 def _generic(op, nfn):
     def impl(m, f, ctx):
         if nfn is not None:
             _fn(op, f)
-        d = context_dict(m, op) if ctx is NOPAY or ctx is None else dict_of(ctx, op)
-        return TailCall(_op(d, op, op), [m, f])
+        d = _context([m] if nfn else [m, f], ctx, op)
+        if d is None:           # by the laws, in every context: map(pure x, f) = pure(f(x)), flat_map(pure x, f) = f(x),
+            if op == "map":     # product(pure x, pure y) = pure([x, y])
+                return Pure((yield Call(f, [m.value])))
+            if op == "flat_map":
+                return TailCall(f, [m.value])
+            return Pure([m.value, f.value])
+        args = yield from _resolved(d, [m, f], op)
+        return TailCall(_op(d, op, op), args)
     return impl
 
 
@@ -685,8 +729,11 @@ native("product", "a b ?ctx")(_generic("product", None))
 
 @native("apply", "mf mx ?ctx")
 def b_apply(mf, mx, ctx):
-    d = context_dict(mf, "apply") if ctx is NOPAY or ctx is None else dict_of(ctx, "apply")
-    return TailCall(_op(d, "apply", "apply"), [mf, mx])
+    d = _context([mf, mx], ctx, "apply")
+    if d is None:               # apply(pure f, pure x) = pure(f(x))
+        return Pure((yield Call(mf.value, [mx.value])))
+    args = yield from _resolved(d, [mf, mx], "apply")
+    return TailCall(_op(d, "apply", "apply"), args)
 
 
 def _pair(what, v):
@@ -737,15 +784,16 @@ TICK_EVERY = 256            # a long native loop yields to the machine this ofte
 def b_sequence(ms, ctx):
     if type(ms) is not list:
         raise Fault("type", f"sequence: expected a list of computations, got {describe(ms)}")
-    given = not (ctx is NOPAY or ctx is None)
-    own = _own(dict_of(ctx, "sequence"), "sequence") if given else None
+    d = _context(ms, ctx, "sequence")
+    if d is None:               # no element tells the context (none at all, or only Pure ones): a Pure itself
+        return Pure([m.value for m in ms])
+    if any(type(m) is Pure for m in ms):
+        ms = yield from _resolved(d, ms, "sequence")
+    own = _own(d, "sequence") if not (ctx is NOPAY or ctx is None) else None
     if own is not None:
         return TailCall(own, [ms])
     if not ms:
-        if not given:
-            raise Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)")
-        return TailCall(_op(dict_of(ctx, "sequence"), "pure", "sequence"), [[]])
-    d = dict_of(ctx, "sequence") if given else context_dict(ms[0], "sequence")
+        return TailCall(_op(d, "pure", "sequence"), [[]])
     name = DICT_NAMES.get(id(d))
     if name in SUCCESS or name == "List":
         for m in ms:
@@ -783,8 +831,6 @@ def b_traverse(xs, f, ctx):
     _fn("traverse", f)
     if type(xs) is not list:
         raise Fault("type", f"traverse: expected a list, got {describe(xs)}")
-    if not xs and (ctx is NOPAY or ctx is None):
-        raise Fault("context", "can't tell the context of an empty list: pass one, e.g. traverse(xs, f, Option)")
     ms = []
     for x in xs:
         ms.append((yield Call(f, [x])))
@@ -930,10 +976,24 @@ def b_group_by(xs, f):
 
 @native("unique", "xs")
 def b_unique(xs):
-    out = []
+    # strings, numbers and booleans are found by hashing (kind, value): linear for the usual lists of keys; other
+    # values are compared (equal) with the other non-scalar values kept so far. NaN equals nothing: never hashed
+    out, scalars, others = [], set(), []
     for x in _list("unique", xs):
-        if not any(equal(x, y) for y in out):
-            out.append(x)
+        k = _kind(x)
+        if k in ("str", "bool", "num") and x == x:
+            if (k, x) in scalars:
+                continue
+            scalars.add((k, x))
+        elif k == "null":
+            if ("null", None) in scalars:
+                continue
+            scalars.add(("null", None))
+        else:
+            if any(equal(x, y) for y in others):
+                continue
+            others.append(x)
+        out.append(x)
     return out
 
 
@@ -1168,6 +1228,12 @@ def b_sig(fn):
             if name not in bound:
                 params.append({"name": name, "required": req, "type": types[name]})
         returns = T.Type("Extension", [base.output])
+    elif getattr(base, "open_record", False):        # a composite: its declared input's fields
+        types = base.input.args[0] if base.input is not None else {}
+        for name, req in params_of(base):
+            if name not in bound:
+                params.append({"name": name, "required": req, "type": types[name]})
+        returns = T.Type("Extension", [base.output if base.output is not None else T.ANY])
     else:
         for name, req in params_of(base):
             if name not in bound:

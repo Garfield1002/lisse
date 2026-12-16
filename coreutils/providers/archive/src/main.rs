@@ -331,7 +331,7 @@ fn main() {
     p.conversion("Archive", "cu.content:Openable");
 
     p.effect_concurrent(
-        Effect::new("list", "{of: Ref<Any>}", "List<{ref: Ref<Member>, name: Str, kind: Str}>").action("tree.read")
+        Effect::new("list", "{of: Ref<Any>}", "List<{ref: Ref<Member>, name: Str, kind: Str}>").action("tree.read").readonly()
             .target("of").doc("A folder's members (of: an Archive, its root), sorted by name."),
         |ctx, args| {
             let t = target(args)?;
@@ -342,14 +342,14 @@ fn main() {
     );
 
     p.effect_concurrent(
-        Effect::new("stat", "{of: Ref<Any>}", STAT).action("entry.read").target("of")
+        Effect::new("stat", "{of: Ref<Any>}", STAT).action("entry.read").readonly().target("of")
             .doc("What an Archive or a Member is (a member's size and time: as the archive records them; the \
                   archive's root: named after its source)."),
         |ctx, args| Ok(Out::Value(stat(ctx, &target(args)?)?)),
     );
 
     p.effect_concurrent(
-        Effect::new("open", "{of: Ref<Member>}", "Any").action("content.read").target("of")
+        Effect::new("open", "{of: Ref<Member>}", "Any").action("content.read").readonly().target("of")
             .doc("A file member's bytes, as a stream of Bytes chunks (checked: size, CRC)."),
         |ctx, args| {
             let t = file_target(args)?;
@@ -361,7 +361,7 @@ fn main() {
     );
 
     p.effect_concurrent(
-        Effect::new("get", "{of: Ref<Member>}", "Str").action("content.read").target("of")
+        Effect::new("get", "{of: Ref<Member>}", "Str").action("content.read").readonly().target("of")
             .doc("A small file member's text (UTF-8, at most 1 MiB)."),
         |ctx, args| {
             let t = file_target(args)?;
@@ -377,7 +377,7 @@ fn main() {
     p.effect_concurrent(
         Effect::new("entries", "{of: Ref<Archive>}",
                     "{format: Str, entries: List<{name: Str, kind: Str, size: Int, refused: Option<Str>}>}")
-            .action("tree.read").target("of")
+            .action("tree.read").readonly().target("of")
             .doc("Every entry as the archive records it, with why a refused one isn't a member."),
         |ctx, args| {
             let t = target(args)?;

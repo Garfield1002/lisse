@@ -91,6 +91,62 @@ class UserDictionaries(unittest.TestCase):
         self.assertEqual(ev(STATE + "fold_m([1, 2], 0, (a, x) => s => [a + x * s, s + 1], State)(10)"), [32, 12])
 
 
+class EmptyTraverse(unittest.TestCase):
+    """traverse and sequence over an empty list without a dictionary give a Pure: pure([]) in a context not known
+    yet, resolved by whatever dictionary it meets (spec/dictionaries.md §2)."""
+
+    def test_resolved_by_the_dictionary_it_meets(self):
+        self.assertIs(ev("[Option.map(traverse([], x => some(x)), len), List.flat_map(sequence([]), x => [x, x]), "
+                         "Result.product(sequence([]), ok(1)), Known.flat_map(sequence([]), xs => known(xs))] == "
+                         "[some(0), [[], []], ok([[], 1]), known([])]"), True)
+        self.assertEqual(ev(STATE + "map(sequence([]), len, State)(7)"), [0, 7])
+        self.assertEqual(ev(STATE + "sequence([get_s, traverse([], x => x)], State)(7)"), [[7, []], 7])
+        # a function's result too (a continuation that ends in an empty traverse)
+        self.assertEqual(ev("Option.flat_map(some(1), _ => sequence([]))").value, [])
+        self.assertEqual(ev("List.flat_map([1, 2], _ => sequence([]))"), [[], []])
+
+    def test_generic_operations_follow_the_laws(self):
+        # with no context anywhere: map(pure x, f) = pure(f x), flat_map(pure x, f) = f x, product = pure pair
+        self.assertIs(ev("[flat_map(map(sequence([]), len), n => some(n + 1)), "
+                         "flat_map(product(sequence([]), sequence([])), p => [p]), "
+                         "flat_map(apply(map(sequence([]), _ => x => x + 1), map(sequence([]), len)), n => ok(n)), "
+                         "sequence([sequence([]), some(2)]), product(some(1), traverse([], f => f))] == "
+                         "[some(1), [[[], []]], ok(1), some([[], 2]), some([1, []])]"), True)
+        # in every standard dictionary, resolving commutes with the operations (the law tests' shape)
+        for ctx, f in (("Option", "x => some(len(x))"), ("Result", "x => ok(len(x))"), ("List", "x => [len(x), 1]"),
+                       ("Known", "x => known(len(x))")):
+            with self.subTest(ctx=ctx):
+                self.assertEqual(ev(f"[flat_map(sequence([]), {f}, {ctx}) == ({f})([]), "
+                                    f"map(sequence([]), len, {ctx}) == pure({ctx}, 0), "
+                                    f"sequence([], {ctx}) == pure({ctx}, [])]"), [True] * 3)
+
+    def test_do_blocks(self):
+        self.assertEqual(ev("do Option { xs <- traverse([], x => some(x)); y <- some(2); [xs, y] }").value, [[], 2])
+        self.assertEqual(ev("do { y <- some(2); xs <- traverse([], x => some(x)); <- sequence([]) }").value, [])
+        self.assertEqual(ev("do List { x <- [1, 2]; <- sequence([]) }"), [[], []])
+        with self.assertRaises(Fault) as cm:          # the first binding fixes the block's context: a Pure has none
+            ev("do { xs <- traverse([], x => some(x)); some(1) }")
+        self.assertEqual(cm.exception.code, "context")
+        self.assertIn("do Extension", cm.exception.message)
+
+    def test_not_silent(self):
+        # a Pure is not a list, a tag or any other computation: data uses of it fail, they don't guess
+        self.assertEqual(ev("match sequence([]) { [] => 1, _ => 2 }"), 2)
+        for src, code in (("sequence([]) + [1]", "type"), ("check(sequence([]), Option<List<Int>>)", "contract"),
+                          ("len(traverse([], x => x))", "type")):
+            with self.subTest(src=src):
+                with self.assertRaises(Fault) as cm:
+                    ev(src)
+                self.assertEqual(cm.exception.code, code)
+        # a user's dictionary called directly receives it unresolved (pass the dictionary to traverse instead)
+        with self.assertRaises(Fault):
+            ev(STATE + "(do State { xs <- sequence([]); xs })(7)")
+        self.assertEqual(ev(STATE + "(do State { xs <- sequence([], State); xs })(7)"), [[], 7])
+
+    def test_equality(self):
+        self.assertEqual(ev("[sequence([]) == sequence([]), sequence([]) == sequence([sequence([])])]"), [True, False])
+
+
 class Regressions(unittest.TestCase):
     def test_null_default_is_a_default(self):
         # the surface tree used None both for "no default" and for a `null` default (fails on 7399f85)

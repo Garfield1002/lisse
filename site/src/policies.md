@@ -138,6 +138,50 @@ do {
 // => "skipped: denied"
 ```
 
+## Who checks what
+
+The host decides every operation a program reaches, **before** the operation runs, on what the operation
+declares: its action and its targets (`authorization={"action": "tag", "target": "of"}`). A provider never sees a
+call its policy refused, and needn't check the declared targets again. Everything else is the provider's job:
+
+- **Resources it reaches by itself.** A domain operation (a search, a listing) names no target: it must ask
+  `ctx.allows(action, ref)` for each resource it looks at, and skip the ones refused ([domains](providers.md)).
+  The same goes for secondary accesses, such as a file system provider following a link to another file.
+- **Calls it makes on the program's behalf.** `ctx.invoke(...)` is decided for the caller, like a step of the
+  program. A provider acting with its own authority needs a grant (`runtime.grant`).
+- **Its own data's rules.** Validation, quotas and the meaning of its ids: the policy only sees references.
+
+An approval (`sudo`) covers the `ask` steps of one computation: the ones listed in the request, and the ones that
+only appear while it runs (`request["effects"]["dynamic"]`), such as the tags above. It never turns a `deny` into an
+`allow`, and it doesn't show the calls a provider will make inside an operation.
+
+## Partial writes
+
+A program isn't a transaction. Each step runs when it is reached and is decided then; a later refusal stops the
+program, but **the steps before it stay done**. Here the `private` client may tag any note but `offsite`:
+
+```python run
+import lisse
+from examples.tour.demo import runtime
+
+rt, clients = runtime()
+plan = rt.run('''do {
+  _ <- notes.tag({of: ref("Note", "q3"), tag: "review"});
+  _ <- notes.tag({of: ref("Note", "offsite"), tag: "review"});
+  notes.find({tag: "review"})
+}''')
+try:
+    rt.execute(plan, context=clients["private"])
+except lisse.Fault as f:
+    print(f.code)                                                    # -> denied
+print(lisse.show(rt.execute(rt.run('notes.find({tag: "review"})'), context=clients["alice"])))
+# -> [ref("Note", "q3")]
+```
+
+The first tag stayed. To avoid surprises: check what a program will do before running it (`rt.inspect(plan)`, or
+`ux.availability` in an experience), order the writes so that a refusal comes before them, handle refusals with
+`attempt`, or make operations idempotent so that running the program again is safe. Lisse has no rollback.
+
 ## Change your mind: revoking
 
 `context.set_policy(new_policy)` applies from the next decision, including steps of programs already running,

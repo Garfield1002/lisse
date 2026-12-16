@@ -79,7 +79,8 @@
   function _digest_bytes(algorithm, data) { return _hex(_update(_new(algorithm), data)); }
 
   // ----------------------------------------------------------------------------------------- regular expressions
-  // The dialect: see lisse/intrinsics.py (the same parser, compiler and machine, line for line).
+  // The dialect: see lisse/intrinsics.py (the same parser, compiler and machine, line for line), with its extended
+  // dialect (named groups, flags i m s, \b \B \A \z) for the standard namespace `regex` (textlib.js).
 
   const MAX_REPEAT = 1000;
   const MAX_PROGRAM = 50000;
@@ -128,13 +129,116 @@
 
   const cp = c => c.codePointAt(0);
 
+  function _cp_len(s) {
+    let n = 0;
+    for (const _ of s) n += 1;
+    return n;
+  }
+
+  let _FOLD = null;
+
+  function _fold_table() {
+    /* [[code point, members of its case class]], sorted: see lisse/intrinsics.py _fold_table. */
+    if (_FOLD === null) {
+      const classes = new Map();
+      for (let c = 0; c < 0x20000; c++) {
+        if (c >= 0xD800 && c <= 0xDFFF) continue;
+        const ch = String.fromCodePoint(c);
+        let u = ch.toUpperCase();
+        if (_cp_len(u) !== 1) u = ch;
+        let low = u.toLowerCase();
+        if (_cp_len(low) !== 1) low = u;
+        const k = low.codePointAt(0);
+        if (!classes.has(k)) classes.set(k, []);
+        classes.get(k).push(c);
+      }
+      const table = [];
+      for (const members of classes.values())
+        if (members.length > 1) for (const m of members) table.push([m, members]);
+      table.sort((x, y) => x[0] - y[0]);
+      _FOLD = table;
+    }
+    return _FOLD;
+  }
+
+  function _fold(ranges) {
+    /* ranges (normal: sorted, disjoint) closed under case folding. */
+    const out = ranges.slice(), n = ranges.length;
+    let j = 0;
+    for (const [c, members] of _fold_table()) {
+      while (j < n && ranges[j][1] < c) j += 1;
+      if (j === n) break;
+      if (ranges[j][0] <= c) for (const m of members) out.push([m, m]);
+    }
+    return _normal(out);
+  }
+
+  const _ASSERTIONS = ["bol", "eol", "bol_m", "eol_m", "wordb", "nwordb"];
+  const _FLAGS = "ims";
+
+  function _is_word(c) { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 95 || (c >= 97 && c <= 122); }
+
   class _Parser {
-    constructor(src) {
+    constructor(src, extended = false) {
       this.s = Array.from(src);
       this.i = 0;
       this.n = this.s.length;
       this.groups = 0;
+      this.ext = extended;
+      this.names = new Map();
+      this.flags = new Set();
+      if (extended) this.leading_flags();
     }
+
+    leading_flags() {
+      /* (?ims) at the very start: the flags for the whole pattern. */
+      if (!(this.s[0] === "(" && this.s[1] === "?")) return;
+      let j = 2;
+      while (j < this.n && _FLAGS.includes(this.s[j])) j += 1;
+      if (j > 2 && j < this.n && this.s[j] === ")") {
+        this.flags = this.read_flags(this.s.slice(2, j), 0);
+        this.i = j + 1;
+      }
+    }
+
+    read_flags(text, at) {
+      const out = new Set();
+      for (const f of text) {
+        if (!_FLAGS.includes(f)) throw new RegexError("unknown flag", at);
+        if (out.has(f)) throw new RegexError("repeated flag", at);
+        out.add(f);
+      }
+      return out;
+    }
+
+    group_head(at) {
+      /* After "(?" in the extended dialect: ["name", name] or ["flags", flags]. */
+      const s = this.s;
+      if ((s[this.i] === "P" && s[this.i + 1] === "<") || s[this.i] === "<") {
+        this.i += s[this.i] === "P" ? 2 : 1;
+        const j = this.i;
+        while (this.i < this.n && (s[this.i] === "_" || _ascii_alnum(s[this.i]))) this.i += 1;
+        const name = s.slice(j, this.i).join("");
+        if (!name || (name[0] >= "0" && name[0] <= "9") || this.peek() !== ">")
+          throw new RegexError("bad group name", at);
+        if (this.names.has(name)) throw new RegexError("repeated group name", at);
+        this.i += 1;
+        return ["name", name];
+      }
+      const j = this.i;
+      while (this.i < this.n && s[this.i] !== ":" && s[this.i] !== ")") this.i += 1;
+      if (this.peek() !== ":") throw new RegexError("unknown group syntax", at);
+      const text = s.slice(j, this.i), dash = text.indexOf("-");
+      const on = this.read_flags(dash < 0 ? text : text.slice(0, dash), at);
+      const off = this.read_flags(dash < 0 ? [] : text.slice(dash + 1), at);
+      for (const f of on) if (off.has(f)) throw new RegexError("repeated flag", at);
+      this.i += 1;
+      const flags = new Set([...this.flags, ...on]);
+      for (const f of off) flags.delete(f);
+      return ["flags", flags];
+    }
+
+    fold(ranges) { return this.flags.has("i") ? _fold(ranges) : ranges; }
 
     peek() { return this.i < this.n ? this.s[this.i] : null; }
 
@@ -159,14 +263,24 @@
         if (depth >= MAX_NEST) throw new RegexError("groups nested too deeply", at);
         this.i += 1;
         let idx = null;
+        const outer = this.flags;
         if (this.peek() === "?") {
-          if (this.s[this.i + 1] !== ":") throw new RegexError("unknown group syntax", at);
-          this.i += 2;
+          if (this.ext) {
+            this.i += 1;
+            const [kind, v] = this.group_head(at);
+            if (kind === "name") {
+              this.groups += 1;
+              idx = this.groups;
+              this.names.set(v, idx);
+            } else this.flags = v;
+          } else if (this.s[this.i + 1] !== ":") throw new RegexError("unknown group syntax", at);
+          else this.i += 2;
         } else {
           this.groups += 1;
           idx = this.groups;
         }
         const inner = this.alt(depth + 1);
+        this.flags = outer;
         if (this.peek() !== ")") throw new RegexError("missing )", at);
         this.i += 1;
         return ["group", idx, inner];
@@ -174,15 +288,20 @@
       if ("*+?{".includes(c)) throw new RegexError("nothing to repeat", at);
       if (c === "[") return this.cls();
       this.i += 1;
-      if (c === ".") return ["set", [[10, 10]], true];
-      if (c === "^") return ["bol"];
-      if (c === "$") return ["eol"];
+      if (c === ".") return ["set", this.flags.has("s") ? [] : [[10, 10]], true];
+      if (c === "^") return [this.flags.has("m") ? "bol_m" : "bol"];
+      if (c === "$") return [this.flags.has("m") ? "eol_m" : "eol"];
       if (c === "\\") {
+        const e = this.s[this.i];
+        if (this.ext && e !== undefined && "bBAz".includes(e)) {
+          this.i += 1;
+          return [{ b: "wordb", B: "nwordb", A: "bol", z: "eol" }[e]];
+        }
         this.i -= 1;
         const [kind, v] = this.escape();
-        return kind === "set" ? ["set", v, false] : ["set", [[v, v]], false];
+        return kind === "set" ? ["set", this.fold(v), false] : ["set", this.fold([[v, v]]), false];
       }
-      return ["set", [[cp(c), cp(c)]], false];
+      return ["set", this.fold([[cp(c), cp(c)]]), false];
     }
 
     escape() {
@@ -210,7 +329,7 @@
     quant(atom) {
       const c = this.peek(), at = this.i;
       if (c === null || !"*+?{".includes(c)) return atom;
-      if (atom[0] === "bol" || atom[0] === "eol") throw new RegexError("nothing to repeat", at);
+      if (_ASSERTIONS.includes(atom[0])) throw new RegexError("nothing to repeat", at);
       this.i += 1;
       let lo, hi;
       if (c === "*") [lo, hi] = [0, null];
@@ -270,7 +389,7 @@
           for (const r of lo[1]) ranges.push(r);
         }
       }
-      return ["set", _normal(ranges), neg];
+      return ["set", this.fold(_normal(ranges)), neg];
     }
 
     item() {
@@ -298,7 +417,7 @@
     node(x) {
       const k = x[0], prog = this.prog;
       if (k === "set") this.emit(["set", x[1], x[2]]);
-      else if (k === "bol" || k === "eol") this.emit([k]);
+      else if (_ASSERTIONS.includes(k)) this.emit([k]);
       else if (k === "cat") for (const y of x[1]) this.node(y);
       else if (k === "alt") {
         const jumps = [], last = x[1].length - 1;
@@ -347,10 +466,13 @@
   }
 
   class Regex {
-    constructor(src) {
-      const p = new _Parser(src);
-      const tree = p.alt(0);
+    constructor(src, extended = false, whole = false) {
+      /* extended: the dialect of the namespace `regex`; whole: a match must span the whole text. */
+      const p = new _Parser(src, extended);
+      let tree = p.alt(0);
       if (p.i < p.n) throw new RegexError("unbalanced )", p.i);
+      if (whole) tree = ["cat", [["bol"], ["group", null, tree], ["eol"]]];
+      this.names = p.names;
       const c = new _Compiler(2 * (p.groups + 1));
       c.emit(["save", 0]);
       c.node(tree);
@@ -365,10 +487,12 @@
       this.anchored = first !== null && first[0] === "bol";    // only a match at 0: no later start
     }
 
-    search(text, start) {
+    search(text, start, sticky = false, avoid_empty = false) {
       /* text: an array of code points. The leftmost-first match at or after start: its slots, or null (see
-         lisse/intrinsics.py Regex.search). */
+         lisse/intrinsics.py Regex.search). sticky: only a match starting at start; avoid_empty: no empty match at
+         start. */
       const prog = this.prog, encl = this.encl, n = text.length;
+      const anchored = this.anchored || sticky;
       const init = new Array(this.slots).fill(-1);
       let work = 0;
 
@@ -400,6 +524,13 @@
             if (pos === 0) stack.push([pc + 1, caps]);
           } else if (op === "eol") {
             if (pos === n) stack.push([pc + 1, caps]);
+          } else if (op === "bol_m") {
+            if (pos === 0 || text[pos - 1] === 10) stack.push([pc + 1, caps]);
+          } else if (op === "eol_m") {
+            if (pos === n || text[pos] === 10) stack.push([pc + 1, caps]);
+          } else if (op === "wordb" || op === "nwordb") {
+            const at = (pos > 0 && _is_word(text[pos - 1])) !== (pos < n && _is_word(text[pos]));
+            if (at === (op === "wordb")) stack.push([pc + 1, caps]);
           } else lst.push([pc, caps]);
         }
       }
@@ -414,6 +545,7 @@
         for (const [pc, caps] of clist) {
           const ins = prog[pc];
           if (ins[0] === "match") {
+            if (avoid_empty && caps[1] === start) continue;
             matched = caps;
             break;
           }
@@ -430,8 +562,8 @@
         }
         if (pos >= n) break;
         pos += 1;
-        if (matched === null && !this.anchored) add(nlist, seen, 0, init, pos);
-        if (!nlist.length && (matched !== null || this.anchored)) break;
+        if (matched === null && !anchored) add(nlist, seen, 0, init, pos);
+        if (!nlist.length && (matched !== null || anchored)) break;
         clist = nlist;
       }
       return matched;
@@ -441,13 +573,14 @@
   let _CACHE = new Map();
   const CACHE_MAX = 256;
 
-  function compile_regex(src) {
+  function compile_regex(src, extended = false, whole = false) {
     /* -> a Regex, or throws RegexError. */
-    let r = _CACHE.get(src);
+    const key = (extended ? (whole ? "w" : "x") : "-") + src;
+    let r = _CACHE.get(key);
     if (r === undefined) {
-      r = new Regex(src);
+      r = new Regex(src, extended, whole);
       if (_CACHE.size >= CACHE_MAX) _CACHE = new Map();
-      _CACHE.set(src, r);
+      _CACHE.set(key, r);
     }
     return r;
   }
@@ -665,6 +798,6 @@
     ["signature", new Native("intrinsic.signature", [["name", true]], _i_signature, false)],
   ]));
 
-  L.intrinsics = { Digest, ALGORITHMS, RegexError, Regex, compile_regex, CATALOGUE, INTRINSICS, SIGNATURES,
+  L.intrinsics = { Digest, ALGORITHMS, RegexError, Regex, compile_regex, _fold_table, CATALOGUE, INTRINSICS, SIGNATURES,
     _glob, _split_lines, crc32, has_crypto: () => crypto !== null };
 })();

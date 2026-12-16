@@ -1,0 +1,41 @@
+// A generic tree browser: an experience over any resource implementing the coreutils interfaces
+// (coreutils/lib/interfaces.lis, loaded as `iface`) through the generic consumers (coreutils/lib/cu.lis, loaded as
+// `cu`): cu.tree:Listable (children: cu.ls), cu.entry:Stat (details: cu.stat), cu.content:Openable or
+// std.content:Readable (content: cu.head). Whatever the provider: fs folders, archives and their members, git
+// commits and their entries. No provider, namespace or resource type is named here. Not a feature itself (it
+// defines no hook: features/vcs.lis and features/archives.lis use it).
+
+let known_or = (k, d) => match k { known(v) => v, _ => d };
+
+// a stat record for people (a size in bytes, a time in seconds: hints say how to show them)
+let details = s => {kind: s.kind, size: known_or(s.size, null), modified: known_or(s.modified, null)};
+
+// a reference, or an Extension giving one (an explicit conversion, resource.convert(r, "Archive"), runs when read).
+// There is no public kind_of (ux's `native` is private to std), so an Extension is what isn't a Ref.
+let deref = src => if conforms(src, Ref<Any>) then Extension.pure(src) else src;
+
+// Options (all optional), so that a feature adds to what the browser shows without rewriting it:
+//   file: entry => List<Node>     more nodes in a leaf (entry: a list entry {ref, name, kind, ...})
+//   folder: src => List<Node>     more nodes in a container (src: as given to browse)
+//   lines: Int                    how many lines of a leaf's content to show (default 200; 0: no content)
+//   columns: List<Str>            the entries table's columns (default ["kind"]: a field of the list entry, free;
+//                                 "details.size" costs one stat per entry: for an archive, reading it once each)
+let opt = (opts, k, d) => if has(opts, k) then opts[k] else d;
+
+// one leaf: its details and its first lines (informations: read only when the leaf is opened)
+let leaf = (e, opts) => ux.group({id: e.name, title: e.name, icon: if e.kind == "link" then "link" else "file",
+  children: concat([
+    [ux.information({id: "details", title: "Details", value: Extension.map(cu.stat(e.ref), details),
+                     hints: {format: "kv"}})],
+    if opt(opts, "lines", 200) > 0 then [ux.information({id: "content", title: "Content",
+      value: Extension.map(cu.head(e.ref, opt(opts, "lines", 200)), ls => join(ls, "\n")), hints: {format: "text"}})]
+    else [],
+    opt(opts, "file", _ => [])(e)])});
+
+// one container: its children (each a container or a leaf, built when read) and what options add. Not named
+// `folder`: this file is discovered as a feature, and a `folder` here would be taken for the hook.
+letrec browse = (src, id, title, opts = {}) => ux.group({id: id, title: title, icon: "folder", children: concat([
+  [ux.collection({id: "entries", title: "Entries", items: Extension.flat_map(deref(src), cu.ls), key: e => e.name,
+                  item: e => if cu.is_container(e) then browse(e.ref, e.name, e.name, opts) else leaf(e, opts),
+                  hints: {layout: "table", columns: opt(opts, "columns", ["kind"])}})],
+  opt(opts, "folder", _ => [])(src)])});

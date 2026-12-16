@@ -30,6 +30,9 @@ The notes app is a provider. Each operation has Lisse types for its input and ou
 which resource, so a policy can decide on it. `search` and `find` are *domain* operations: they only look at
 notes the caller may read.
 
+This app's `search` returns records, `{ref, title}`, so a client can show results without reading each note; a
+program tags `h.ref`. (The [tour's](tour.md) smaller demo app returns bare references, so its programs tag `h`.)
+
 <<< examples/notes/notes.py def provider
 
 The app also implements two tagging interfaces (the last lines). It doesn't define them; a third party did.

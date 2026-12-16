@@ -1,6 +1,7 @@
 # The provider protocol
 
-Status: version 0 (2026-12-10; `cancel` added 2026-12-11, announced in the manifest). Implemented by `lisse/sdk.py` (host side: `ProcessProvider`; provider side:
+Status: version 1, current in Lisse 0.1.0 (version 0: 2026-12-10, `cancel` added 2026-12-11, announced in the
+manifest; version 1, [below](#version-1-2026-12-11-composition), extends it and still accepts version-0 providers). Implemented by `lisse/sdk.py` (host side: `ProcessProvider`; provider side:
 `serve`) and `sdk/rust` (a std-only Rust crate). A provider in another process, in any language, exposes operations
 to a Lisse host without implementing a Lisse interpreter: the host parses and checks the Lisse contracts the
 provider declares, decides authorization, and only then forwards an invocation.
@@ -157,7 +158,8 @@ and non-waiting reads mostly cover. Not done.
 ```
 
 * `input`/`output` are **Lisse type source text**: Lisse contracts are authoritative, there is no second schema
-  language. `kind` is `effect` (calls build Extensions) or `pure` (a pure function run during evaluation).
+  language. Unions are written `A | B` (`{name: Str, parent: Str | Null}`); a field that may be absent is `b?: T`
+  (spec/types.md §1). `kind` is `effect` (calls build Extensions) or `pure` (a pure function run during evaluation).
 * `action` and `targets` are the authorization semantics: what policies see as `request.action`, and which
   arguments name the resources the operation acts on (Refs, canonicalized before any policy sees them).
 * `write_frames: true` (optional): the provider reads binary writes as raw byte frames. Both SDKs set it.
@@ -171,6 +173,33 @@ and non-waiting reads mostly cover. Not done.
 
 Python and Rust providers produce the same manifest shape (`tests/test_providers.py` checks one operation's
 description is identical).
+
+### Composites and wildcard implementations (2026-12-15)
+
+Two optional manifest fields, present only when declared (a host that doesn't know them ignores them, and a
+provider that doesn't send them is unchanged; no version bump):
+
+```json
+"composites": [{"name": "search", "source": "x => ...", "input": "{of: Ref<Note>, query: Str}",
+                "output": "List<Ref<Note>>", "readonly": true, "action": "org.example.notes/search", "doc": ""}],
+"implements_any": [{"source": "std.fs:Listable", "interface": "std.search:Searchable",
+                    "operations": {"search": "search"}}]
+```
+
+* A **composite** is an operation written in Lisse that the **host** runs (spec/extension.md §4.2): `source` is
+  Lisse text (or its canonical AST, as in a module envelope), evaluated in the host's environment, so it may call
+  any provider's operations, this provider's included, and the runtime's modules. The provider is never sent its
+  invocations; only the invocations it makes reach providers (each decided, with the composite in their
+  provenance). `input`/`output` (Lisse type text or null), `readonly`, `action` and `doc` are optional; their
+  meaning is the in-process declaration's. A name is a composite or an operation, never both. A malformed entry
+  (no name, a source that is neither text nor a list) refuses the manifest; a source that doesn't evaluate, or names
+  undeclared types, refuses the registration. `implements` may name composites.
+* **`implements_any`** implements `interface` for every type whose domain includes `source` (spec/extension.md
+  §4.1; explicit implementations take precedence).
+
+Python: `Provider.composite(name, source, input=, output=, readonly=, action=, doc=)` and
+`Provider.implements_any(source, interface, ops)`, served by `serve`. Rust: `p.composite(Composite::new(name,
+source).input(..).output(..).readonly().action(..).doc(..))` and `p.implements_any(source, interface, &[...])`.
 
 ## Limits of version 0
 

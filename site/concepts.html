@@ -37,7 +37,7 @@ else wrote on your server, next to your data.</p>
 <p>In the API and the specifications, a plan is called an <strong>Extension</strong>: <code>do Extension { ... }</code>, <code>rt.execute(extension, ...)</code>.</p>
 <h2 id="2-authority-comes-from-the-context-not-from-the-program">2. Authority comes from the context, not from the program</h2>
 <p>A program is data. It contains no keys, no tokens and no permissions. When the host runs it, the host chooses the <strong>context</strong>, typically from the client's credentials, and that context's policy is the only source of authority. The same program run in two contexts can have two different outcomes, and that is intended.</p>
-<p>There is also nothing ambient. A program has no file system, network or clock unless some provider exposes them as operations, and then each use goes through the policy like any other step.</p>
+<p>There is also nothing ambient. A program has no file system or network unless some provider exposes them as operations, and then each use goes through the policy like any other step. Even the clock is such an operation: <code>time.now()</code> is supplied by the runtime, but the policy decides each reading (action <code>time.read</code>).</p>
 <h2 id="3-every-step-is-decided-when-it-happens">3. Every step is decided when it happens</h2>
 <p>Before each operation runs, the host builds a <strong>request</strong> and asks the context's policy:</p>
 <pre class="code lisse"><code>{principal: <span class="s">&quot;alice&quot;</span>, operation: <span class="s">&quot;notes.tag&quot;</span>, action: <span class="s">&quot;tag&quot;</span>,

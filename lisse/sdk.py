@@ -46,7 +46,7 @@ import threading
 import time
 
 from .values import Fault, Tagged
-from .extension import Provider, Reader, Writer, END, Bytes, Cell, ASYNC_EXECUTION
+from .extension import Provider, Reader, Writer, END, Bytes, Cell, ASYNC_EXECUTION, composite_decl
 
 
 # ------------------------------------------------------------------------------------------- value conversion
@@ -328,6 +328,16 @@ class ProcessProvider(Provider):
             for c in man.get("conversions", []) or []:
                 if isinstance(c, dict) and isinstance(c.get("to"), str) and isinstance(c.get("source"), str):
                     self.conversions.append({"to": c["to"], "source": c["source"]})
+            # composites (docs/PROTOCOL.md, "Composites"): Lisse source the host runs itself, in its own environment
+            for c in man.get("composites", []) or []:
+                if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"] \
+                        or not isinstance(c.get("source"), (str, list)):
+                    raise ValueError("a manifest composite is {name, source, ...} (its source as Lisse text or its AST)")
+                decl = {k: v for k, v in c.items() if k in ("source", "input", "output", "readonly", "action", "doc")}
+                self._new(c["name"])
+                self.composites[c["name"]] = composite_decl(self, c["name"], decl)
+            for im in man.get("implements_any", []) or []:
+                self.implementations_any.append((im["source"], im["interface"], dict(im["operations"])))
             # version 1 (docs/PROTOCOL.md): one connection demultiplexed by a reader thread; several requests at once
             # when the provider is concurrent
             self.protocol = man.get("protocol") if type(man.get("protocol")) is int else 0
@@ -1953,4 +1963,80 @@ def _serve_one(provider, conn, st, man, m, method, rid, frame):
     raise Fault("no_command", f"unknown method {method!r}")
 
 
-__all__ = ["ProcessProvider", "serve", "to_wire", "from_wire", "HostHandle"]
+# ------------------------------------------------------------------------------------------- change journals
+
+JOURNAL_TYPE = ("{journal: Str, cursor: Str, complete: Bool, events: List<{kind: Str, ref: Any, parent?: Any, "
+                "to?: Any, to_parent?: Any}>}")
+JOURNAL_KINDS = ("created", "changed", "deleted", "moved")
+
+
+class ChangeJournal:
+    """The provider side of std.change:Journal (coreutils/lib/interfaces.lis): a bounded, in-memory record of the
+    changes a provider made itself, read by consumers with a cursor (a pull journal: nothing is pushed, so it works
+    across processes and restarts without core support).
+
+        J = ChangeJournal("org.example.notes")
+        J.record("created", RefValue("Note", "/a"), parent=RefValue("Note", "/"))
+        J.record("moved", old, parent=..., to=new, to_parent=...)     # and one per descendant whose ref changed
+
+        @p.effect(input="{of: Ref<Note>, since: Str}", output=JOURNAL_TYPE, readonly=True,
+                  authorization={"action": "change.observe", "target": "of"})
+        def changes(ctx, of, since):
+            return J.changes(since)
+
+    A cursor is "<epoch>:<n>": n events recorded since this journal was made, epoch a random name for this run of
+    the provider. changes(since) gives the events after `since` and the current cursor; since "" starts following (no
+    events, complete). complete is false (and no events are given) when `since` can't be answered exactly: it comes
+    from another run (another epoch: the events of the old run are gone with its memory), it is malformed or ahead,
+    or events after it were dropped (more than `size` since, or `lose()` was called). The consumer then resyncs
+    (a walk) from the cursor it is given. Thread-safe."""
+
+    def __init__(self, name, size=10000, epoch=None):
+        import secrets
+        if not isinstance(name, str) or not name:
+            raise ValueError("a journal has a name")
+        self.name, self.size = name, max(1, int(size))
+        self.epoch = epoch or secrets.token_hex(8)
+        self.events = collections.deque(maxlen=self.size)
+        self.n = 0                  # events ever recorded (the cursor's number)
+        self.lost = 0               # cursors before this number can't be answered (lose())
+        self.lock = threading.Lock()
+
+    def cursor(self):
+        with self.lock:
+            return f"{self.epoch}:{self.n}"
+
+    def record(self, kind, ref, parent=None, to=None, to_parent=None):
+        """One change: kind created | changed (content or metadata) | deleted | moved (ref -> to); parent and
+        to_parent: the containers, when known."""
+        if kind not in JOURNAL_KINDS:
+            raise ValueError(f"{kind!r}: an event is one of {', '.join(JOURNAL_KINDS)}")
+        e = {"kind": kind, "ref": ref}
+        for k, v in (("parent", parent), ("to", to), ("to_parent", to_parent)):
+            if v is not None:
+                e[k] = v
+        with self.lock:
+            self.events.append(e)
+            self.n += 1
+
+    def lose(self):
+        """Events were made that couldn't be recorded (a move with too many descendants to list): every cursor
+        before now gets complete false."""
+        with self.lock:
+            self.lost = self.n
+
+    def changes(self, since):
+        with self.lock:
+            now = f"{self.epoch}:{self.n}"
+            if since == "":
+                return {"journal": self.name, "cursor": now, "complete": True, "events": []}
+            epoch, _, num = since.rpartition(":") if isinstance(since, str) else ("", "", "")
+            k = int(num) if num.isdigit() and len(num) < 19 else -1
+            oldest = self.n - len(self.events)
+            if epoch != self.epoch or k < 0 or k > self.n or k < oldest or k < self.lost:
+                return {"journal": self.name, "cursor": now, "complete": False, "events": []}
+            return {"journal": self.name, "cursor": now, "complete": True,
+                    "events": [dict(e) for e in list(self.events)[k - oldest:]]}
+
+
+__all__ = ["ProcessProvider", "serve", "to_wire", "from_wire", "HostHandle", "ChangeJournal", "JOURNAL_TYPE"]

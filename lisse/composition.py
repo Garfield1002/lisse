@@ -12,7 +12,7 @@ import inspect
 from .values import Fault, Tagged, NONE, Extension, describe, well_formed, norm
 from . import types as T
 from . import refs as R
-from .plans import Invocation, State, steps, to_host
+from .plans import Invocation, State, as_plan, steps, to_host
 from .extension import (Context, Execution, Operation, StreamHandle, Watch, Promise, Handle, Bytes, END, _then)
 from .hosting import (_std, STD_OPS, HANDLE_TYPE, refusal, _iface_id, _op_read, _op_write, _op_close, _op_pipe,
                       _op_snapshot, _op_next, _op_discover, _State)
@@ -62,30 +62,48 @@ class Entry:
 
 
 class HandleTable:
+    """The runtime's handles, shared by its executions (which may run on several threads): every change and every
+    walk is under its lock, so an execution ending on one thread never sees the table change size under it."""
+
     def __init__(self):
+        import threading
         self.entries, self.seq = {}, 0
+        self.lock = threading.Lock()
 
     @staticmethod
     def _key(ref):
         return (ref.type, R.key(ref.ref))
+
+    def next_id(self):
+        """A fresh number for an exported handle (unique even when two threads export at once)."""
+        with self.lock:
+            self.seq += 1
+            return self.seq
 
     def get(self, ref):
         e = self.entries.get(self._key(ref))
         return None if e is None or e.released else e
 
     def add(self, e):
-        self.entries[self._key(e.ref)] = e
+        with self.lock:
+            self.entries[self._key(e.ref)] = e
         return e
+
+    def take(self, pred):
+        """Remove and give the entries pred(entry) holds for."""
+        with self.lock:
+            out = [e for e in self.entries.values() if pred(e)]
+            for e in out:
+                self.entries.pop(self._key(e.ref), None)
+        return out
 
     def ending(self, lifetime):
         """Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity)."""
-        out = [e for e in self.entries.values() if e.lifetime[0] == lifetime[0] and e.lifetime[1] is lifetime[1]]
-        for e in out:
-            self.entries.pop(self._key(e.ref), None)
-        return out
+        return self.take(lambda e: e.lifetime[0] == lifetime[0] and e.lifetime[1] is lifetime[1])
 
     def remove(self, e):
-        self.entries.pop(self._key(e.ref), None)
+        with self.lock:
+            self.entries.pop(self._key(e.ref), None)
 
 
 # --------------------------------------------------------------------------------------------- host data <-> Lisse
@@ -146,24 +164,26 @@ class Composition:
     def grant(self, provider_id, operation, policy):
         """Give a provider operation authority of its own (spec/composition.md §4.1): used only by invocations that
         operation makes with authority "provider", decided by `policy` alone (Lisse source, function or callable)."""
-        if provider_id not in self.providers:
-            raise ValueError(f"no provider {provider_id!r}")
-        p = self.providers[provider_id]
-        if operation not in p.effects and operation not in getattr(p, "composites", {}):
-            raise ValueError(f"{provider_id} has no operation {operation!r}")
         if isinstance(policy, str):
             policy = self.run(policy)
-        ctx = Context(self, f"provider:{provider_id}", policy)
-        ctx.grant = (provider_id, operation)
-        old = self.grants.get((provider_id, operation))
-        if old is not None:
-            old.set_policy(_deny_all)
-        self.grants[(provider_id, operation)] = ctx
-        return ctx
+        with self._admin:
+            if provider_id not in self.providers:
+                raise ValueError(f"no provider {provider_id!r}")
+            p = self.providers[provider_id]
+            if operation not in p.effects and operation not in getattr(p, "composites", {}):
+                raise ValueError(f"{provider_id} has no operation {operation!r}")
+            ctx = Context(self, f"provider:{provider_id}", policy)
+            ctx.grant = (provider_id, operation)
+            old = self.grants.get((provider_id, operation))
+            if old is not None:
+                old.set_policy(_deny_all)
+            self.grants[(provider_id, operation)] = ctx
+            return ctx
 
     def revoke(self, provider_id, operation):
         """Withdraw a grant: from the next decision, also for invocations in flight and handles obtained with it."""
-        ctx = self.grants.pop((provider_id, operation), None)
+        with self._admin:
+            ctx = self.grants.pop((provider_id, operation), None)
         if ctx is not None:
             ctx.set_policy(_deny_all)
 
@@ -200,15 +220,19 @@ class Composition:
                     self.table.add(Entry("resource", x, None, provider_id, owner, ("execution", ex)))
                 work.extend(R.nested(x.ref))
 
-    def _release_entry(self, e):
+    def _release_entry(self, e, tables=None):
         """End a handle: a runtime resource's provider is told; a live handle is closed (a writer aborted).
-        Gives awaitables of asynchronous releases."""
+        Gives awaitables of asynchronous releases. tables: the tables to read the resource type's release and names
+        from (unregister gives the ones its provider was registered with; default: the current ones)."""
         e.released = True
         out = []
         try:
             if e.kind == "resource":
-                f = self.rinfo.get(e.ref.type, {}).get("release")
-                r = f(R.to_host(e.ref.ref) if type(e.ref.ref) is not str else e.ref.ref) if f is not None else None
+                t = self._t if tables is None else tables
+                info = t.rinfo.get(e.ref.type, {})
+                f, pid = info.get("release"), info.get("provider")
+                r = f(t.names.to_local(pid, R.to_host(e.ref.ref)) if type(e.ref.ref) is not str else e.ref.ref) \
+                    if f is not None else None
             else:
                 h = e.obj
                 r = None
@@ -288,19 +312,21 @@ class Composition:
     def _ctx_allows(self, ectx, action, ref, args, via, authority):
         from .host import RefValue
         ex, op = ectx._exec, ectx._op
+        t = self._t                     # one registration's tables throughout
         try:
             if not isinstance(ref, RefValue):
                 ref = RefValue(ref[0], R.from_host(ref[1], "a reference"))
+            ref = t.names.from_local(op.provider, ref)       # its own short names: its own types
             st = self._nested_state(ectx, authority, enter=False)
-            own = self.rtypes.get(ref.type, (None,))[0] == op.provider and not R.nested(ref.ref)
-            if own and ref.type not in self.rtypes:
+            own = t.rtypes.get(ref.type, (None,))[0] == op.provider and not R.nested(ref.ref)
+            if own and ref.type not in t.rtypes:
                 return False
             ref = ref if own else self._canonical(ref)
             self._usable(ref, self._authority(ex, st))
             vias = []
             for v in via or ():
-                v = v if isinstance(v, RefValue) else RefValue(v[0], v[1])
-                mine = self.rtypes.get(v.type, (None,))[0] == op.provider and not R.nested(v.ref)
+                v = t.names.from_local(op.provider, v if isinstance(v, RefValue) else RefValue(v[0], v[1]))
+                mine = t.rtypes.get(v.type, (None,))[0] == op.provider and not R.nested(v.ref)
                 vias.append(v if mine else self._canonical(v))     # its own references as it gives them (E7)
         except Fault as f:
             if f.fatal:
@@ -310,6 +336,7 @@ class Composition:
         return d == "allow"
 
     def _run_ext(self, ex, m, st):
+        m = as_plan(m)
         if type(m) is not Extension:
             raise Fault("type", f"expected an Extension, got {describe(m)}")
         if ex.is_async:
@@ -324,30 +351,32 @@ class Composition:
             raise Fault("type", "an operation is named by its full name (\"ns.op\")")
         st = self._nested_state(ectx, authority)
         ex.rt = self
-        vals = _host_in(args, ex)
-        op = self.ops.get(name)
+        t = self._t
+        vals = _host_in(t.names.from_local(ectx._op.provider, args), ex)
+        op = t.ops.get(name)
         if op is not None and op.command is None:            # a composite: a Lisse function of one argument
             ns, local = name.rsplit(".", 1)
-            fn = self._env[ns][local]
-            arg = vals["of"] if set(vals) == {"of"} else vals
-            r = self._run_ext(ex, self.machine.call(fn, [arg]), st)
+            fn = t.env[ns][local]           # given the record, as a native operation is (spec/extension.md §4.2)
+            r = self._run_ext(ex, t.machine.call(fn, [vals]), st)
         else:
             if name in STD_OPS or op is None:
                 raise Fault("no_command", f"this host has no provider operation {name}")
             r = self._request(Invocation(name, vals, st), ex)
-        return _then(r, _out_host)
+        return _then(r, lambda v: t.names.to_local(ectx._op.provider, _out_host(v)))
 
     def _nested_resolve(self, ectx, interface, ref):
         from .host import RefValue
         iface = _iface_id(interface)
         if not isinstance(ref, RefValue):
             raise Fault("type", f"resolve: expected a Ref, got {describe(ref)}")
-        found = self.registry.find(iface, ref.type)
+        t = self._t
+        found = t.registry.find(iface, t.names.resolve(t.names.from_local(ectx._op.provider, ref).type)
+                                or ref.type)
         if found is None:
             raise Fault("no_implementation", f"nothing implements {iface} for {ref.type}")
         out = {}
         for k, opname in sorted(found[1].items()):
-            op = self.ops[opname]
+            op = t.ops[opname]
             bind = {"of": ref} if op.command is None else ({op.targets[0]: ref} if op.targets else {})
             out[k] = {"operation": opname, "bind": bind}
         return out
@@ -357,7 +386,8 @@ class Composition:
         ex.rt = self
         st = ectx._state.enter({"provider": ectx._op.provider, "operation": ectx._op.name,
                                 "principal": ectx.principal}) if ectx._state is not None else State()
-        r = _op_discover(self, ex, st, {"interface": interface, "args": _host_in(args, ex)})
+        r = _op_discover(self, ex, st, {"interface": interface,
+                                        "args": _host_in(self.names.from_local(ectx._op.provider, args), ex)})
         by_handler = {id(o.handler): n for n, o in self.ops.items() if o.command is None}
 
         def names(ds):
@@ -371,8 +401,10 @@ class Composition:
         st = ectx._state.enter({"provider": ectx._op.provider, "operation": ectx._op.name,
                                 "principal": ectx.principal}) if ectx._state is not None else State()
         std = STD_OPS[name]
-        a = self.machine.call(T.CHECK, [_host_in(args, ex), std.command.input, f"{name}: input"])
-        return _then(std.handler(self, ex, st, a), _out_host)
+        pid = ectx._op.provider
+        a = self.machine.call(T.CHECK, [_host_in(self.names.from_local(pid, args), ex), std.command.input,
+                                        f"{name}: input"])
+        return _then(std.handler(self, ex, st, a), lambda v: self.names.to_local(pid, _out_host(v)))
 
     def _stream_of(self, ex, h):
         if type(h) is dict and isinstance(h.get("handle"), StreamHandle):
@@ -389,11 +421,13 @@ class Composition:
             def item(o):
                 if o is NONE:
                     return END
-                return o.value if isinstance(o.value, Bytes) else _out_host(o.value)
+                return o.value if isinstance(o.value, Bytes) else self.names.to_local(ectx._op.provider,
+                                                                                         _out_host(o.value))
             return _then(_op_read(self, ex, st, {"stream": h}), item)
         if method == "write":
             ex.rt = self
-            return _op_write(self, ex, st, {"stream": h, "item": _host_in(other, ex)})
+            return _op_write(self, ex, st, {"stream": h,
+                                            "item": _host_in(self.names.from_local(ectx._op.provider, other), ex)})
         if method == "close":
             return _op_close(self, ex, st, {"stream": h})
         if method == "abort":
@@ -410,12 +444,13 @@ class Composition:
         ex = ectx._exec
         if not isinstance(w, Watch) or not ex.sees(w):
             raise Fault("closed", "not a watch of this execution")
+        out = lambda v: self.names.to_local(ectx._op.provider, _out_host(v))     # noqa: E731
         if after is None:
-            return _out_host(_op_snapshot(self, ex, ectx._state, {"watch": w}))
-        return _then(_op_next(self, ex, ectx._state, {"watch": w, "after": after}), _out_host)
+            return out(_op_snapshot(self, ex, ectx._state, {"watch": w}))
+        return _then(_op_next(self, ex, ectx._state, {"watch": w, "after": after}), out)
 
     # composites and provider authority in Lisse ---------------------------------------------------------------
-    def _composite(self, src, provider_id, local, full):
+    def _composite(self, src, provider_id, local, full, t):
         """A composite operation's function: its source is evaluated with an `extension.as_provider` bound to a token
         only the host holds (so only the composite's own code reaches its grant, lexically: a callback the caller
         gives it was made outside and never does), and wrapped so what it gives runs one invocation deeper in the
@@ -423,11 +458,11 @@ class Composition:
         from .hosting import std_env
         tok = _FrameToken(provider_id, local, full)
         ext = std_env()["extension"]
-        mine = dict(self._env["extension"])
-        mine["as_provider"] = self.machine.call(ext["_as_provider_of"], [tok, STD_OPS["extension.as_provider"].command])
+        mine = dict(t.env["extension"])
+        mine["as_provider"] = t.machine.call(ext["_as_provider_of"], [tok, STD_OPS["extension.as_provider"].command])
         values = {"extension": mine}
-        fn = self.run(src, values) if isinstance(src, str) else self.evaluate(src, values)
-        return self.machine.call(ext["_framed"], [fn, tok, STD_OPS["std.frame"].command])
+        fn = self._evaluate_in(t, self.parse(src) if isinstance(src, str) else src, values)
+        return t.machine.call(ext["_framed"], [fn, tok, STD_OPS["std.frame"].command])
 
     def _implements(self, rtype, iface):
         info = self.rinfo.get(rtype)
@@ -464,6 +499,13 @@ def _op_frame(rt, ex, st, a):
     if st is not None and len(st.frames) >= FRAME_DEPTH_MAX:
         raise Fault("limit", f"{tok.full}: composite operations nested more than {FRAME_DEPTH_MAX} deep")
     ctx = rt._authority(ex, st)
+    if st is not None and st.restrictions and (tok.provider, tok.local) in rt.grants:
+        # a composite with a grant of its own may act outside the restrictions around it (extension.as_provider
+        # drops them: authorities never merge), so they decide its entry, as an operation (its declared readonly
+        # and action); without a grant every invocation it makes is decided under them anyway
+        op = rt._t.ops.get(tok.full)
+        if op is None or rt._decide(ex, st, op, {}, [], restrictions_only=True) != "allow":
+            raise Fault("denied", f"{tok.full} is denied by a restriction around it (it has authority of its own)")
     frame = {"provider": tok.provider, "operation": tok.full, "principal": _principal(ctx), "token": tok}
     return rt._run_ext(ex, a["computation"], (st or State()).enter(frame))
 
@@ -528,13 +570,14 @@ def _conversions_for(rt, c):
 @_std("resource.convert", "{ref: Any, to: Str}")
 def _op_convert(rt, ex, st, a):
     from .host import RefValue
-    ref, to = _ref_arg(a["ref"], "resource.convert"), a["to"]
+    ref, to = _ref_arg(a["ref"], "resource.convert"), rt._tname(a["to"])
 
     def g():
         c = yield from rt._canon_g(ref)
         cands = [(pid, src) for pid, src in rt.conv.get(to, ()) if src == c.type or rt._implements(c.type, src)]
         if len(cands) > 1:
-            want = rt.registry.prefer.get(("convert:" + to, c.type))
+            want = next((w for t in rt.names.spellings(to) for w in [rt.registry.preferred("convert:" + t, c.type)]
+                         if w is not None), None)
             cands = [x for x in cands if x[0] == want]
             if len(cands) != 1:
                 raise Fault("ambiguous", f"several conversions of {c.type} to {to} and no preference")
@@ -560,6 +603,7 @@ def _handle_op(rt, ex, st, name, action, ref, args, owner_only=True):
     """A decided standard operation on a handle: the entry, after the owner/access rule and the policy."""
     ctx = rt._authority(ex, st)
     op = Operation(name, "std", action, ("ref",), False, None, None)
+    ref = type(ref)(rt._tname(ref.type), ref.ref)          # a qualified spelling names the same handle
     e = rt.table.get(ref) if ref.type in rt.rinfo and rt.rinfo[ref.type].get("runtime") else None
     if e is None or not (e.is_owner(ctx) if owner_only else e.accessible(ctx)):
         raise Fault("denied", refusal(op, "deny"))
@@ -661,8 +705,7 @@ def _op_export(rt, ex, st, a):
     if getattr(h, "closed", False):
         raise Fault("closed", "handle.export: the handle is closed")
     ctx = rt._authority(ex, st)
-    rt.table.seq += 1
-    ref = RefValue(HANDLE_TYPE, rt.table.seq)
+    ref = RefValue(HANDLE_TYPE, rt.table.next_id())
     op = Operation("handle.export", "std", "handle.export", ("ref",), False, None, None)
     rt._check(ex, st, op, {"ref": ref}, [ref])
     rt.table.add(Entry("live", ref, h, None, ctx, ("execution", ex)))

@@ -1,0 +1,122 @@
+// A test fixture for the generic web frontend (index.html): the explorer of experience.lis, rebuilt with every
+// hint of the vocabulary (findings/BRIEF.md, findings/frontend.md) so they can be rendered and judged. Served by
+// findings/serve_demo.py. Features (features/*.lis) plug in exactly as in experience.lis.
+//
+// It is a copy rather than an override: ux.override can't reach the `entries` collection of a folder below the
+// root (paths through collections are refused, their items are built when read), so hints on every folder's table
+// can only be set by whoever writes `folder`.
+
+let base = experience.base;
+let under = experience.under;
+let extra = experience.extra;
+
+// what a name looks like: its extension, a type name and an icon name (content semantics: the experience's job)
+let ext = name => (let parts = split(name, "."); if len(parts) < 2 || parts[0] == "" && len(parts) == 2 then ""
+                   else lower(parts[len(parts) - 1]));
+let types = {md: ["Markdown", "file-text"], txt: ["Text", "file-text"], csv: ["Spreadsheet", "file-spreadsheet"],
+             py: ["Python", "file-code"], js: ["JavaScript", "file-code"], json: ["JSON", "file-code"],
+             html: ["HTML", "file-code"], css: ["CSS", "file-code"], png: ["PNG image", "file-image"],
+             svg: ["SVG image", "file-image"], m3u: ["Playlist", "file-audio"], zip: ["Archive", "file-archive"]};
+let type_of = e => if e.kind == "dir" then ["Folder", "folder"] else if e.kind == "link" then ["Link", "link"]
+  else (let x = ext(e.name); if has(types, x) then types[x] else ["File", "file"]);
+
+// well-known folder names get their own icon (as Dolphin's places do)
+let places_icons = {Documents: "documents", Downloads: "download", Pictures: "pictures", Music: "music",
+                    Videos: "videos", Desktop: "desktop", Projects: "code"};
+let folder_icon = name => if has(places_icons, name) then places_icons[name] else "folder";
+
+// stat, raw: numbers stay numbers, the frontend formats them (hints format bytes / date)
+let details = s => {kind: s.kind, size: match s.size { known(n) => n, _ => null },
+                    modified: match s.modified { known(t) => t, _ => null }};
+let details_hints = {format: "kv", formats: {size: "bytes", modified: "date"}};
+
+let preview = (e, name) => (let x = ext(name);
+  if x == "md" then ux.information({id: "content", title: "Preview", value: fs.get({of: e.ref}), hints: {format: "markdown"}})
+  else if x == "svg" then ux.information({id: "content", title: "Preview", value: fs.get({of: e.ref}), hints: {format: "image"}})
+  else ux.information({id: "content", title: "Content", value: fs.get({of: e.ref}), hints: {format: "text"}}));
+
+// the folders from the root to dir, as chips
+let location = (dir, root) => (let rel = if dir == root then "" else replace(dir, root + "/", "");
+  concat([[base(root)], if rel == "" then [] else split(rel, "/")]));
+
+let file = (dir, e, feats, root) => (let t = type_of(e); ux.group({id: e.name, title: e.name, icon: t[1],
+  children: concat([[
+    ux.information({id: "details", title: "Details", value: Extension.map(fs.stat({of: e.ref}), details),
+                    hints: details_hints}),
+    ux.information({id: "type", title: "Type", value: t[0], hints: {format: "badge"}}),
+    ux.information({id: "location", title: "Location", value: location(dir, root), hints: {format: "chips"}}),
+    preview(e, e.name),
+    ux.action({title: "Edit", description: "replace the content", effect: (text: Str) => experience.write_text(e.ref, text),
+               inputs: {text: {title: "Content"}},
+               hints: {multiline: ["text"], prefill: {text: "content"}, primary: true, placement: "toolbar",
+                       shortcut: "Ctrl+E"}}),
+    ux.action({title: "Rename", effect: (name: Str) => fs.rename({of: e.ref, to: under(dir, name)}),
+               inputs: {name: {title: "New name", default: e.name}}, hints: {shortcut: "F2", placement: "toolbar"}}),
+    ux.action({title: "Checksum", description: "a hash of the content", effect: fs.hash @ {of: e.ref},
+               inputs: {algorithm: {title: "Algorithm", options: ["sha256", "sha1", "md5"], default: "sha256"}},
+               hints: {placement: "menu", result: "text"}}),
+    ux.action({title: "Delete", effect: fs.remove @ {of: e.ref}, confirm: true,
+               hints: {shortcut: "Delete", placement: "toolbar"}})
+  ], extra(feats, "file", [dir, e, root])])}));
+
+// tags and rating come from features/tags.lis when it is loaded (empty cells otherwise): a feature can't add a column
+let entries_hints = {layout: "table", columns: ["details.size", "details.modified", "type", "tags", "rating"],
+                     sort: {by: "title", descending: false}};
+
+letrec folder = (path, title, feats, root) => (let here = ref("File", path); ux.group({id: base(path), title: title,
+  icon: if path == root then "home" else folder_icon(title), children: concat([[
+    ux.collection({id: "entries", title: "Entries", items: fs.list({of: here}), key: e => e.name,
+                   item: e => if e.kind == "dir" then folder(e.ref.ref, e.name, feats, root) else file(path, e, feats, root),
+                   hints: entries_hints}),
+    ux.information({id: "type", title: "Type", value: "Folder", hints: {format: "badge"}}),
+    ux.information({id: "details", title: "Details", value: Extension.map(fs.stat({of: here}), details), hints: details_hints}),
+    ux.action({title: "New folder", effect: fs.mkdir_in @ {of: here}, inputs: {name: {title: "Name"}},
+               hints: {placement: "toolbar", shortcut: "F10"}}),
+    ux.action({title: "New file", effect: (name: Str, text: Str = "") => experience.write_text(under(path, name), text),
+               inputs: {name: {title: "Name"}, text: {title: "Content"}}, hints: {multiline: ["text"], placement: "toolbar"}}),
+    ux.action({title: "Find", description: "entries whose name matches a glob (* and ?)", effect: fs.find @ {of: here},
+               inputs: {name: {title: "Name", default: "*"}, max_depth: {title: "Depth"}},
+               hints: {placement: "toolbar", shortcut: "Ctrl+Shift+F", result: "table"}}),
+    ux.action({title: "Grep", description: "lines holding some text", effect: fs.grep @ {of: here},
+               inputs: {text: {title: "Text"}}, hints: {placement: "menu", result: "table"}}),
+    ux.action({title: "Disk usage", effect: fs.du @ {of: here}, hints: {placement: "menu", result: "table"}}),
+    ux.action({title: "Delete folder", description: "only an empty one", effect: fs.remove @ {of: here},
+               confirm: true, hints: {placement: "menu", shortcut: "Delete"}})
+  ], extra(feats, "folder", [path, root])])}));
+
+// Places: the root's folders, as a sidebar. Each place is the folder's node again, at another path (places/...):
+// there is no way to say "this is the node at entries/Documents" (no links between nodes).
+let places = (root, feats) => ux.group({id: "places", title: "Places", icon: "places", hints: {role: "sidebar"},
+  children: [ux.collection({id: "folders", title: "Folders",
+    items: Extension.map(fs.list({of: ref("File", root)}), es => filter(es, e => e.kind == "dir")), key: e => e.name,
+    item: e => folder(e.ref.ref, e.name, feats, root)})]});
+
+// Recent: the ten files changed last (find, then stat each: no "find by date")
+let recent = (root, feats) => ux.group({id: "recent", title: "Recent", icon: "clock", hints: {role: "sidebar", collapsed: true},
+  children: [ux.collection({id: "files", title: "Recently modified",
+    items: do Extension {
+      found <- fs.find({of: ref("File", root), name: "*"});
+      files <- Extension.pure(filter(found.items, i => i.kind == "file"));
+      stats <- traverse(files, i => Extension.map(fs.stat({of: i.ref}), s => {ref: i.ref, name: s.name,
+                 t: match s.modified { known(t) => t, _ => 0 }}), Extension);
+      take(reverse(sort_by(stats, s => s.t)), 10)
+    },
+    key: s => s.ref.ref,
+    item: s => (let parts = split(s.ref.ref, "/"); let dir = join(take(parts, len(parts) - 1), "/");
+      file(dir, {ref: s.ref, name: s.name, kind: "file"}, feats, root)),
+    hints: {layout: "list", columns: ["details.modified"], group_by: "details.modified",
+            sort: {by: "details.modified", descending: true}}})]});
+
+// Storage: a panel with what the tree holds
+let storage = root => ux.group({id: "storage", title: "Storage", icon: "drive", hints: {role: "panel", collapsed: true},
+  children: [
+    ux.information({id: "used", title: "Used", value: Extension.map(fs.du({of: ref("File", root)}), d => d.bytes),
+                    hints: {format: "bytes"}}),
+    ux.information({id: "counts", title: "Contents", value: Extension.map(fs.du({of: ref("File", root)}),
+                    d => {files: d.files, folders: d.dirs}), hints: {format: "kv"}})]});
+
+let app = (root, feats = []) => (
+  let top = folder(root, base(root), feats, root);
+  let b = ux.body(top);
+  ux.group({id: b.id, title: "Home", icon: "home", children: concat([b.children,
+    [places(root, feats), recent(root, feats), storage(root)], extra(feats, "root", [root])])}));

@@ -10,16 +10,18 @@ interfaces, live handles and the standard operations. Mixed into Runtime (runtim
 
 import asyncio
 import inspect
+import math
 import os
 import urllib.parse
 
-from .values import Fault, Tagged, NONE, Extension, Partial, Native, describe, quote, well_formed
+from .values import Fault, Tagged, NONE, NOPAY, Extension, Partial, Native, describe, quote, well_formed, norm
 from . import types as T
 from . import stdlib as S
-from .plans import Command, Invocation, Approval, State, steps, from_host, to_host, _Reader
+from .textlib import MAX_TIME
+from .plans import Command, Composite, Invocation, Approval, State, Turn, PAUSE, as_plan, steps, from_host, to_host, _Reader
 from .extension import (Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader,
                         Writer, END, Bytes, Handle, Promise, StreamHandle, evaluate_policy, intersect,
-                        ASYNC_EXECUTION)
+                        ASYNC_EXECUTION, composite_decl)
 
 CHAIN_MAX = 64          # locations above a resource a host follows (spec/composition.md §1.3)
 
@@ -37,6 +39,116 @@ def _provenance(state):
 STD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std")
 STD_NAMESPACES = ("extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle", "ux")
 HANDLE_TYPE = "std:Handle"          # references to exported live handles (spec/composition.md §2)
+NAME_DEPTH = 256                    # how deep the provider boundary looks for references to rename
+
+
+# ------------------------------------------------------------------------------------ resource type names
+
+class TypeNames:
+    """The names of the registered resource types (spec/extension.md §5.1). A provider declares a short name
+    ("Session"); its qualified name is its namespace, a colon and that name ("git:Session", the form interface ids
+    have, which `Ref<git:Session>` reads). A type's canonical name, the one
+    canonical references, policies and results carry, is its short name while only one registered provider declares
+    that short name, and its qualified name otherwise. A spelling is resolved to a canonical name: the qualified
+    name always, the short name when it is unique, and, for a provider's own declarations and the data it gives, its
+    own short names first. An ambiguous short name is the fault `ambiguous`, naming the qualified alternatives."""
+
+    def __init__(self, providers=()):
+        self.names = {HANDLE_TYPE: HANDLE_TYPE}     # spelling -> canonical name
+        self.qualified = {HANDLE_TYPE: HANDLE_TYPE}  # canonical name -> qualified name
+        self.owner = {}                              # canonical name -> (provider id, short name)
+        self.local = {}                              # provider id -> {short name: canonical name}
+        self.ambiguous = {}                          # short name -> [qualified names]
+        by_short = {}
+        for p in sorted(providers, key=lambda p: p.id):
+            self.local[p.id] = {}
+            for s in p.resource_types:
+                by_short.setdefault(s, []).append(p)
+        for s, ps in by_short.items():
+            for p in ps:
+                q = f"{p.namespace}:{s}"
+                n = s if len(ps) == 1 else q
+                self.names[q] = self.names[n] = n
+                self.qualified[n], self.owner[n] = q, (p.id, s)
+                self.local[p.id][s] = n
+            if len(ps) > 1:
+                self.ambiguous[s] = sorted(f"{p.namespace}:{s}" for p in ps)
+
+    def resolve(self, name, provider=None):
+        """The canonical name `name` spells (provider: whose short names come first), None for a name that isn't a
+        registered resource type, or the fault `ambiguous`."""
+        if provider is not None:
+            n = self.local.get(provider, {}).get(name)
+            if n is not None:
+                return n
+        n = self.names.get(name)
+        if n is None and name in self.ambiguous:
+            raise Fault("ambiguous", f"the resource type {quote(name)} is ambiguous: several providers declare it "
+                        f"(name one of {', '.join(self.ambiguous[name])})")
+        return n
+
+    def spellings(self, n):
+        """Every name that resolves to canonical name n (outside a provider's own declarations)."""
+        q = self.qualified.get(n)
+        return [n] if q is None or q == n else [n, q]
+
+    def short_of(self, n):
+        """The short name of canonical name n when it is ambiguous (n is then qualified), else None."""
+        o = self.owner.get(n)
+        return o[1] if o is not None and o[1] in self.ambiguous else None
+
+    def view(self, provider):
+        return _NamesView(self, provider)
+
+    # the provider boundary: a provider names its own types by their short names, in and out -------------------
+    def to_local(self, provider, x, depth=0):
+        """Host data for `provider`: its own references named by their short names (the others canonical)."""
+        if not self.ambiguous or depth > NAME_DEPTH:
+            return x
+        t = type(x)
+        if t is list or t is tuple:
+            return [self.to_local(provider, y, depth + 1) for y in x]
+        if t is dict:
+            return {k: self.to_local(provider, v, depth + 1) for k, v in x.items()}
+        if t is Tagged and x.has_value:
+            return Tagged(x.tag, self.to_local(provider, x.value, depth + 1))
+        if t is _RefValue():
+            o = self.owner.get(x.type)
+            return _RefValue()(o[1] if o is not None and o[0] == provider else x.type,
+                               self.to_local(provider, x.ref, depth + 1))
+        return x
+
+    def from_local(self, provider, x, depth=0):
+        """Host data from `provider`: its own short names read as its own types' canonical names."""
+        if not self.ambiguous or depth > NAME_DEPTH:
+            return x
+        t = type(x)
+        if t is list or t is tuple:
+            return [self.from_local(provider, y, depth + 1) for y in x]
+        if t is dict:
+            return {k: self.from_local(provider, v, depth + 1) for k, v in x.items()}
+        if t is Tagged and x.has_value:
+            return Tagged(x.tag, self.from_local(provider, x.value, depth + 1))
+        if t is _RefValue():
+            return _RefValue()(self.local.get(provider, {}).get(x.type, x.type),
+                               self.from_local(provider, x.ref, depth + 1))
+        return x
+
+
+class _NamesView:
+    """TypeNames as one provider reads its declarations (its own short names first)."""
+
+    def __init__(self, names, provider):
+        self.base, self.provider, self.ambiguous = names, provider, names.ambiguous
+
+    def resolve(self, name):
+        return self.base.resolve(name, self.provider)
+
+    def spellings(self, n):
+        return self.base.spellings(n)
+
+    def short_of(self, n):
+        return self.base.short_of(n)
 
 
 # --------------------------------------------------------------------------------------- standard operations
@@ -119,24 +231,21 @@ def _op_resolve(rt, ex, st, a):
     ref = a["ref"]
     if not isinstance(ref, RefValue):
         raise Fault("type", f"interfaces.resolve: expected a Ref, got {describe(ref)}")
-    found = rt.registry.find(iface, ref.type)
+    t = rt._t                   # one registration's tables throughout (another thread may register meanwhile)
+    found = t.registry.find(iface, t.names.resolve(ref.type) or ref.type)
     if found is None:
         raise Fault("no_implementation", f"nothing implements {iface} for {ref.type}")
     provider, ops = found
     out = {}
     for k, opname in sorted(ops.items()):
-        op = rt.ops[opname]
-        if op.command is None:          # a composite operation: a Lisse function, given the reference first
-            out[k] = _bind_first(rt, op.handler, ref)
+        op = t.ops[opname]
+        if op.command is None:          # a composite operation: given the reference as `of`, like a native one
+            out[k] = Partial(op.handler, {"of": ref})
         elif op.targets:
             out[k] = Partial(op.command, {op.targets[0]: ref})
         else:
             out[k] = op.command
     return out
-
-
-def _bind_first(rt, fn, ref):
-    return rt.machine.call(rt._std_env["extension"]["_bind1"], [fn, ref])
 
 
 def refusal(op, d):
@@ -154,12 +263,23 @@ def _op_discover(rt, ex, st, a):
     if type(args) is not dict:
         raise Fault("type", f"interfaces.discover: the arguments are a record, got {describe(args)}")
     found = []                  # (the implementation's operations, [(op, its checked arguments)] the args fit)
-    for rtype, provider, ops in rt.registry.all_of(iface):
+    t = rt._t                   # one registration's tables throughout
+    for rtype, provider, ops in t.registry.all_of(iface):
         applicable = []         # judged: the operations these arguments fit; the others are left to their calls
         for k, opname in sorted(ops.items()):
-            op = rt.ops[opname]
+            op = t.ops[opname]
             if op.command is None:
-                continue                # composite: decided invocation by invocation
+                # a composite applies when args meet its declared input (any args without one); it isn't decided
+                # as a whole (each invocation it makes is), except by restrictions when it has a grant (judge)
+                if op.handler.input is not None:
+                    try:
+                        rt.machine.call(T.CHECK, [args, op.handler.input, f"{op.name}: input"])
+                    except Fault as f:
+                        if f.fatal:
+                            raise
+                        continue
+                applicable.append((op, None))
+                continue
             try:
                 full = rt.machine.call(T.CHECK, [args, op.command.input, f"{op.name}: input"])
             except Fault as f:
@@ -175,6 +295,12 @@ def _op_discover(rt, ex, st, a):
         for ops, applicable in found:
             ok = True
             for op, full in applicable:
+                if op.command is None:
+                    if (op.provider, op.local) in rt.grants and \
+                            rt._decide(ex, st, op, {}, [], restrictions_only=True) != "allow":
+                        ok = False
+                        break
+                    continue
                 try:
                     full, resources = rt._targets(op, full, known, rt._authority(ex, st))
                 except Fault as f:      # applicable, and its target refused: as refused as by the policy (no
@@ -186,13 +312,14 @@ def _op_discover(rt, ex, st, a):
                     ok = False
                     break
             if ok:
-                out.append({k: rt.ops[n].command if rt.ops[n].command is not None else rt.ops[n].handler
+                out.append({k: t.ops[n].command if t.ops[n].command is not None else t.ops[n].handler
                             for k, n in sorted(ops.items())})
         return out
     if ex.is_async:
         # a provider process's canonicalization is awaited, as an invocation's is (_request): asked synchronously
         # under execute_async it would be refused whenever that provider is busy, and the implementation dropped
-        pre = [x for _, applicable in found for op, full in applicable for x in rt._async_targets(op, full)]
+        pre = [x for _, applicable in found for op, full in applicable if op.command is not None
+               for x in rt._async_targets(op, full)]
         if pre:
             async def canonical_first():
                 return judge(await rt._aknown(pre))
@@ -245,9 +372,10 @@ def _op_availability(rt, ex, st, a):
                     raise
                 out.append("denied")
                 continue
-            d = rt._decide(ex, st, op, full, resources, hypothetical=True)
-            # a policy reading an input not given yet fails, and a failing policy denies: that deny says nothing
-            out.append("allowed" if d == "allow" else "ask" if d == "ask" else "unknown" if pending else "denied")
+            d = rt._decide(ex, st, op, full, resources, hypothetical=True, tell_failure=pending)
+            # a policy reading an input not given yet fails: that failure says nothing (#unknown); a policy that
+            # answered deny on what is known did refuse
+            out.append("allowed" if d == "allow" else "ask" if d == "ask" else "unknown" if d == "failed" else "denied")
         for d in ("denied", "unknown", "ask"):
             if d in out:
                 return Tagged(d)
@@ -346,6 +474,12 @@ def _item_in(rt, x):
     return from_host(rt.machine, x, T.ANY, "stream item")
 
 
+def _provider_of(h):
+    """The provider whose operation gave live handle h (None: the host's own)."""
+    au = getattr(h, "auth", None)
+    return au.op.provider if au is not None else None
+
+
 def _item_out(x):
     """An item for a provider's writer: a host copy (to_host) with Bytes as bytes, at any depth (iterative)."""
     if isinstance(x, Bytes):
@@ -417,7 +551,7 @@ def _op_read(rt, ex, st, a):
 
     def done(x):
         _reauthorize(rt, h, "read", st)          # again after any wait: nothing is delivered after revocation
-        return NONE if x is END else Tagged("some", _item_in(rt, x))
+        return NONE if x is END else Tagged("some", _item_in(rt, rt.names.from_local(_provider_of(h), x)))
     return _maybe_await(ex, "read", _provider_call("read", h.end.read), done)
 
 
@@ -425,7 +559,8 @@ def _op_read(rt, ex, st, a):
 def _op_write(rt, ex, st, a):
     h = _live_stream(a["stream"], "write", "writer")
     _reauthorize(rt, h, "write", st)
-    return _maybe_await(ex, "write", _provider_call("write", h.end.write, _item_out(a["item"])), lambda _: None)
+    item = rt.names.to_local(_provider_of(h), _item_out(a["item"]))
+    return _maybe_await(ex, "write", _provider_call("write", h.end.write, item), lambda _: None)
 
 
 @_std("stream.close", "{stream: Any}")
@@ -482,6 +617,12 @@ def _op_pipe(rt, ex, st, a):
             elif hasattr(r, "close"):
                 r.close()
 
+    def moved(x):
+        """An item from the source's provider for the destination's: each names its own types by short names."""
+        if not rt.names.ambiguous:
+            return _item_out(x)
+        return rt.names.to_local(_provider_of(dst), rt.names.from_local(_provider_of(src), _item_out(x)))
+
     def step_sync():
         n = 0
         while True:
@@ -496,7 +637,7 @@ def _op_pipe(rt, ex, st, a):
             if x is END:
                 break
             check()
-            w = _provider_call("copy", dst.end.write, _item_out(x))
+            w = _provider_call("copy", dst.end.write, moved(x))
             if inspect.isawaitable(w):
                 if hasattr(w, "close"):
                     w.close()
@@ -528,7 +669,7 @@ def _op_pipe(rt, ex, st, a):
             if x is END:
                 break
             check()
-            w = _provider_call("copy", dst.end.write, _item_out(x))
+            w = _provider_call("copy", dst.end.write, moved(x))
             if inspect.isawaitable(w):
                 await _provider_await("copy", w)
             n += 1
@@ -558,7 +699,8 @@ def _op_pipe(rt, ex, st, a):
 
 def _state_of(rt, w, what, st):
     _reauthorize(rt, w, what, st)
-    return {"revision": w.cell.revision, "value": from_host(rt.machine, w.cell.value, T.ANY, what)}
+    value = rt.names.from_local(_provider_of(w), w.cell.value)
+    return {"revision": w.cell.revision, "value": from_host(rt.machine, value, T.ANY, what)}
 
 
 @_std("watch.snapshot", "{watch: Any}")
@@ -585,6 +727,7 @@ def _op_next(rt, ex, st, a):
 def _op_first_change(rt, ex, st, a):
     """Run two Extensions concurrently; the first to finish wins, the other is cancelled."""
     _need_async(ex, "watch.next on a zip")
+    a = {k: as_plan(a[k]) for k in ("a", "b")}
     for k in ("a", "b"):
         if type(a[k]) is not Extension:
             raise Fault("type", f"watch.first_change: {k} is an Extension, got {describe(a[k])}")
@@ -610,9 +753,10 @@ def _need_async(ex, what):
 @_std("async.spawn", "{computation: Any}")
 def _op_spawn(rt, ex, st, a):
     _need_async(ex, "async.spawn")
-    if type(a["computation"]) is not Extension:
-        raise Fault("type", f"async.spawn: expected an Extension, got {describe(a['computation'])}")
-    p = rt._spawn(ex, a["computation"], st)
+    m = as_plan(a["computation"])
+    if type(m) is not Extension:
+        raise Fault("type", f"async.spawn: expected an Extension, got {describe(m)}")
+    p = rt._spawn(ex, m, st)
     return {"cancel": Partial(STD_OPS["async.cancel"].command, {"promise": p}), "promise": p}
 
 
@@ -738,6 +882,31 @@ def _op_fail(rt, ex, st, a):
 @_std("async.timeout", "{seconds: Num}")
 def _op_timeout(rt, ex, st, a):
     raise Fault("timeout", f"the computation took more than {a['seconds']} s")
+
+
+@_std("time.now", "{}")
+def _op_now(rt, ex, st, a):
+    """The current time (spec/text.md §7): seconds since 1970-01-01T00:00Z, from the runtime's clock. Judged like a
+    provider's operation: action time.read, read-only, by the context's policy and the restrictions around it; on
+    a plain Host's runtime, by the restrictions then its authorize."""
+    from .runtime import host_fault
+    from .host import HostCall
+    op = Operation("time.now", "", "time.read", (), False, None, STD_OPS["time.now"].command, readonly=True)
+    rt._check(ex, st, op, {}, [])
+    if not rt._own_host:
+        try:
+            rt.host.check(HostCall("time.now", {}, ex.context))
+        except Fault as f:
+            raise host_fault(f) from None
+    try:
+        t = rt.clock()
+    except Fault as f:
+        raise host_fault(f) from None
+    except Exception as e:
+        raise Fault("failed", f"time.now failed: {type(e).__name__}: {e}") from e
+    if type(t) not in (int, float) or not math.isfinite(t) or abs(t) > MAX_TIME:
+        raise Fault("failed", f"time.now: the clock gave {t!r:.100}, not seconds since 1970 (at most ±{MAX_TIME})")
+    return norm(t)
 
 
 # --------------------------------------------------------------------------------------------- pure natives
@@ -871,7 +1040,6 @@ def std_env():
             mod = m.run(e, Env({"native": prim.get(ns, {})}, m.globals, top=True))
             record.update(mod)
         env[ns] = record
-    env["extension"]["_bind1"] = lisse.machine(env).run(prepare(lisse.parse("(f, x) => () => f(x)")))
     env["extension"]["_framed"] = lisse.machine(env).run(prepare(lisse.parse(
         "(f, t, frame) => x => frame({token: t, computation: f(x)})")))
     env["extension"]["_as_provider_of"] = lisse.machine(env).run(prepare(lisse.parse(
@@ -883,32 +1051,71 @@ def std_env():
 # -------------------------------------------------------------------------------------------- the mixin
 
 def _info_native(rt):
-    """resource.info(type): what the domain snapshot says of a resource type (spec/composition.md §1.2)."""
+    """resource.info(type): what the domain snapshot says of a resource type (spec/composition.md §1.2). rt: the
+    tables (_Tables) it is built into, whose names, types and registry it reads."""
     def info(t):
         if type(t) is not str:
             raise Fault("type", f"resource.info: expected a resource type (Str), got {describe(t)}")
-        i = rt.rinfo.get(t)
+        t = rt.names.resolve(t)
+        i = rt.rinfo.get(t) if t is not None else None
         if i is None:
             return NONE
         ifaces = sorted({iface for (iface, rtype) in rt.registry.impls if rtype == t} | set(i.get("interfaces", ())))
         return Tagged("some", {"hierarchical": i.get("parent") is not None or t in rt.conv,
                                "identity": i.get("identity", "location"), "interfaces": ifaces,
-                               "provider": i.get("provider", ""), "runtime": bool(i.get("runtime"))})
+                               "provider": i.get("provider", ""), "runtime": bool(i.get("runtime")),
+                               "name": t, "qualified": rt.names.qualified.get(t, t)})
     return Native("resource.info", [("type", True)], info, False)
 
 
-from .composition import Composition, HandleTable  # noqa: E402  (after the standard operations it builds on)
+from .composition import Composition, HandleTable, _deny_all  # noqa: E402  (after the standard operations it builds on)
+
+
+class _Tables:
+    """What registering or unregistering a provider changes, built whole and then published as one object (an atomic
+    swap: spec/embedding.md §6): an execution or evaluation on another thread reads either the old tables or the new
+    ones, never a mix. The canonicalization caches belong to the tables they were computed with."""
+    __slots__ = ("host", "ops", "rtypes", "registry", "rinfo", "conv", "names", "canon_cache", "chain_cache", "env",
+                 "machine", "modules")
+
+    def __init__(self):
+        self.host, self.ops, self.rtypes, self.registry = None, {}, {}, Registry()
+        self.names = TypeNames()        # resource type names: spelling -> canonical name (spec/extension.md §5.1)
+        self.rinfo, self.conv, self.canon_cache, self.chain_cache = {}, {}, {}, {}
+        self.env, self.machine, self.modules = {}, None, None
+
+
+def _table_field(name):
+    def get(self):
+        return getattr(self._t, name)
+
+    def set_(self, v):
+        setattr(self._t, name, v)
+    return property(get, set_)
 
 
 class Hosting(Composition):
-    """Providers, contexts and execution with policies. Runtime.__init__ calls _hosting_init."""
+    """Providers, contexts and execution with policies. Runtime.__init__ calls _hosting_init.
+
+    Threads (spec/embedding.md §6): `_admin` (reentrant) serialises the administrative changes (register,
+    unregister, prefer, grant, revoke), which build new tables without publishing them until they are complete;
+    `_swap` (held only for a few dictionary operations, never while Lisse or provider code runs) publishes them, and
+    is what an invocation holds while it looks its operation up and marks its provider as used by its execution, so
+    unregister's "is it in use?" and the swap are one step for every other thread."""
+
+    host, ops, rtypes, registry = (_table_field(n) for n in ("host", "ops", "rtypes", "registry"))
+    rinfo, conv, _canon_cache, _chain_cache = (_table_field(n) for n in ("rinfo", "conv", "canon_cache", "chain_cache"))
+    names = _table_field("names")
+    _env, machine, modules = (_table_field(n) for n in ("env", "machine", "modules"))
 
     def _hosting_init(self, host):
-        self.providers, self.ops, self.registry, self.rtypes = {}, {}, Registry(), {}
-        self.rinfo, self.conv = {}, {}          # type -> its declaration; target type -> [(provider, source)]
+        import threading
+        self._t = _Tables()
+        self._admin, self._swap = threading.RLock(), threading.Lock()
+        self._live = set()                      # the executions in flight (each with the providers it used)
+        self.providers = {}
         self.grants = {}                        # (provider id, local operation) -> its Context (runtime.grant)
         self.table = HandleTable()
-        self._canon_cache, self._chain_cache = {}, {}
         self.audit = None
         self._own_host = host is None
         self._std_env = std_env()
@@ -916,33 +1123,73 @@ class Hosting(Composition):
     # ----------------------------------------------------------------------------------- administration
     def register(self, provider):
         """Install a provider (trusted, administrative): its operations appear in its namespace, its resource types
-        join the domain, its implementations join the registry. Registering resets loaded modules."""
-        from .host import Host, allow_all
+        join the domain, its implementations join the registry. Registering resets loaded modules. Atomic: if the
+        new tables can't be built, nothing changed."""
         if not isinstance(provider, Provider) and not hasattr(provider, "manifest"):
             raise TypeError("register takes a lisse.Provider (or a process provider)")
         if not self._own_host:
             raise TypeError("this runtime was made with its own Host: providers need Runtime() without one")
-        if provider.id in self.providers:
-            raise ValueError(f"provider {provider.id!r} is already registered")
-        if provider.namespace in STD_NAMESPACES or provider.namespace in _std_op_namespaces():
-            raise ValueError(f"provider {provider.id!r}: {provider.namespace!r} is a standard namespace")
-        for p in self.providers.values():
-            if p.namespace == provider.namespace:
-                raise ValueError(f"providers {p.id!r} and {provider.id!r} both use the namespace {p.namespace!r}")
-        for rt in provider.resource_types:
-            if rt in self.rtypes:
-                raise ValueError(f"resource type {rt!r} is already defined by {self.rtypes[rt][0]}")
-        self.providers[provider.id] = provider
-        try:
-            self._rebuild()
-        except Exception:
-            del self.providers[provider.id]
-            self._rebuild()
-            raise
+        with self._admin:
+            if provider.id in self.providers:
+                raise ValueError(f"provider {provider.id!r} is already registered")
+            if provider.namespace in STD_NAMESPACES or provider.namespace in _std_op_namespaces():
+                raise ValueError(f"provider {provider.id!r}: {provider.namespace!r} is a standard namespace")
+            for p in self.providers.values():
+                if p.namespace == provider.namespace:
+                    raise ValueError(f"providers {p.id!r} and {provider.id!r} both use the namespace "
+                                     f"{p.namespace!r}")
+            for rt in provider.resource_types:
+                # a provider declares short names; two providers may declare the same one (each type is also named
+                # qualified by its provider's namespace, so a short name has no colon: spec/extension.md §5.1)
+                if not isinstance(rt, str) or not rt or ":" in rt:
+                    raise ValueError(f"provider {provider.id!r}: a resource type is declared by a short name, "
+                                     f"without a colon (its qualified name is {provider.namespace}:NAME), got {rt!r}")
+            providers = dict(self.providers, **{provider.id: provider})
+            t = self._build(providers, self.registry.prefer)
+            with self._swap:
+                self._t, self.providers = t, providers
+
+    def unregister(self, provider_id):
+        """Remove a registered provider (administrative; spec/extension.md §2.1): its operations, pure functions and
+        composites, resource types, interface implementations, conversions, the preferences naming it and the
+        grants to its operations. Refused (ValueError, nothing changed) while an execution that used it (invoked
+        one of its operations) is in flight, or if the tables without it can't be built (another provider's
+        composite needs it). The context-lifetime handles it issued are released (its release function is
+        called), as closing their context would. Resets loaded modules. Gives back the provider: the host closes it
+        (a process provider) once this returns."""
+        with self._admin:
+            if type(provider_id) is not str or provider_id not in self.providers:
+                raise ValueError(f"no provider {provider_id!r}")
+            gone = self.providers[provider_id]
+            providers = {k: v for k, v in self.providers.items() if k != provider_id}
+            prefer = {k: v for k, v in self.registry.prefer.items() if v != provider_id}
+            t = self._build(providers, prefer)
+            old = self._t
+            types = set(old.names.local.get(provider_id, {}).values())     # its types' canonical names (§5.1)
+
+            def issued(e):
+                if e.provider == provider_id or (e.kind == "resource" and e.ref.type in types):
+                    return True
+                auth = getattr(e.obj, "auth", None)        # an exported live handle: the operation that gave it
+                return getattr(getattr(auth, "op", None), "provider", None) == provider_id
+            with self._swap:
+                busy = sum(1 for ex in self._live if provider_id in ex.used)
+                if busy:
+                    raise ValueError(f"provider {provider_id!r} is in use by {busy} execution(s) in flight")
+                self._t, self.providers = t, providers
+                entries = self.table.take(issued)
+            for key in [k for k in self.grants if k[0] == provider_id]:
+                self.grants.pop(key).set_policy(_deny_all)
+        for e in entries:
+            for r in self._release_entry(e, old):
+                if hasattr(r, "close"):
+                    r.close()
+        return gone
 
     def prefer(self, interface, resource_type, provider_id):
         """Where several providers implement interface for resource_type: use this one (administrative)."""
-        self.registry.prefer[(interface, resource_type)] = provider_id
+        with self._admin:
+            self.registry.prefer[(interface, resource_type)] = provider_id
 
     def create_context(self, principal, policy, approve=None):
         """An execution context (administrative): principal (a str), policy (a Lisse function or a Python callable:
@@ -953,72 +1200,138 @@ class Hosting(Composition):
         return Context(self, principal, policy, approve)
 
     def _rebuild(self):
-        from .host import Host, allow_all
+        """Rebuild the tables from self.providers and publish them (all or nothing)."""
+        with self._admin:
+            providers = dict(self.providers)
+            t = self._build(providers, self.registry.prefer)
+            with self._swap:
+                self._t, self.providers = t, providers
+
+    def _build(self, providers, prefer):
+        """The tables for `providers` (and the preferences `prefer`), built without publishing anything: a failure
+        (ValueError, or a composite's fault) leaves the runtime as it was. The resource type names (§5.1) are part of
+        them: a registration or unregistration publishes its names with everything else."""
+        from .host import Host, allow_all, ref_ctor, read_type, REF
+        names = TypeNames(providers.values())
+
+        def declared(name, p, what):
+            """A type a provider names in a declaration: its own short names first (None: not a registered type)."""
+            try:
+                return names.resolve(name, p.id)
+            except Fault as f:
+                raise ValueError(f"{p.id}: {what}: {f.message}") from None
         domain = {}
-        for p in self.providers.values():
+        for p in providers.values():
             for rt, info in p.resource_types.items():
-                domain[rt] = sorted(set(info["interfaces"]) | {rt})
-        for p in self.providers.values():
-            for rtype, iface, _ in p.implementations:
-                if rtype in domain:
-                    domain[rtype] = sorted(set(domain[rtype]) | {iface})
+                n = names.local[p.id][rt]
+                domain[n] = sorted(set(info["interfaces"]) | {n})
+        impls = []
+        for p in sorted(providers.values(), key=lambda p: p.id):
+            for rtype, iface, opmap in p.implementations:
+                n = declared(rtype, p, f"implements {iface} for {rtype!r}") or rtype
+                impls.append((p, n, iface, opmap))
+                if n in domain:
+                    domain[n] = sorted(set(domain[n]) | {iface})
+        # implements_any (spec/extension.md §4.1): every type whose domain (declared, or implemented explicitly)
+        # includes the source interface, unless an explicit implementation of the interface exists for it
+        explicit = {(iface, n) for _, n, iface, _ in impls}
+        base = {n: frozenset(v) for n, v in domain.items()}
+        anys = []
+        for p in sorted(providers.values(), key=lambda p: p.id):
+            for source, iface, opmap in getattr(p, "implementations_any", ()):
+                anys.append((p, iface, opmap))
+                for n in sorted(base):
+                    if source in base[n] and (iface, n) not in explicit:
+                        impls.append((p, n, iface, opmap))
+                        domain[n] = sorted(set(domain[n]) | {iface})
         host = Host(authorize=allow_all, domain=domain or None)
-        ops, rtypes, registry = {}, {}, Registry()
-        registry.prefer = self.registry.prefer
+        if domain:
+            host.ref_type = ref_ctor({k: frozenset(v) for k, v in domain.items()}, names)
+        t = _Tables()
+        t.host, t.names = host, names
+        ops, rtypes, registry = t.ops, t.rtypes, t.registry
+        registry.prefer, registry.names = prefer, names
         pure_env = {}
-        rinfo, conv = {HANDLE_TYPE: {"provider": "std", "parent": None, "runtime": True, "release": None,
-                                     "identity": "object", "canonicalize": None, "interfaces": []}}, {}
+        rinfo, conv = t.rinfo, t.conv
+        rinfo[HANDLE_TYPE] = {"provider": "std", "parent": None, "runtime": True, "release": None,
+                              "identity": "object", "canonicalize": None, "interfaces": []}
         rtypes[HANDLE_TYPE] = ("std", None)
-        for p in sorted(self.providers.values(), key=lambda p: p.id):
+        for p in sorted(providers.values(), key=lambda p: p.id):
             for rt, info in p.resource_types.items():
-                rtypes[rt] = (p.id, info["canonicalize"])
-                rinfo[rt] = dict(info, provider=p.id)
+                n = names.local[p.id][rt]
+                rtypes[n] = (p.id, info["canonicalize"])
+                rinfo[n] = dict(info, provider=p.id)
             for c in getattr(p, "conversions", ()):
                 if c["to"] not in p.resource_types:
                     raise ValueError(f"{p.id}: a conversion to {c['to']!r}, which isn't one of its resource types")
-                conv.setdefault(c["to"], []).append((p.id, c["source"]))
+                src = declared(c["source"], p, f"a conversion from {c['source']!r}") or c["source"]
+                conv.setdefault(names.local[p.id][c["to"]], []).append((p.id, src))
+            # the provider's signatures read its own short names as its own types (Ref<Session> is its Session)
+            tenv = {"ref": REF, "Ref": ref_ctor({k: frozenset(v) for k, v in domain.items()}, names.view(p.id))} \
+                if domain else None
             for n, e in sorted(p.effects.items()):
                 full = f"{p.namespace}.{n}"
-                host.command(full, e["input"], e["output"], handler=_never)
+                host.command(full, read_type(e["input"] if e["input"] is not None else "{}", f"{full}: input", tenv),
+                             read_type(e["output"] if e["output"] is not None else "Any", f"{full}: output", tenv),
+                             handler=_never)
                 ops[full] = Operation(full, p.id, e["action"], e["targets"], e["domain"], e["handler"],
                                       host.command_named(full), p.version, e["doc"], local=n,
                                       readonly=e.get("readonly", False))
             for n, e in sorted(p.pures.items()):
-                pure_env.setdefault(p.namespace, {})[n] = _pure_native(f"{p.namespace}.{n}", e, host)
-        self.host, self.ops, self.rtypes, self.registry = host, ops, rtypes, registry
-        self.rinfo, self.conv = rinfo, conv
-        self._canon_cache, self._chain_cache = {}, {}
-        self._env = host.values()
+                pure_env.setdefault(p.namespace, {})[n] = _pure_native(f"{p.namespace}.{n}", e, tenv, names, p.id,
+                                                                       self._alive(p))
+        env = t.env = host.values()
         for ns, fns in pure_env.items():
-            self._env.setdefault(ns, {}).update(fns)
+            env.setdefault(ns, {}).update(fns)
         for ns, rec in self._std_env.items():
-            if ns in self._env:
+            if ns in env:
                 raise ValueError(f"{ns!r} is a standard namespace")
-            self._env[ns] = rec
-        self._env["resource"] = dict(self._env["resource"], info=_info_native(self))
-        for p in self.providers.values():
+            env[ns] = rec
+        env["resource"] = dict(env["resource"], info=_info_native(t))
+        for p in providers.values():
             if getattr(p, "composites", None):
-                self._env.setdefault(p.namespace, {})       # a provider with only composites: filled in below
+                env.setdefault(p.namespace, {})       # a provider with only composites: filled in below
         import lisse
-        from .modules import Modules
-        self.machine = lisse.machine(self._env, self.poll)
+        t.machine = lisse.machine(env, self.poll)
         if self.modules is not None:
-            self.modules = Modules(self.modules.loader, self._reserved, self._eval_module)
-        for p in sorted(self.providers.values(), key=lambda p: p.id):     # composites see the whole environment
-            for n, src in sorted(getattr(p, "composites", {}).items()):
+            t.modules = self._new_modules(self.modules.loader, t)
+        for p in sorted(providers.values(), key=lambda p: p.id):     # composites see the whole environment
+            tenv = {"ref": REF, "Ref": ref_ctor({k: frozenset(v) for k, v in domain.items()}, names.view(p.id))} \
+                if domain else None
+            for n, c in sorted(getattr(p, "composites", {}).items()):
+                if n in p.effects or n in p.pures:
+                    raise ValueError(f"{p.id}: {n!r} is declared both as a composite and as an operation")
+                d = composite_decl(p, n, c)
                 full = f"{p.namespace}.{n}"
-                fn = self._composite(src, p.id, n, full)
-                self._env[p.namespace][n] = fn
-                ops[full] = Operation(full, p.id, full, (), False, fn, None, p.version, "", local=n)
-        for p in sorted(self.providers.values(), key=lambda p: p.id):
-            for rtype, iface, opmap in p.implementations:
-                resolved = {}
-                for k, local in opmap.items():
-                    full = f"{p.namespace}.{local}"
-                    if full not in ops:
-                        raise ValueError(f"{p.id}: implements {iface} with {local!r}, which it doesn't declare")
-                    resolved[k] = full
-                registry.add(iface, rtype, p.id, resolved)
+                tin = read_type(d["input"], f"{full}: input", tenv) if d["input"] is not None else None
+                if tin is not None and tin.ctor != "Record":
+                    raise ValueError(f"{full}: a composite's input is a record type")
+                tout = read_type(d["output"], f"{full}: output", tenv) if d["output"] is not None else None
+                fn = Composite(full, self._composite(d["source"], p.id, n, full, t), tin, tout)
+                env[p.namespace][n] = fn
+                ops[full] = Operation(full, p.id, d["action"], (), False, fn, None, p.version, d["doc"], local=n,
+                                      readonly=d["readonly"])
+        for p, rtype, iface, opmap in impls:
+            resolved = {}
+            for k, local in opmap.items():
+                full = f"{p.namespace}.{local}"
+                if full not in ops:
+                    raise ValueError(f"{p.id}: implements {iface} with {local!r}, which it doesn't declare")
+                resolved[k] = full
+            registry.add(iface, rtype, p.id, resolved)
+        for p, iface, opmap in anys:        # checked even while no type matches
+            for local in opmap.values():
+                if f"{p.namespace}.{local}" not in ops:
+                    raise ValueError(f"{p.id}: implements {iface} with {local!r}, which it doesn't declare")
+        return t
+
+    def _alive(self, p):
+        """For p's pure functions: fault no_command once p is no longer registered here (a value made before
+        unregister may still hold them)."""
+        def check(name):
+            if self.providers.get(p.id) is not p:
+                raise Fault("no_command", f"{name}: its provider {p.id} is no longer registered")
+        return check
 
     # ----------------------------------------------------------------------------------------- deciding
     # Canonicalization and location chains (spec/composition.md §1) are generators yielding (fn, argument) for each
@@ -1031,11 +1344,14 @@ class Hosting(Composition):
         from . import refs as R
         if depth > R.ID_DEPTH:
             raise Fault("denied", "a reference nests too deeply")
-        entry = self.rtypes.get(ref.type)
+        t = self._t                     # the tables this canonicalization belongs to (a swap may come meanwhile)
+        n = t.names.resolve(ref.type)               # its canonical name (an ambiguous short name: the fault)
+        entry = t.rtypes.get(n) if n is not None else None
         if entry is None:
             raise Fault("denied", f"{quote(ref.type)} is not a resource type of this host")
-        k = (ref.type, R.key(ref.ref))
-        hit = self._canon_cache.get(k)
+        k = (n, R.key(ref.ref))         # keyed by the canonical name: two spellings of a type share an entry
+        cache = t.canon_cache
+        hit = cache.get(k)
         if hit is not None:
             return hit
         nid = yield from self._nested_canon_g(ref.ref, depth)
@@ -1044,8 +1360,9 @@ class Hosting(Composition):
             out = nid
         else:
             try:
-                raw = yield (canon, R.to_host(nid) if type(nid) is not str else nid)
-                out = R.from_host(raw, f"the canonical {ref.type}")
+                pid = entry[0]
+                raw = yield (canon, t.names.to_local(pid, R.to_host(nid)) if type(nid) is not str else nid)
+                out = R.from_host(t.names.from_local(pid, raw), f"the canonical {ref.type}")
             except Fault as f:
                 if f.fatal:
                     raise
@@ -1059,10 +1376,10 @@ class Hosting(Composition):
             if R.nested(out) and R.key(R.nested(out)) != R.key(R.nested(nid)):
                 # a canonicalizer may rewrite its own part of an id, never the references inside it
                 raise Fault("denied", f"the canonical {ref.type} changed the references inside the id")
-        v = RefValue(ref.type, out)
-        if len(self._canon_cache) > 4096:
-            self._canon_cache.clear()
-        self._canon_cache[k] = v
+        v = RefValue(n, out)
+        if len(cache) > 4096:
+            cache.clear()
+        cache[k] = v
         return v
 
     def _nested_canon_g(self, x, depth):
@@ -1085,17 +1402,22 @@ class Hosting(Composition):
     def _chain_g(self, cref):
         """[cref, its parent, ...] for a canonical reference (nearest first, at most CHAIN_MAX)."""
         from . import refs as R
+        t = self._t                     # the tables this chain belongs to (a swap may come meanwhile)
         k = (cref.type, R.key(cref.ref))
-        hit = self._chain_cache.get(k)
+        cache = t.chain_cache
+        hit = cache.get(k)
         if hit is not None:
             return hit
         chain, seen, cur = [cref], {k}, cref
         while True:
-            info = self.rinfo.get(cur.type, {})
+            info = t.rinfo.get(cur.type, {})
             pf = info.get("parent")
             if pf is not None:
+                pid = info.get("provider")
                 try:
-                    p = yield (pf, R.to_host(cur.ref) if type(cur.ref) is not str else cur.ref)
+                    p = yield (pf, t.names.to_local(pid, R.to_host(cur.ref)) if type(cur.ref) is not str
+                               else cur.ref)
+                    p = t.names.from_local(pid, p)
                 except Exception as ex:
                     if isinstance(ex, Fault) and ex.fatal:
                         raise
@@ -1105,7 +1427,7 @@ class Hosting(Composition):
                     if not isinstance(p, RefValue):
                         raise Fault("denied", f"the parent of a {cur.type} is a reference or nothing")
                     p = RefValue(p.type, R.from_host(p.ref, f"the parent of a {cur.type}"))
-            elif cur.type in self.conv and type(cur.ref) is dict and isinstance(cur.ref.get("of"), _RefValue()):
+            elif cur.type in t.conv and type(cur.ref) is dict and isinstance(cur.ref.get("of"), _RefValue()):
                 p = cur.ref["of"]          # a converted reference's default parent: its source
             else:
                 p = None
@@ -1120,9 +1442,9 @@ class Hosting(Composition):
             seen.add(pk)
             chain.append(p)
             cur = p
-        if len(self._chain_cache) > 4096:
-            self._chain_cache.clear()
-        self._chain_cache[k] = chain
+        if len(cache) > 4096:
+            cache.clear()
+        cache[k] = chain
         return chain
 
     def _locate_g(self, ref):
@@ -1237,19 +1559,27 @@ class Hosting(Composition):
         return ex.context if isinstance(ex, Execution) else ex
 
     def _decide(self, ex, state, op, args, resources, action=None, secondary=False, via=(),
-                hypothetical=False):
+                hypothetical=False, restrictions_only=False, tell_failure=False):
         """allow | ask | deny for one actual invocation: every policy of the deciding context and every restriction
         around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation
         scope. The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode,
         provenance and, for a secondary access, `via`. hypothetical: asked without invoking (ux.availability), so
-        the audit can tell it from a decision on an actual invocation."""
+        the audit can tell it from a decision on an actual invocation. restrictions_only: a composite operation with
+        a grant of its own entered (spec/extension.md §4.2): only the restrictions around it decide. tell_failure:
+        "failed" in place of a deny that came from a policy failing (a fault, or an answer that isn't a decision),
+        so ux.availability can tell "the policy refused" from "the policy couldn't judge yet" (audited as deny)."""
         ctx = self._authority(ex, state)
-        policies = ([ctx.policy] if isinstance(ctx, Context) else []) + list(state.restrictions if state else ())
+        if restrictions_only:
+            if not (state and state.restrictions):
+                return "allow"
+            policies = list(state.restrictions)
+        else:
+            policies = ([ctx.policy] if isinstance(ctx, Context) else []) + list(state.restrictions if state else ())
         elevated = bool(state and state.elevated())
         principal = ctx.principal if isinstance(ctx, Context) else (ctx if type(ctx) is str else None)
         if isinstance(ctx, Context) and ctx.closed:
             return self._audited("deny", principal, op, action, resources, state, secondary, via, hypothetical)
-        if self._own_host and not isinstance(ctx, Context):
+        if self._own_host and not isinstance(ctx, Context) and not restrictions_only:
             # a runtime with providers and no context (None, a name, a dict...): no policy to decide, so nothing is
             # allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain
             # Host's runtime: its authorize hook decides, after the restrictions here.)
@@ -1269,7 +1599,11 @@ class Hosting(Composition):
                    "provenance": _provenance(state), "secondary": bool(secondary), "via": list(via)}
         d = "allow"
         for p in policies:          # the context's own policy first: past a refusal, no restriction sees the request
-            d = intersect(d, evaluate_policy(self.machine, p, request))
+            e = evaluate_policy(self.machine, p, request, "failed" if tell_failure else "deny")
+            if e == "failed":
+                self._audited("deny", principal, op, action, resources, state, secondary, via, hypothetical)
+                return "failed"
+            d = intersect(d, e)
             if d == "deny" or (d == "ask" and not elevated):
                 return self._audited(d, principal, op, action, resources, state, secondary, via, hypothetical)
         if d == "ask" and elevated:
@@ -1301,6 +1635,7 @@ class Hosting(Composition):
                 self._end(ex)
             finally:
                 ASYNC_EXECUTION.reset(mode)
+                self._retire(ex)
 
     async def execute_async(self, plan, context=None, max_effects=None):
         """execute, awaiting asynchronous handlers and operations (tasks spawned by the computation run concurrently;
@@ -1310,26 +1645,34 @@ class Hosting(Composition):
         # tasks spawned by this execution inherit the setting (a task copies its context when it is created)
         mode = ASYNC_EXECUTION.set(True)
         try:
-            return to_host(await self._drive_async(steps(self.machine, plan), ex), self.poll)
+            turn = self._turn()
+            return to_host(await self._drive_async(steps(self.machine, plan, None, turn), ex, turn), self.poll)
         finally:
             ASYNC_EXECUTION.set(False)          # the end's releases never wait (a busy provider queues them)
             try:
-                waits = self._end(ex)
+                try:
+                    waits = self._end(ex)
+                finally:
+                    ASYNC_EXECUTION.reset(mode)
+                for r in waits:
+                    try:
+                        await r
+                    except Exception:
+                        pass
+                pending = [p.task for p in ex.tasks if p.task is not None and not p.task.done()]
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for r in [w for w in ex.waits if w not in waits]:      # started by a task's cancel (a copy's abort)
+                    try:
+                        await r
+                    except Exception:
+                        pass
             finally:
-                ASYNC_EXECUTION.reset(mode)
-            for r in waits:
-                try:
-                    await r
-                except Exception:
-                    pass
-            pending = [p.task for p in ex.tasks if p.task is not None and not p.task.done()]
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for r in [w for w in ex.waits if w not in waits]:      # started by a task's cancel (a copy's abort)
-                try:
-                    await r
-                except Exception:
-                    pass
+                self._retire(ex)        # only now: its releases (of its providers' streams) have run
+
+    def _retire(self, ex):
+        with self._swap:
+            self._live.discard(ex)
 
     def _execution(self, context, max_effects, is_async):
         from .runtime import _limit
@@ -1340,6 +1683,8 @@ class Hosting(Composition):
         ex = Execution(context, _limit(max_effects))
         ex.is_async = is_async
         ex.rt = self
+        with self._swap:
+            self._live.add(ex)
         return ex
 
     def _end(self, ex):
@@ -1386,7 +1731,8 @@ class Hosting(Composition):
 
         async def run():
             try:
-                v = await self._drive_async(steps(self.machine, m, state), ex)
+                turn = self._turn()
+                v = await self._drive_async(steps(self.machine, m, state, turn), ex, turn)
                 p.settle(("ok", v))
             except Fault as f:
                 p.settle(("err", f))
@@ -1422,7 +1768,12 @@ class Hosting(Composition):
             except Fault as f:
                 throw = f
 
-    async def _drive_async(self, gen, ex):
+    def _turn(self):
+        """A driver's time slice (spec/embedding.md §5), or None when the embedder turned slicing off."""
+        s = self.slice
+        return Turn(s) if s is not None else None
+
+    async def _drive_async(self, gen, ex, turn=None):
         from .runtime import _advance, _Done, _internal
         send = throw = None
         try:
@@ -1431,6 +1782,10 @@ class Hosting(Composition):
                 if isinstance(req, _Done):
                     return req.value
                 send = throw = None
+                if req is PAUSE:
+                    await asyncio.sleep(0)          # the slice is spent: other tasks, timers and I/O run
+                    turn.reset()
+                    continue
                 try:
                     try:
                         if isinstance(req, Approval):
@@ -1439,6 +1794,11 @@ class Hosting(Composition):
                             r = self._request(req, ex)
                         if inspect.isawaitable(r):
                             r = await r
+                        if turn is not None and turn.spent():
+                            # invocations answered without suspending (sync handlers, coroutines that never wait)
+                            # don't let the event loop run: a long run of them yields too
+                            await asyncio.sleep(0)
+                            turn.reset()
                         send = r
                     except Fault:
                         raise
@@ -1491,18 +1851,24 @@ class Hosting(Composition):
         if std is not None:
             args = self.machine.call(T.CHECK, [req.args, std.command.input, f"{req.name}: input"])
             return std.handler(self, ex, req.state, args)
-        cmd = self.host.command_named(req.name) if self.host is not None else None
+        with self._swap:            # the lookup and the mark are one step for unregister (another thread's)
+            t = self._t
+            cmd = t.host.command_named(req.name) if t.host is not None else None
+            op = t.ops.get(req.name) if cmd is not None else None
+            if op is not None:
+                ex.used.add(op.provider)
         if cmd is None:
             raise Fault("no_command", f"this host has no command {req.name}")
-        args = self.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
-        op = self.ops.get(req.name)
+        if t.names.ambiguous:
+            self._unambiguous(req.args, t.names)    # said as such, before a signature's Ref<T> refuses a mismatch
+        args = t.machine.call(T.CHECK, [req.args, cmd.input, f"{req.name}: input"])
         if op is None:                                  # a plain Host's command
             op = Operation(req.name, "", req.name, (), False, None, cmd)
             from .host import RefValue
             resources = [v for _, v in sorted(args.items()) if isinstance(v, RefValue)]
             self._check(ex, req.state, op, args, resources)
             try:
-                r = self.host.invoke(HostCall(req.name, to_host(args, self.poll), ex.context))
+                r = t.host.invoke(HostCall(req.name, to_host(args, self.poll), ex.context))
             except Fault as f:
                 raise host_fault(f) from None
             return self._finish(cmd, r, req.name, None, ex)
@@ -1518,11 +1884,34 @@ class Hosting(Composition):
                 return canonical_first()
         return self._invoke(ex, req, cmd, op, args)
 
+    def _unambiguous(self, x, names):
+        """The fault `ambiguous` if a reference in Lisse value x names its type by an ambiguous short name."""
+        from .host import RefValue
+        work, seen = [x], 0
+        while work and seen < 100000:
+            y = work.pop()
+            seen += 1
+            t = type(y)
+            if t is dict:
+                work.extend(y.values())
+            elif t is list:
+                work.extend(y)
+            elif t is Tagged and y.has_value:
+                work.append(y.value)
+            elif t is RefValue:
+                names.resolve(y.type)
+                work.append(y.ref)
+
+    def _tname(self, name):
+        """The canonical name a spelling names (itself if it names no registered type; ambiguous: the fault)."""
+        return self.names.resolve(name) or name
+
     def _invoke(self, ex, req, cmd, op, args, known=None):
         from .runtime import host_fault
         args, resources = self._targets(op, args, known, self._authority(ex, req.state))
         self._check(ex, req.state, op, args, resources)
-        kwargs = {k: v.data if isinstance(v, Bytes) else to_host(v, self.poll) for k, v in args.items()}
+        kwargs = {k: v.data if isinstance(v, Bytes) else self.names.to_local(op.provider, to_host(v, self.poll))
+                  for k, v in args.items()}
         auth = Auth(op, (args, resources), req.state, ex.context)
         ectx = EffectContext(self, ex, op, req.state)
         try:
@@ -1579,6 +1968,8 @@ class Hosting(Composition):
                 r = Bytes(r)
             if isinstance(r, Bytes):
                 return self.machine.call(T.CHECK, [r, cmd.output, f"{cmd.name}: output (the host's fault)"])
+        if live is not None:
+            r = self.names.from_local(live[1].op.provider, r)      # its own short names: its own types
         v = from_host(self.machine, r, cmd.output, f"{cmd.name}: output")
         v = self.machine.call(T.CHECK, [v, cmd.output, f"{cmd.name}: output (the host's fault)"])
         if live is not None:
@@ -1590,9 +1981,10 @@ def _never(call):
     raise Fault("internal", "a provider's operation is run by the runtime, not through the Host")
 
 
-def _pure_native(name, e, host):
+def _pure_native(name, e, env, names, provider, alive=None):
+    """A provider's pure function as a Native. env: the signature environment (its Ref reads the provider's own
+    short names first); names, provider: the provider boundary's renaming (§5.1); alive: the registration check."""
     from .host import read_type
-    env = {"ref": host.values().get("ref"), "Ref": host.values().get("Ref")} if host.domain else None
     it = read_type(e["input"], f"{name}: input", env)
     ot = read_type(e["output"], f"{name}: output", env)
     fn = e["handler"]
@@ -1600,10 +1992,12 @@ def _pure_native(name, e, host):
 
     def gen(*args):
         from .machine import Call
-        rec = dict(zip(fields, args))
+        if alive is not None:
+            alive(name)
+        rec = {k: v for k, v in zip(fields, args) if v is not NOPAY}      # an optional field not given is absent
         rec = yield Call(T.CHECK, [rec, it, f"{name}: input"])
         try:
-            out = fn(**{k: to_host(v) for k, v in rec.items()})
+            out = names.from_local(provider, fn(**{k: names.to_local(provider, to_host(v)) for k, v in rec.items()}))
         except Fault:
             raise
         except Exception as ex:

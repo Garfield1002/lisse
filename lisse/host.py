@@ -113,6 +113,17 @@ class Host:
         entry = self.commands.get(call.name)
         if entry is None:
             raise Fault("no_command", f"no command {quote(call.name)}")
+        self.check(call)
+        try:
+            return entry[1](call)
+        except Fault:
+            raise
+        except Exception as ex:
+            raise Fault("failed", f"{call.name} failed: {type(ex).__name__}: {ex}") from ex
+
+    def check(self, call):
+        """Authorize one invocation (a command's, or a standard operation the host judges: time.now): nothing if
+        `authorize` allows it, else the fault denied (internal if authorize fails or gives something else)."""
         try:
             ok = self.authorize(call)
         except Exception as ex:          # a failing authorizer (a Fault too) stops the plan: fatal, never an allow
@@ -123,12 +134,6 @@ class Host:
                     ok.close()
                 raise _own(Fault("internal", f"authorize must give True or False, got {type(ok).__name__}"))
             raise Fault("denied", f"{call.name} is not allowed here")
-        try:
-            return entry[1](call)
-        except Fault:
-            raise
-        except Exception as ex:
-            raise Fault("failed", f"{call.name} failed: {type(ex).__name__}: {ex}") from ex
 
 
 def _own(f):
@@ -200,14 +205,25 @@ from .values import Native  # noqa: E402
 REF = Native("ref", [("type", True), ("ref", True)], _ref, False)
 
 
-def ref_ctor(domain):
-    """Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`)."""
+def ref_ctor(domain, names=None):
+    """Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`). names (a runtime's
+    resource type names, spec/extension.md §5.1): I, when it spells a resource type, is read as its canonical name
+    (an ambiguous short name is the fault `ambiguous`), and the accepted types are accepted under every spelling."""
     def build(args):
         if not args or args[0] is T.ANY or isinstance(args[0], T.Type) and args[0].ctor == "Any":
             return T.Type("Ref", (None, frozenset()))
         if not isinstance(args[0], str) or not args[0]:
             raise Fault("type", f"Ref takes an interface name, got {describe(args[0])}")
-        return T.Type("Ref", (args[0], frozenset(k for k, ifaces in domain.items() if args[0] in ifaces)))
+        i = args[0]
+        if names is None:
+            return T.Type("Ref", (i, frozenset(k for k, ifaces in domain.items() if i in ifaces)))
+        i = names.resolve(i) or i
+        kinds = [k for k, ifaces in domain.items() if i in ifaces]
+        # the ambiguous short names of the accepted types: a reference spelled so is the fault `ambiguous`
+        amb = frozenset((s, ", ".join(names.ambiguous[s]))
+                        for s in (names.short_of(k) for k in kinds) if s is not None)
+        acc = frozenset(s for k in kinds for s in names.spellings(k))
+        return T.Type("Ref", (i, acc, amb) if amb else (i, acc))
     return T.TypeCtor("Ref", 0, 1, build, ["interface"])
 
 

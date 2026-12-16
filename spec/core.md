@@ -127,7 +127,9 @@ embedder stopped the evaluation), `internal` and `bad_core` (interpreter safety)
 
 The standard library also has the namespace `intrinsic` (`names`, `get`, `require`, `signature`): optional, typed,
 pure functions the evaluator provides (digests, regular expressions, globs, line splitting), whose catalogue and
-availability per evaluator are in spec/composition.md §7.2.
+availability per evaluator are in spec/composition.md §7.2. Text, regular expressions, number and JSON parsing,
+parser combinators and civil time are the namespaces `text`, `regex`, `parse` and `time` and the functions
+`parse_num`, `parse_int`, `parse_json`: spec/text.md.
 
 ## 9. Termination and limits
 

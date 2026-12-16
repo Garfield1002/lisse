@@ -16,6 +16,10 @@ do {
 }
 ```
 
+This program runs as is against the [tour's notes app](examples/tour/demo.py) (`tests/test_readme.py` checks it).
+The [worked example](site/src/example.md)'s app returns search records rather than bare references, so there the
+program tags `h.ref`.
+
 ```python
 import lisse
 
@@ -48,6 +52,10 @@ python3 tools/conformance.py --update          # refreeze conformance results (r
 python3 tools/js_prelude.py && python3 tools/js_std.py && python3 tools/js_bundle.py   # regenerate JS files
 python3 tools/site_build.py                    # regenerate the site from site/src
 ```
+
+The full release checks (coreutils, the Rust SDK, the Files and Chats examples) are in
+[`plan/v0.1.md`](plan/v0.1.md#verify-the-candidate). Examples and how to start them: [`examples/`](examples/README.md).
+What changed: [`CHANGELOG.md`](CHANGELOG.md).
 
 Python (`lisse/`) and JavaScript (`js/`) are two implementations that agree on one canonical JSON form; tests
 compare them. [`docs/dev`](docs/dev) has the design notes and history.

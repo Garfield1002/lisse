@@ -15,14 +15,15 @@ from .parser import ParseError
 from .host import Host, HostCall, MockHost, RefValue, allow_all
 from .runtime import Runtime
 from .modules import DictLoader, DirectoryLoader
-from .extension import Provider, Cell, Reader, Writer, END, Bytes, RetainedLog
+from .extension import Provider, LisseProvider, Cell, Reader, Writer, END, Bytes, RetainedLog
 from . import intrinsics as _intrinsics  # noqa: F401  (registers the namespace `intrinsic`)
+from . import textlib as _textlib  # noqa: F401  (registers text, regex, time, parse_num, parse_int, parse_json)
 from .show import show
 
 __all__ = ["machine", "prepare", "load_program", "evaluate", "run", "parse", "Fault", "CoreError", "Machine", "VERSION",
            "dumps", "loads", "free_vars", "standard_env", "Runtime", "Host", "HostCall", "MockHost", "ParseError",
            "allow_all", "DictLoader", "DirectoryLoader",
-           "Provider", "Cell", "Reader", "Writer", "END", "Bytes",
+           "Provider", "LisseProvider", "Cell", "Reader", "Writer", "END", "Bytes",
            "RetainedLog", "RefValue", "show"]
 
 

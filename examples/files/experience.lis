@@ -1,0 +1,103 @@
+// A file explorer's experience (spec/ux.md) over the coreutils `fs` provider (cu-fs): folders, files, and what can
+// be done to them. server.py serves it to a web page (index.html); lisse/ux.py's frontends can run it too.
+
+// the last component of a path, and the File named `name` in the folder at `dir`
+let base = p => (let parts = split(p, "/"); parts[len(parts) - 1]);
+let under = (dir, name) => ref("File", (if dir == "/" then "" else dir) + "/" + name);
+
+// a time (seconds since 1970) as "YYYY-MM-DD hh:mm UTC" (the standard library's time.format, spec/text.md §6)
+let stamp = t => time.format(t, "%Y-%m-%d %H:%M UTC");
+
+// what an entry is, for people (Dolphin's Details view; features/views.lis): a MIME-ish type from the name's extension
+// (Lisse can't sniff content in a read without reading it), permissions as rwx from fs.info's mode
+let ext = name => (let parts = split(name, "."); if len(parts) < 2 || parts[0] == "" && len(parts) == 2 then ""
+                   else lower(parts[len(parts) - 1]));
+let types = {txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", xml: "text/xml",
+             html: "text/html", htm: "text/html", css: "text/css", js: "text/javascript", py: "text/x-python",
+             rs: "text/x-rust", c: "text/x-c", h: "text/x-c", sh: "application/x-shellscript", lis: "text/x-lisse",
+             toml: "application/toml", yaml: "application/yaml", yml: "application/yaml", log: "text/x-log",
+             png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml",
+             webp: "image/webp", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip",
+             tar: "application/x-tar", mp3: "audio/mpeg", ogg: "audio/ogg", flac: "audio/flac", mp4: "video/mp4"};
+let type_of = (name, kind) => if kind == "dir" then "inode/directory" else if kind == "link" then "inode/symlink"
+  else (let x = ext(name); if has(types, x) then types[x] else "application/octet-stream");
+let rwx = mode => join(map([floor(mode / 64) % 8, floor(mode / 8) % 8, mode % 8], d =>
+  (if floor(d / 4) % 2 == 1 then "r" else "-") + (if floor(d / 2) % 2 == 1 then "w" else "-") +
+  (if d % 2 == 1 then "x" else "-")), "");
+let hidden = name => starts_with(name, ".");
+
+// fs.info, for people: one record per entry, so a table's row is one read (a column is "details.<field>"). size: bytes
+// (null for a folder: its size is its entries', fs.du); modified: a civil date (sorts as text); mtime: seconds
+let details = (name, i) => {name: name, kind: i.kind, type: type_of(name, i.kind), folder: i.kind == "dir",
+  size: if i.kind == "dir" then null else i.size, modified: stamp(i.modified), mtime: i.modified,
+  permissions: rwx(i.mode), hidden: hidden(name)};
+let details_node = (name, of) => ux.information({id: "details", title: "Details",
+  value: Extension.map(fs.info({of: of}), i => details(name, i)),
+  hints: {format: "kv", formats: {size: "bytes", mtime: "date"}}});
+
+// a folder's entries as Dolphin lists them: folders first, then by name, case-insensitively (the experience's order;
+// a frontend may sort again by a column: the collection's `sort` hint)
+let folders_first = es => sort_by(es, e => (if e.kind == "dir" then "0" else "1") + lower(e.name));
+let entries_hints = {layout: "table", columns: ["details.type", "details.size", "details.modified",
+  "details.permissions"], formats: {"details.size": "bytes"}, sort: {by: "details.name", descending: false,
+  first: "details.folder"}, hidden: "details.hidden", filter: "title"};
+// a dotfile's node says so: a frontend hides it until the user asks (Dolphin's Ctrl+H is view state, not the
+// experience's)
+let mark_hidden = (e, n) => if hidden(e.name) then (let b = ux.body(n);
+  ux.group(merge(b, {hints: merge(b.hints, {hidden: true})}))) else n;
+
+// replace (or create) a file's content with text: the writer commits when it is closed
+let write_text = (of, text) => do Extension {
+  w <- fs.create({of: of});
+  _ <- w.write(text);
+  <- w.close()
+};
+
+// Features (features/*.lis, discovered by server.py) add nodes: each module may define
+//   root: root => List<Node>               (top level: places, search, tag browser, ...)
+//   folder: (path, root) => List<Node>     (in every folder)
+//   file: (dir, e, root) => List<Node>     (in every file; e: an fs.list entry {ref, name, kind})
+// a feature that doesn't define one adds nothing there
+let apply_hook = (h, args) => if len(args) == 1 then h(args[0]) else if len(args) == 2 then h(args[0], args[1])
+                              else h(args[0], args[1], args[2]);
+let extra = (fs_, hook, args) => concat(map(fs_, f => if has(f, hook) then apply_hook(f[hook], args) else []));
+
+// one file (or link): what it is, its content, and what can be done to it
+let file = (dir, e, feats, root) => ux.group({id: e.name, title: e.name, icon: if e.kind == "link" then "link" else "file",
+  children: concat([[
+    details_node(e.name, e.ref),
+    ux.information({title: "Content", value: fs.get({of: e.ref}), hints: {format: "text"}}),
+    ux.action({title: "Edit", description: "replace the content", effect: (text: Str) => write_text(e.ref, text),
+               requires: fs.create @ {of: e.ref},
+               inputs: {text: {title: "Content"}}, hints: {multiline: ["text"], prefill: {text: "content"}}}),
+    ux.action({title: "Rename", effect: (name: Str) => fs.rename({of: e.ref, to: under(dir, name)}),
+               requires: fs.rename @ {of: e.ref, to: e.ref},
+               inputs: {name: {title: "New name", default: e.name}}}),
+    ux.action({title: "Delete", effect: fs.remove @ {of: e.ref}, confirm: true})
+  ], extra(feats, "file", [dir, e, root])])});
+
+// one folder: its entries (each a folder or a file, built when read), and what can be done in it
+letrec folder = (path, title, feats, root) => (let here = ref("File", path); ux.group({id: base(path), title: title,
+  icon: "folder", children: concat([[
+    details_node(title, here),
+    ux.collection({id: "entries", title: "Entries", items: Extension.map(fs.list({of: here}), folders_first),
+                   key: e => e.name, hints: entries_hints, item: e => mark_hidden(e,
+                     if e.kind == "dir" then folder(e.ref.ref, e.name, feats, root) else file(path, e, feats, root))}),
+    ux.action({title: "New folder", effect: fs.mkdir_in @ {of: here}, inputs: {name: {title: "Name"}}}),
+    ux.action({title: "New file", effect: (name: Str, text: Str = "") => write_text(under(path, name), text),
+               requires: fs.create @ {of: here},
+               inputs: {name: {title: "Name"}, text: {title: "Content"}}, hints: {multiline: ["text"]}}),
+    ux.action({title: "Find", description: "entries whose name matches a glob (* and ?)", effect: fs.find @ {of: here},
+               inputs: {name: {title: "Name", default: "*"}, max_depth: {title: "Depth"}}}),
+    ux.action({title: "Grep", description: "lines holding some text", effect: fs.grep @ {of: here},
+               inputs: {text: {title: "Text"}}}),
+    ux.action({title: "Disk usage", effect: fs.du @ {of: here}}),
+    ux.action({title: "Delete folder", description: "only an empty one", effect: fs.remove @ {of: here},
+               confirm: true})
+  ], extra(feats, "folder", [path, root])])}));
+
+// the explorer over root, with features (a list of feature modules); the root folder also gets their `root` nodes
+let app = (root, feats = []) => (
+  let top = folder(root, base(root), feats, root);
+  let b = ux.body(top);
+  ux.group({id: b.id, title: b.title, icon: "folder", children: concat([b.children, extra(feats, "root", [root])])}));

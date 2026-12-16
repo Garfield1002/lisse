@@ -170,7 +170,8 @@ class Parity(Base):
 
     def test_hash(self):
         a = self.fx.path("tree/a.txt")
-        data = open(a, "rb").read()
+        with open(a, "rb") as f:
+            data = f.read()
         self.same(f'hash({self.F("tree/a.txt")})')                     # fs is Hashable: where "provider" both
         v = self.run_(f'cun.hash({N("/todo")})')                          # no Hashable: computed natively
         self.assertEqual(v, {"algorithm": "sha256", "where": "native",
@@ -214,7 +215,8 @@ class Parity(Base):
             n1 = self.run_(f'cu.cp({src}, ref("File", {q(d + f"/cu{i}")}))')
             n2 = self.run_(f'cun.cp({src}, ref("File", {q(d + f"/cun{i}")}))')
             self.assertEqual(n1, n2)
-            self.assertEqual(open(f"{d}/cu{i}", "rb").read(), open(f"{d}/cun{i}", "rb").read())
+            with open(f"{d}/cu{i}", "rb") as f1, open(f"{d}/cun{i}", "rb") as f2:
+                self.assertEqual(f1.read(), f2.read())
         self.run_(f'cun.cp({self.F("tree/bin.dat")}, {N("/work/bin")})')    # into the provider cu-utils can't know
         self.assertEqual(self.run_(f'utils.content({{of: {N("/work/bin")}}})').data, bytes(range(256)))
         self.assertEqual(self.fault(f'cun.cp({self.F("tree/a.txt")}, {M(self.fx.path("t.tar"), "x")})').code,

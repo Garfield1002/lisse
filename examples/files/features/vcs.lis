@@ -1,0 +1,166 @@
+// Git in the explorer (Dolphin's git plugin): in a folder of a repository, the branch and the status of its entries;
+// in a file, its status, its local changes (a diff against HEAD) and its history; at the top, the recent commits,
+// each browsable as a tree (features/tree.lis). Reads only: cu-git (registered by server.py when root is a
+// repository's top) has no status, staging or commit operations.
+//
+// Composed through the generic consumers (coreutils/lib/cu.lis) wherever an interface covers it: cu.cat / cu.ls /
+// cu.stat / cu.diff work across fs Files and git Entries alike (a local diff is cu.diff(entry at HEAD, file)). Named
+// provider operations only where no interface exists: git.log and git.show (a commit's history and message).
+//
+// Conditional nodes: an experience is built before anything is read, so "is this folder in a repository" can't
+// choose which nodes exist. Every git node here is a collection of zero or one item ("repo"), its items read: the
+// repository's HEAD (read with cu.cat from .git: cu-git can't name the branch) and whether anything implements
+// cu.tree:Listable for its commit (cu.resolve_opt: no git provider, no item). `git.*` is only named inside item
+// builders, so the module loads (and builds) even when cu-git isn't registered.
+
+let tree = features.tree;
+
+// path relative to root ("" for root itself): Lisse has no substring, so by components
+let rel = (path, root) => if path == root then "" else join(drop(split(path, "/"), len(split(root, "/"))), "/");
+let under = (p, name) => if p == "" then name else p + "/" + name;
+
+let text_of = p => Extension.map(attempt(cu.cat(ref("File", p))), x => match x { ok(t) => some(trim(t)), err(_) => none });
+
+// "<sha> <name>" lines of .git/packed-refs (where refs go after `git gc` or a clone)
+let packed = (p, name) => match p {
+  some(t) => match find(split(t, "\n"), l => ends_with(l, " " + name)) { some(l) => some(split(l, " ")[0]), none => none },
+  none => none
+};
+
+// HEAD as {branch: Option<Str>, commit: Option<Str>}, none outside a repository. Read from .git through fs, not
+// through cu-git: cu-git can't name the current branch, and its `HEAD` is a reference the host canonicalizes once
+// per runtime (canonicalizers are cached as pure), so it would stay on the commit it named first.
+let head = root => Extension.flat_map(text_of(root + "/.git/HEAD"), h => match h {
+  none => Extension.pure(none),
+  some(t) => if starts_with(t, "ref: ") then (
+      let name = split(t, " ")[1];
+      let branch = some(join(drop(split(name, "/"), 2), "/"));
+      Extension.flat_map(text_of(root + "/.git/" + name), loose => match loose {
+        some(sha) => Extension.pure(some({branch: branch, commit: some(sha)})),
+        none => Extension.map(text_of(root + "/.git/packed-refs"), p => some({branch: branch, commit: packed(p, name)}))
+      }))
+    else Extension.pure(some({branch: none, commit: some(t)}))
+});
+
+let commit_ref = sha => ref("Commit", sha);
+let entry = (sha, p) => ref("Entry", sha + ":" + p);
+
+// [head] when root is a repository some provider can list, else []
+let repo = root => Extension.flat_map(head(root), h => match h {
+  none => Extension.pure([]),
+  some(x) => match x.commit {
+    none => Extension.pure([x]),        // no commit yet
+    some(sha) => Extension.map(cu.resolve_opt(iface.Listable, commit_ref(sha)), o => match o {
+      some(_) => [x], none => [] })
+  }
+});
+
+let label = h => (match h.branch { some(b) => "On " + b, none => "Detached HEAD" }) +
+  (match h.commit { some(c) => "", none => " (no commits yet)" });
+
+// a conditional node: a collection of zero or one item, built from the repository's HEAD when there is one
+let in_repo = (root, id, title, build) => ux.collection({id: id, title: title, icon: "git", items: repo(root),
+  key: _ => "repo", item: build, hints: {layout: "list", conditional: true}});
+
+// ------------------------------------------------------------------------------------------------ status
+
+let same_text = (a, b) => Extension.map(attempt(Extension.flat_map(cu.cat(a), x => Extension.map(cu.cat(b), y => x == y))),
+  r => match r { ok(s) => if s then "unchanged" else "modified", err(e) => "unreadable (" + e.code + ")" });
+
+// one fs entry (or a tracked name gone from the folder) against the commit's tree: [{name, kind, status}]
+// (untracked includes ignored: .gitignore isn't read; staged changes can't be seen: the index isn't exposed)
+let folder_status = (path, root, sha) => do Extension {
+  here <- cu.ls(ref("File", path));
+  was <- Extension.flat_map(attempt(cu.ls(entry(sha, rel(path, root)))), x => match x {
+    ok(es) => Extension.pure(es),
+    // not in HEAD: nothing tracked; anything else (a refusal) stays a fault. A caught fault can't be raised again
+    // (`fail` refuses host codes such as denied), so the read is made again, as cu.resolve_opt does
+    err(e) => if e.code == "not_found" then Extension.pure([]) else cu.ls(entry(sha, rel(path, root)))
+  });
+  rows <- traverse(filter(here, e => e.name != ".git"), e => match find(was, w => w.name == e.name) {
+      none => Extension.pure({name: e.name, kind: e.kind, status: "untracked"}),
+      some(w) => if e.kind == "file" && w.kind == "file"
+        then Extension.map(same_text(w.ref, e.ref), s => {name: e.name, kind: e.kind, status: s})
+        else Extension.pure({name: e.name, kind: e.kind, status: if e.kind == w.kind then "tracked" else "type changed"})
+    }, Extension);
+  <- Extension.pure(concat([rows, map(filter(was, w => !any(here, e => e.name == w.name)),
+                                      w => {name: w.name, kind: w.kind, status: "deleted"})]))
+};
+
+let file_status = (p, f, sha) => Extension.flat_map(attempt(cu.stat(entry(sha, p))), s => match s {
+  ok(_) => same_text(entry(sha, p), f),
+  err(e) => Extension.pure(if e.code == "not_found" then "untracked" else "unknown (" + e.code + ")")
+});
+
+// ------------------------------------------------------------------------------------------------ diffs, history
+
+let unified = d => if d.same then "no changes" else join(flat_map(d.hunks, h => concat([
+  ["@@ -" + str(h.a) + "," + str(h.a_len) + " +" + str(h.b) + "," + str(h.b_len) + " @@"], h.lines])), "\n");
+
+let text_or_empty = r => Extension.map(attempt(cu.cat(r)), x => match x { ok(t) => t, err(_) => "" });
+
+let HISTORY = 30;
+
+// the commits among HEAD's last HISTORY (git.log: no interface gives a history) whose version of p differs from the
+// next older one's in that list: [{ref, title, change, before, after}] (texts; history is linear here: the log's
+// order, not each commit's parents)
+let history = (p, sha) => do Extension {
+  log <- git.log({of: commit_ref(sha), n: HISTORY});
+  vs <- traverse(log, c => Extension.map(attempt(cu.cat(entry(c.ref.ref, p))),
+                                         x => match x { ok(t) => some(t), err(_) => none }), Extension);
+  let older = i => if i + 1 < len(vs) then vs[i + 1] else none;
+  <- Extension.pure(flat_map(range(len(log)), i => (
+    let now = vs[i];
+    let before = older(i);
+    if now == before && !(i + 1 == len(log) && len(log) < HISTORY && now != none) then []
+    else [{ref: log[i].ref, title: log[i].title, before: before, after: now,
+           change: match [before, now] { [none, some(_)] => "added", [some(_), none] => "deleted", _ => "modified" }}])))
+};
+
+let opt_text = o => match o { some(t) => t, none => "" };
+
+// a commit: its message (git.show) and its tree, browsed like any folder
+let commit_node = c => ux.group({id: c.ref.ref, title: c.title, icon: "git-commit", children: [
+  ux.information({id: "commit", title: "Commit", value: Extension.map(git.show({of: c.ref}), s =>
+    {author: s.author, time: s.time, message: s.message, parents: map(s.parents, x => x.ref)}),
+    hints: {format: "kv", formats: {time: "date"}}}),
+  tree.browse(c.ref, "files", "Files", {lines: 200})]});
+
+// ------------------------------------------------------------------------------------------------ hooks
+
+let folder = (path, root) => [in_repo(root, "git", "Git", h => ux.group({id: "repo", title: label(h), children: concat([
+  [ux.information({id: "branch", title: "Branch", value: {branch: match h.branch { some(b) => b, none => "(detached)" },
+                                                          commit: match h.commit { some(c) => c, none => "(none)" }},
+                   hints: {format: "kv"}})],
+  match h.commit {
+    none => [],
+    some(sha) => [ux.collection({id: "status", title: "Status", items: folder_status(path, root, sha),
+                                 key: r => r.name, hints: {layout: "table", columns: ["kind", "status"]},
+                                 item: r => ux.information({id: r.name, title: r.name, value: r.status,
+                                                            hints: {format: "badge"}})})]
+  }])}))];
+
+let file = (dir, e, root) => if e.kind != "file" then [] else (let p = rel(e.ref.ref, root);
+  [in_repo(root, "git", "Git", h => match h.commit {
+    none => ux.group({id: "repo", title: label(h), children: []}),
+    some(sha) => ux.group({id: "repo", title: label(h), children: [
+      ux.information({id: "status", title: "Status", value: file_status(p, e.ref, sha), hints: {format: "badge"}}),
+      ux.group({id: "changes", title: "Local changes", description: "against HEAD", children: [
+        ux.information({id: "diff", title: "Diff", hints: {format: "text"},
+          value: Extension.flat_map(text_or_empty(entry(sha, p)), x =>
+                   Extension.map(text_or_empty(e.ref), y => unified(cu.diff_text(x, y))))})]}),
+      ux.collection({id: "history", title: "History", description: "the last " + str(HISTORY) + " commits",
+        items: history(p, sha), key: c => c.ref.ref, hints: {layout: "table", columns: ["change", "title"]},
+        item: c => ux.group({id: c.ref.ref, title: c.title, children: [
+          ux.information({id: "change", title: "Change", value: c.change, hints: {format: "badge"}}),
+          ux.information({id: "diff", title: "Diff", value: unified(cu.diff_text(opt_text(c.before), opt_text(c.after))),
+                          hints: {format: "text"}}),
+          commit_node(c)]})})]})
+  })]);
+
+let root = root => [in_repo(root, "git-log", "Git log", h => match h.commit {
+  none => ux.group({id: "repo", title: label(h), children: []}),
+  some(sha) => ux.group({id: "repo", title: label(h), hints: {role: "panel"}, children: [
+    ux.collection({id: "commits", title: "Recent commits", items: git.log({of: commit_ref(sha), n: 20}),
+                   key: c => c.ref.ref, item: commit_node, hints: {layout: "list"}})]})
+})];

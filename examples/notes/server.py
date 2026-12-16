@@ -18,12 +18,12 @@ import lisse                    # noqa: E402
 import git                      # noqa: E402
 import notes                    # noqa: E402
 
-RUN = threading.Lock()                  # requests are read in parallel and run one at a time,
-LIMIT = {"deadline": float("inf")}      # each with a time limit, checked while Lisse runs
+LIMIT = threading.local()               # requests run in parallel (a runtime is thread-safe), each with a time
+                                        # limit of its own, checked while Lisse runs on the request's thread
 
 
 def poll():
-    if time.monotonic() > LIMIT["deadline"]:
+    if time.monotonic() > getattr(LIMIT, "deadline", float("inf")):
         raise lisse.Fault("cancelled", "the request took too long")
 
 
@@ -39,19 +39,18 @@ def app(rt, contexts, log=print):
             body = self.read_body(int(size))
             if body is None:
                 return self.reply(408, {"error": "too slow"})
-            with RUN:
-                LIMIT["deadline"] = time.monotonic() + 5
-                try:
-                    m = rt.evaluate_program(json.loads(body))     # pure: performs nothing yet
-                    log(f"{ctx.principal} runs a computation that starts with {rt.inspect(m)['known']}")
-                    self.reply(200, {"result": rt.encode(rt.execute(m, context=ctx, max_effects=1000))})
-                except lisse.Fault as f:      # a provider's own failure text stays on the server
-                    message = "the operation failed" if f.code in ("failed", "internal") else f.message
-                    self.reply(200, {"fault": {"code": f.code, "message": message}})
-                except ValueError:
-                    self.reply(400, {"error": "not JSON"})
-                finally:
-                    LIMIT["deadline"] = float("inf")
+            LIMIT.deadline = time.monotonic() + 5
+            try:
+                m = rt.evaluate_program(json.loads(body))     # pure: performs nothing yet
+                log(f"{ctx.principal} runs a computation that starts with {rt.inspect(m)['known']}")
+                self.reply(200, {"result": rt.encode(rt.execute(m, context=ctx, max_effects=1000))})
+            except lisse.Fault as f:      # a provider's own failure text stays on the server
+                message = "the operation failed" if f.code in ("failed", "internal") else f.message
+                self.reply(200, {"fault": {"code": f.code, "message": message}})
+            except ValueError:
+                self.reply(400, {"error": "not JSON"})
+            finally:
+                LIMIT.deadline = float("inf")
 
         def read_body(self, size):
             """The body, or None if the client takes more than 10 s in all to send it."""
@@ -69,7 +68,10 @@ def app(rt, contexts, log=print):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except ConnectionError:         # the client left before the answer: nothing to tell it
+                pass
 
         def log_message(self, *args):
             pass

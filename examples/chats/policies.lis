@@ -1,0 +1,18 @@
+// Policies for the chats example (loaded as `chats_policies`). Each answers allow, ask or deny per invocation.
+
+// a chats reference in one of the projects `slugs` (the project itself or a chat in it). Ids are "/slug" and
+// "/slug/cNNNN" (provider.py): a prefix test is exact because "/" ends the slug
+let in_projects = (slugs, x) => (x.type == "Project" || x.type == "Chat")
+  && any(slugs, s => x.ref == "/" + s || starts_with(x.ref, "/" + s + "/"));
+
+let reading = r => r.action == "search" || r.action == "index.cache" || ends_with(r.action, ".read");
+
+// the owner: everything; deleting asks for approval (sudo)
+let owner = r => if r.action == "entry.remove" then auth.ask else auth.allow;
+
+// a guest: reads only (the search index's own cache included: it is brought up to date while reading), and nothing
+// at all about the projects `hidden` (a list of slugs)
+let guest = hidden => r =>
+  if any(r.resources, x => in_projects(hidden, x)) then auth.deny
+  else if reading(r) then auth.allow
+  else auth.deny;

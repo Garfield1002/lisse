@@ -395,6 +395,7 @@ struct Replace {
     tmp: Option<String>,
     file: Option<File>,
     mode: u32,
+    existed: bool, // a file was there: the journal says "changed", else "created"
 }
 
 impl Sink for Replace {
@@ -410,6 +411,7 @@ impl Sink for Replace {
         let f = self.file.take().unwrap();
         let tmp = self.tmp.clone().unwrap();
         f.set_permissions(fs::Permissions::from_mode(self.mode)).map_err(|e| os_err(&self.path, &e))?;
+        keep_user_xattrs(&self.dir.at(&self.name), &f);
         f.sync_all().map_err(|e| os_err(&self.path, &e))?;
         drop(f);
         // what is there now: a folder or a link put there since create is a conflict, never replaced (a link
@@ -422,9 +424,45 @@ impl Sink for Replace {
         }
         fs::rename(self.dir.at(&tmp), self.dir.at(&self.name)).map_err(|e| os_err(&self.path, &e))?;
         self.tmp = None;
+        journal::record(if self.existed { "changed" } else { "created" }, &self.path, None);
         Ok(())
     }
 }
+
+/// The old file's extended attributes in the `user.` namespace (tags, ratings, comments: what desktop file managers
+/// keep there, e.g. `user.xdg.tags`), copied onto its replacement, so replacing a file's content keeps them as
+/// writing in place would. Best effort: an old file that isn't a regular file, or a file system without xattrs, keeps
+/// nothing; other namespaces (security., trusted., system.) are not the user's to carry over.
+#[cfg(target_os = "linux")]
+fn keep_user_xattrs(old: &str, new: &File) {
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        fn flistxattr(fd: c_int, list: *mut c_char, size: usize) -> isize;
+        fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
+        fn fsetxattr(fd: c_int, name: *const c_char, value: *const c_void, size: usize, flags: c_int) -> c_int;
+    }
+    let src = match OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(old) {
+        Ok(f) if f.metadata().map(|m| m.file_type().is_file()).unwrap_or(false) => f,
+        _ => return,
+    };
+    let (sfd, dfd) = (src.as_raw_fd(), new.as_raw_fd());
+    let mut names = vec![0u8; 65536];
+    let n = unsafe { flistxattr(sfd, names.as_mut_ptr() as *mut c_char, names.len()) };
+    if n <= 0 {
+        return;
+    }
+    let mut value = vec![0u8; 65536];
+    for name in names[..n as usize].split(|&b| b == 0).filter(|x| x.starts_with(b"user.")) {
+        let mut cname = name.to_vec();
+        cname.push(0);
+        let len = unsafe { fgetxattr(sfd, cname.as_ptr() as *const c_char, value.as_mut_ptr() as *mut c_void, value.len()) };
+        if len >= 0 {
+            unsafe { fsetxattr(dfd, cname.as_ptr() as *const c_char, value.as_ptr() as *const c_void, len as usize, 0) };
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn keep_user_xattrs(_old: &str, _new: &File) {}
 
 impl Drop for Replace {
     fn drop(&mut self) {
@@ -436,9 +474,13 @@ impl Drop for Replace {
 
 fn create(path: &str) -> Result<Replace, EffectError> {
     let (dir, name) = parent(path)?;
+    let mut existed = false;
     let mode = match fs::symlink_metadata(dir.at(&name)) {
         // the old file's permissions, but never its setuid/setgid bits: new content isn't what they were given to
-        Ok(m) if m.file_type().is_file() => m.permissions().mode() & 0o1777,
+        Ok(m) if m.file_type().is_file() => {
+            existed = true;
+            m.permissions().mode() & 0o1777
+        }
         Ok(m) => {
             return Err(err("conflict", &format!("{path}: a {} is there: not replaced (a link is never written \
                                                  through: remove it first)", kind(m.file_type()))))
@@ -453,7 +495,7 @@ fn create(path: &str) -> Result<Replace, EffectError> {
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(O_NOFOLLOW)
         .open(dir.at(&tmp)).map_err(|e| os_err(path, &e))?;
     log("create", path);
-    Ok(Replace { dir, name, path: path.to_string(), tmp: Some(tmp), file: Some(file), mode })
+    Ok(Replace { dir, name, path: path.to_string(), tmp: Some(tmp), file: Some(file), mode, existed })
 }
 
 // ------------------------------------------------------------------------------------------------------ walks
@@ -662,6 +704,149 @@ fn not_dumpable() {
 #[cfg(not(target_os = "linux"))]
 fn not_dumpable() {}
 
+/// std.change:Journal (coreutils/lib/interfaces.lis): the changes this process made, in a bounded ring kept in memory,
+/// read with a cursor "<epoch>:<n>" (n: events recorded since the start; epoch: a name for this run, so a cursor of an
+/// earlier run is answered complete false). Recorded after each change succeeded, with the path changed (a link
+/// followed by create: its target, the path actually written). Changes made by other programs are not seen.
+mod journal {
+    use super::{file_parent, Dir, Json};
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    pub const KEPT: usize = 10_000; // events kept (older cursors: complete false)
+    const DESCENDANTS_MAX: usize = 10_000; // a moved folder's entries listed for their own events (more: lose())
+
+    struct Journal {
+        epoch: String,
+        events: VecDeque<Json>,
+        n: u64,    // events ever recorded
+        lost: u64, // cursors before this can't be answered (a move too big to list)
+    }
+
+    fn get() -> &'static Mutex<Journal> {
+        static J: OnceLock<Mutex<Journal>> = OnceLock::new();
+        J.get_or_init(|| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            Mutex::new(Journal { epoch: format!("{:x}-{:x}", nanos, std::process::id()), events: VecDeque::new(),
+                                 n: 0, lost: 0 })
+        })
+    }
+
+    fn file(path: &str) -> Json {
+        Json::reference("File", path)
+    }
+
+    fn push(e: Json) {
+        let mut j = get().lock().unwrap();
+        if j.events.len() == KEPT {
+            j.events.pop_front();
+        }
+        j.events.push_back(e);
+        j.n += 1;
+    }
+
+    /// One change: kind created | changed | deleted (to: None) or moved (path -> to).
+    pub fn record(kind: &str, path: &str, to: Option<&str>) {
+        let mut e = vec![("kind", Json::str(kind)), ("ref", file(path))];
+        if let Some(p) = file_parent(path) {
+            e.push(("parent", file(&p)));
+        }
+        if let Some(t) = to {
+            e.push(("to", file(t)));
+            if let Some(p) = file_parent(t) {
+                e.push(("to_parent", file(&p)));
+            }
+        }
+        push(Json::obj(&e));
+    }
+
+    /// `from` was renamed `to`: its event, then one per entry inside a folder (listed where it is now, silently:
+    /// nothing is logged or given to the caller, the events go to observers). Too many to list: the journal is
+    /// marked lossy instead (observers resync).
+    pub fn moved(from: &str, to: &str, is_dir: bool) {
+        record("moved", from, Some(to));
+        if !is_dir {
+            return;
+        }
+        let mut rels = vec![];
+        let ok = match super::walk(to) {
+            Ok(d) => inside(&d, "", &mut rels, 0),
+            Err(_) => false,
+        };
+        if !ok {
+            let mut j = get().lock().unwrap();
+            j.lost = j.n;
+            return;
+        }
+        for rel in rels {
+            record("moved", &format!("{from}{rel}"), Some(&format!("{to}{rel}")));
+        }
+    }
+
+    /// The entries under folder d as "/a", "/a/b"... (parents first); false when there are too many or a folder
+    /// can't be read.
+    fn inside(d: &Dir, rel: &str, out: &mut Vec<String>, depth: usize) -> bool {
+        if depth > super::DEPTH_MAX {
+            return false;
+        }
+        let rd = match std::fs::read_dir(d.me()) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        let mut names = vec![];
+        for e in rd {
+            let Ok(e) = e else { return false };
+            let Ok(name) = e.file_name().into_string() else { return false };
+            let dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            names.push((name, dir));
+        }
+        names.sort();
+        for (name, dir) in names {
+            let r = format!("{rel}/{name}");
+            out.push(r.clone());
+            if out.len() > DESCENDANTS_MAX {
+                return false;
+            }
+            if dir {
+                match d.open(&name) {
+                    Ok(sub) => {
+                        if !inside(&sub, &r, out, depth + 1) {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// changes({since}): the events after `since` and the current cursor ("" starts following).
+    pub fn changes(since: &str) -> Json {
+        let j = get().lock().unwrap();
+        let now = format!("{}:{}", j.epoch, j.n);
+        let answer = |complete: bool, events: Vec<Json>| {
+            Json::obj(&[("journal", Json::str("org.lisse.coreutils.fs")), ("cursor", Json::Str(now.clone())),
+                        ("complete", Json::Bool(complete)), ("events", Json::Arr(events))])
+        };
+        if since.is_empty() {
+            return answer(true, vec![]);
+        }
+        let k = match since.rsplit_once(':') {
+            Some((e, n)) if e == j.epoch => n.parse::<u64>().ok(),
+            _ => None,
+        };
+        let oldest = j.n - j.events.len() as u64;
+        match k {
+            Some(k) if k <= j.n && k >= oldest && k >= j.lost => {
+                answer(true, j.events.iter().skip((k - oldest) as usize).cloned().collect())
+            }
+            _ => answer(false, vec![]),
+        }
+    }
+}
+
 fn main() {
     not_dumpable();
     let roots: Vec<String> = std::env::args().skip(1)
@@ -676,7 +861,7 @@ fn main() {
 
     p.effect(
         Effect::new("stat", "{of: Ref<File>}", "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}")
-            .action("entry.read").target("of").doc("What the entry is (cu.entry:Stat; a link is a link, never followed)."),
+            .action("entry.read").readonly().target("of").doc("What the entry is (cu.entry:Stat; a link is a link, never followed)."),
         |ctx, a| {
             let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
             let m = lstat_path(&path)?;
@@ -699,7 +884,7 @@ fn main() {
     p.effect(
         Effect::new("info", "{of: Ref<File>}",
                     "{kind: Str, size: Int, modified: Num, mode: Int, links: Int, inode: Int, target: Option<Str>}")
-            .action("entry.read").target("of").doc("An entry's lstat, with a link's target as written."),
+            .action("entry.read").readonly().target("of").doc("An entry's lstat, with a link's target as written."),
         |ctx, a| {
             let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
             let m = lstat_path(&path)?;
@@ -727,7 +912,7 @@ fn main() {
 
     p.effect(
         Effect::new("list", "{of: Ref<File>}", "List<{ref: Ref<File>, name: Str, kind: Str}>")
-            .action("tree.read").target("of").doc("A folder's entries, in name order (cu.tree:Listable; links as links). Through a link, the \
+            .action("tree.read").readonly().target("of").doc("A folder's entries, in name order (cu.tree:Listable; links as links). Through a link, the \
                   entries are named where they are."),
         |ctx, a| {
             let path = resolve(ctx, "tree.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -741,7 +926,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("get", "{of: Ref<File>}", "Str").action("content.read").target("of")
+        Effect::new("get", "{of: Ref<File>}", "Str").action("content.read").readonly().target("of")
             .doc("A regular file's content as text (std.content:Readable; UTF-8, at most 16 MiB)."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -756,7 +941,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("open", "{of: Ref<File>}", "Any").action("content.read").target("of")
+        Effect::new("open", "{of: Ref<File>}", "Any").action("content.read").readonly().target("of")
             .doc("A regular file's bytes, as a stream of Bytes chunks read on demand (cu.content:Openable)."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -766,7 +951,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("open_at", "{of: Ref<File>, offset: Int}", "Any").action("content.read").target("of")
+        Effect::new("open_at", "{of: Ref<File>, offset: Int}", "Any").action("content.read").readonly().target("of")
             .doc("A regular file's bytes from offset (std.stream:Seekable); past the end, a stream that ends at once."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -801,6 +986,7 @@ fn main() {
                 Some(16) => err("conflict", &format!("{path}: in use (a mount point?)")),
                 _ => os_err(&path, &e),
             })?;
+            journal::record("deleted", &path, None);
             Ok(Out::Value(Json::Null))
         },
     );
@@ -822,6 +1008,7 @@ fn main() {
                 Some(18) => err("conflict", &format!("{from} and {to} are on different file systems (copy, then remove)")),
                 _ => os_err(&from, &e),
             })?;
+            journal::moved(&from, &to, is_dir);
             Ok(Out::Value(Json::Null))
         },
     );
@@ -836,6 +1023,7 @@ fn main() {
                 Some(17) => err("exists", &format!("{path}: already exists")),
                 _ => os_err(&path, &e),
             })?;
+            journal::record("created", &path, None);
             Ok(Out::Value(Json::Null))
         },
     );
@@ -843,7 +1031,7 @@ fn main() {
     // cu.tree:Creatable: a child's reference from a folder and a name, so a generic consumer (cu.cp_r) makes children
     // without knowing that a File id is a path
     p.effect(
-        Effect::new("child", "{of: Ref<File>, name: Str}", "Ref<File>").action("tree.read").target("of")
+        Effect::new("child", "{of: Ref<File>, name: Str}", "Ref<File>").action("tree.read").readonly().target("of")
             .doc("The File named `name` in this folder (nothing is created or checked; one component: no /, not . \
                   or ..)."),
         |_, a| {
@@ -867,6 +1055,7 @@ fn main() {
                 Some(17) => err("exists", &format!("{path}: already exists")),
                 _ => os_err(&path, &e),
             })?;
+            journal::record("created", &real, None);
             Ok(Out::Value(Json::reference("File", &path)))
         },
     );
@@ -890,6 +1079,7 @@ fn main() {
             }
             fs::set_permissions(format!("/proc/self/fd/{}", f.as_raw_fd()), fs::Permissions::from_mode(mode as u32))
                 .map_err(|e| os_err(&path, &e))?;
+            journal::record("changed", &path, None);
             Ok(Out::Value(Json::Null))
         },
     );
@@ -908,12 +1098,13 @@ fn main() {
                 Some(17) => err("exists", &format!("{path}: already exists")),
                 _ => os_err(&path, &e),
             })?;
+            journal::record("created", &path, None);
             Ok(Out::Value(Json::Null))
         },
     );
 
     p.effect(
-        Effect::new("readlink", "{of: Ref<File>}", "Str").action("entry.read").target("of")
+        Effect::new("readlink", "{of: Ref<File>}", "Str").action("entry.read").readonly().target("of")
             .doc("A link's target, as written."),
         |ctx, a| {
             let path = resolve(ctx, "entry.read", &file_arg(a, "of")?, Last::Entry)?;
@@ -928,7 +1119,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("hash", "{of: Ref<File>, algorithm: Str}", "Str").action("content.read").target("of")
+        Effect::new("hash", "{of: Ref<File>, algorithm: Str}", "Str").action("content.read").readonly().target("of")
             .doc("A regular file's digest, lowercase hex (algorithm: \"sha256\")."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -951,7 +1142,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("head", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").target("of")
+        Effect::new("head", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").readonly().target("of")
             .doc("A text file's first lines (10 by default; UTF-8; at most 16 MiB of them)."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -972,7 +1163,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("tail", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").target("of")
+        Effect::new("tail", "{of: Ref<File>, lines?: Int}", "Str").action("content.read").readonly().target("of")
             .doc("A text file's last lines (10 by default), read backwards from its end (UTF-8; at most 16 MiB of them)."),
         |ctx, a| {
             let path = resolve(ctx, "content.read", &file_arg(a, "of")?, Last::Follow)?;
@@ -1014,7 +1205,7 @@ fn main() {
     p.effect(
         Effect::new("du", "{of: Ref<File>}",
                     "{bytes: Int, files: Int, dirs: Int, skipped: List<{ref: Ref<File>, why: Str}>}")
-            .action("tree.read").target("of")
+            .action("tree.read").readonly().target("of")
             .doc("Bytes used by the entries under a folder (lstat sizes; a link counts as itself). A folder below is \
                   listed only if the context allows tree.read on it, an entry counted only if it allows entry.read; the \
                   others are in skipped."),
@@ -1046,7 +1237,7 @@ fn main() {
     p.effect(
         Effect::new("find", "{of: Ref<File>, name: Str, max_depth?: Int}",
                     "{items: List<{ref: Ref<File>, kind: Str}>, skipped: List<{ref: Ref<File>, why: Str}>, complete: Bool}")
-            .action("tree.read").target("of")
+            .action("tree.read").readonly().target("of")
             .doc("Entries under a folder whose name matches a glob (* and ?), depth first in name order, max_depth \
                   levels down (1: the folder's own entries; by default, all). A folder below is listed only if the context allows \
                   tree.read on it (else in skipped)."),
@@ -1075,7 +1266,7 @@ fn main() {
         Effect::new("grep", "{of: Ref<File>, text: Str}",
                     "{matches: List<{ref: Ref<File>, line: Int, text: Str}>, skipped: List<{ref: Ref<File>, why: Str}>, \
                      complete: Bool}")
-            .action("content.read").target("of")
+            .action("content.read").readonly().target("of")
             .doc("Lines holding `text` (literal) in a file, or in the files under a folder: a folder only if the \
                   context also allows tree.read on it (else denied), each file opened only if it allows content.read on \
                   it, each folder below listed only if it allows tree.read. Binary files are skipped (said). Lines are \
@@ -1137,7 +1328,7 @@ fn main() {
     );
 
     p.effect(
-        Effect::new("search", "{query: Str}", "List<{ref: Any, title: Str}>").action("search").domain()
+        Effect::new("search", "{query: Str}", "List<{ref: Any, title: Str}>").action("search").readonly().domain()
             .doc("Files under the provider's roots whose name (case-insensitive) or text (literal, in its first 8 \
                   MiB) holds the query, among those this context may read (std.search:Searchable): a folder is listed \
                   only if the context allows tree.read on it, a file named or opened only if it allows content.read. \
@@ -1175,6 +1366,17 @@ fn main() {
         },
     );
 
+    p.effect(
+        Effect::new("changes", "{of: Ref<File>, since: Str}", "{journal: Str, cursor: Str, complete: Bool, \
+                     events: List<{kind: Str, ref: Any, parent?: Any, to?: Any, to_parent?: Any}>}")
+            .action("change.observe").readonly().target("of")
+            .doc("std.change:Journal: the changes this provider made itself since the cursor, on every File (not only \
+                  under of): created, changed (content or permissions), deleted, moved (and each thing inside a \
+                  moved folder). Kept in memory, the last 10000; complete false when the cursor is older, from \
+                  another run of cu-fs, or malformed. Changes made by other programs are not there."),
+        |_, a| Ok(Out::Value(journal::changes(a.get("since")?.as_str()?))),
+    );
+
     p.implements("File", "std.content:Readable", &[("get", "get")]);
     p.implements("File", "cu.content:Openable", &[("open", "open")]);
     p.implements("File", "cu.content:Writable", &[("create", "create")]);
@@ -1185,6 +1387,7 @@ fn main() {
     p.implements("File", "std.search:Searchable", &[("search", "search")]);
     p.implements("File", "cu.content:Hashable", &[("digest", "hash")]);
     p.implements("File", "cu.tree:Creatable", &[("child", "child"), ("mkdir", "mkdir_in")]);
+    p.implements("File", "std.change:Journal", &[("changes", "changes")]);
     p.serve();
 }
 

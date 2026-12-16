@@ -11,12 +11,38 @@ catches). A generator, or a plain native, may finish with TailCall/TailEval to c
 
 There is no fuel: termination is not guaranteed. An embedder may pass `poll`, a function called every POLL_EVERY
 steps, which may raise Fault("cancelled", ...) (fatal: nothing catches it) to stop an evaluation.
+
+A run may also be sliced (call_sliced, resume): at the same points, once the clock passes the run's deadline, the
+machine stops and gives a Paused, its whole state (the stack is explicit), which resume continues later. That is how
+an asynchronous executor lets other work run during long pure computations (cooperative scheduling, spec/embedding.md
+§5). Only the outermost run of a call_sliced pauses: a run nested inside a native (machine.call from host code) runs
+to completion, since the host frames above it can't be suspended.
 """
+
+from time import monotonic
 
 from .values import _RUNNING, Fault, Tagged, Closure, Native, Partial, Param, NOPAY, ABSENT, describe, quote
 from .core import Global
 
 POLL_EVERY = 1024
+
+
+class Paused:
+    """A sliced run stopped at its deadline: the loop's registers and stack, continued by Machine.resume."""
+    __slots__ = ("regs", "stack")
+
+    def __init__(self, regs, stack):
+        self.regs, self.stack = regs, stack
+
+    def close(self):
+        """Abandon the run: close its suspended generators, innermost first (their cleanups run now)."""
+        stack, self.stack = self.stack or [], None
+        for fr in reversed(stack):
+            if type(fr) is GenF:
+                try:
+                    fr.gen.close()
+                except Exception:
+                    pass
 
 
 class Env:
@@ -208,26 +234,56 @@ class Machine:
         except Exception as ex:
             raise Fault("internal", f"internal error ({type(ex).__name__}: {ex})") from ex
 
-    def _run(self, mode, e, env, fn, argpack):
+    def call_sliced(self, f, args, deadline):
+        """call, stopping once time.monotonic() passes `deadline` (checked every POLL_EVERY steps): gives the result,
+        or a Paused to pass to resume."""
+        try:
+            return self._run(APPLY, None, None, f, (list(args), None), deadline=deadline)
+        except Fault:
+            raise
+        except Exception as ex:
+            raise Fault("internal", f"internal error ({type(ex).__name__}: {ex})") from ex
+
+    def resume(self, paused, deadline):
+        """Continue a Paused run until it ends (its result) or passes the new deadline (a Paused again)."""
+        stack, paused.stack = paused.stack, None
+        if stack is None:
+            raise Fault("internal", "this paused run was already resumed")
+        mode, e, env, fn, args, named, val = paused.regs
+        try:
+            return self._run(mode, e, env, fn, (args, named), stack, val, deadline)
+        except Fault:
+            raise
+        except Exception as ex:
+            raise Fault("internal", f"internal error ({type(ex).__name__}: {ex})") from ex
+
+    def _run(self, mode, e, env, fn, argpack, stack=None, val=None, deadline=None):
         prev = getattr(_RUNNING, "poll", None)
         _RUNNING.poll = self.poll
         try:
-            return self._loop(mode, e, env, fn, argpack)
+            return self._loop(mode, e, env, fn, argpack, stack, val, deadline)
         finally:
             _RUNNING.poll = prev
 
-    def _loop(self, mode, e, env, fn, argpack):
-        stack = []
-        val = None
+    def _loop(self, mode, e, env, fn, argpack, stack=None, val=None, deadline=None):
+        if stack is None:
+            stack = []
         args, named = argpack if argpack else (None, None)
         steps = self.steps          # shared by every run of this machine: short runs (continuations) still poll
         poll = self.poll
+        # the next check point (a multiple of POLL_EVERY), or never: one comparison per step
+        check = steps - steps % POLL_EVERY + POLL_EVERY if (poll is not None or deadline is not None) else -1
         while True:
             try:
                 while True:
                     steps += 1
-                    if poll is not None and steps % POLL_EVERY == 0:
-                        poll()
+                    if steps == check:
+                        check += POLL_EVERY
+                        if poll is not None:
+                            poll()
+                        if deadline is not None and monotonic() >= deadline:
+                            self.steps = steps
+                            return Paused((mode, e, env, fn, args, named, val), stack)
                     if mode == EVAL:
                         t = type(e)
                         if t is Global:

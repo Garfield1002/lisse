@@ -66,6 +66,11 @@ def _digest_bytes(algorithm, data):
 # \n \t \r \f \v and \ before any character that is not an ASCII letter or digit; ^ $ (start and end of the text);
 # groups (...) and (?:...); alternation; * + ? {m} {m,} {m,n} (m, n <= 1000) and their lazy forms (a trailing ?).
 # Anything else is a syntax error: regex.valid's err(message), the fault arg for test and find.
+#
+# The extended dialect (the standard namespace `regex`, lisse/textlib.py; spec/text.md §2) adds, on the same machine:
+# named groups (?<name>...) and (?P<name>...); scoped flags (?ims-ims:...) and leading flags (?ims) at the very
+# start; \b \B (ASCII word boundaries), \A \z; the flags i (Unicode simple case folding, _fold_table), m (^ $ at
+# lines) and s (. matches "\n"). The intrinsics keep the strict dialect above (cu-utils implements it natively).
 
 MAX_REPEAT = 1000
 MAX_PROGRAM = 50000         # instructions
@@ -114,9 +119,116 @@ def _ascii_alnum(c):
     return "0" <= c <= "9" or "a" <= c <= "z" or "A" <= c <= "Z"
 
 
+_FOLD = None
+
+
+def _fold_table():
+    """[(code point, members of its case class)], sorted: the code points whose class (code points with the same
+    simple fold, lower(upper(c)), each mapping taken only when it gives one code point) has two members or more.
+    Built once, on the first case-insensitive pattern."""
+    global _FOLD
+    if _FOLD is None:
+        classes = {}
+        for c in range(0x20000):
+            if 0xD800 <= c <= 0xDFFF:
+                continue
+            ch = chr(c)
+            u = ch.upper()
+            if len(u) != 1:
+                u = ch
+            low = u.lower()
+            if len(low) != 1:
+                low = u
+            classes.setdefault(ord(low), []).append(c)
+        table = []
+        for members in classes.values():
+            if len(members) > 1:
+                ms = tuple(members)
+                table.extend((m, ms) for m in members)
+        table.sort()
+        _FOLD = table
+    return _FOLD
+
+
+def _fold(ranges):
+    """ranges (normal: sorted, disjoint) closed under case folding."""
+    out, j, n = list(ranges), 0, len(ranges)
+    for c, members in _fold_table():
+        while j < n and ranges[j][1] < c:
+            j += 1
+        if j == n:
+            break
+        if ranges[j][0] <= c:
+            out.extend((m, m) for m in members)
+    return _normal(out)
+
+
+_ASSERTIONS = ("bol", "eol", "bol_m", "eol_m", "wordb", "nwordb")
+_FLAGS = "ims"
+
+
+def _is_word(c):
+    return 48 <= c <= 57 or 65 <= c <= 90 or c == 95 or 97 <= c <= 122
+
+
 class _Parser:
-    def __init__(self, src):
+    def __init__(self, src, extended=False):
         self.s, self.i, self.n, self.groups = src, 0, len(src), 0
+        self.ext, self.names = extended, {}
+        self.flags = set()
+        if extended:
+            self.leading_flags()
+
+    def leading_flags(self):
+        """(?ims) at the very start: the flags for the whole pattern."""
+        j = 2
+        if not self.s.startswith("(?"):
+            return
+        while j < self.n and self.s[j] in _FLAGS:
+            j += 1
+        if j > 2 and j < self.n and self.s[j] == ")":
+            self.flags = self.read_flags(self.s[2:j], 0)
+            self.i = j + 1
+
+    def read_flags(self, text, at):
+        out = set()
+        for f in text:
+            if f not in _FLAGS:
+                raise RegexError("unknown flag", at)
+            if f in out:
+                raise RegexError("repeated flag", at)
+            out.add(f)
+        return out
+
+    def group_head(self, at):
+        """After "(?" in the extended dialect: ("name", name) or ("flags", flags)."""
+        s = self.s
+        if s[self.i:self.i + 2] == "P<" or s[self.i:self.i + 1] == "<":
+            self.i += 2 if s[self.i] == "P" else 1
+            j = self.i
+            while self.i < self.n and (s[self.i] == "_" or _ascii_alnum(s[self.i])):
+                self.i += 1
+            name = s[j:self.i]
+            if not name or "0" <= name[0] <= "9" or self.peek() != ">":
+                raise RegexError("bad group name", at)
+            if name in self.names:
+                raise RegexError("repeated group name", at)
+            self.i += 1
+            return "name", name
+        j = self.i
+        while self.i < self.n and s[self.i] not in ":)":
+            self.i += 1
+        if self.peek() != ":":
+            raise RegexError("unknown group syntax", at)
+        on, _, off = s[j:self.i].partition("-")
+        on, off = self.read_flags(on, at), self.read_flags(off, at)
+        if on & off:
+            raise RegexError("repeated flag", at)
+        self.i += 1
+        return "flags", (self.flags | on) - off
+
+    def fold(self, ranges):
+        return _fold(ranges) if "i" in self.flags else ranges
 
     def peek(self):
         return self.s[self.i] if self.i < self.n else None
@@ -140,15 +252,26 @@ class _Parser:
             if depth >= MAX_NEST:
                 raise RegexError("groups nested too deeply", at)
             self.i += 1
-            idx = None
+            idx, outer = None, self.flags
             if self.peek() == "?":
-                if self.s[self.i + 1:self.i + 2] != ":":
+                if self.ext:
+                    self.i += 1
+                    kind, v = self.group_head(at)
+                    if kind == "name":
+                        self.groups += 1
+                        idx = self.groups
+                        self.names[v] = idx
+                    else:
+                        self.flags = v
+                elif self.s[self.i + 1:self.i + 2] != ":":
                     raise RegexError("unknown group syntax", at)
-                self.i += 2
+                else:
+                    self.i += 2
             else:
                 self.groups += 1
                 idx = self.groups
             inner = self.alt(depth + 1)
+            self.flags = outer
             if self.peek() != ")":
                 raise RegexError("missing )", at)
             self.i += 1
@@ -159,16 +282,20 @@ class _Parser:
             return self.cls()
         self.i += 1
         if c == ".":
-            return ("set", [(10, 10)], True)
+            return ("set", [] if "s" in self.flags else [(10, 10)], True)
         if c == "^":
-            return ("bol",)
+            return ("bol_m",) if "m" in self.flags else ("bol",)
         if c == "$":
-            return ("eol",)
+            return ("eol_m",) if "m" in self.flags else ("eol",)
         if c == "\\":
+            e = self.s[self.i:self.i + 1]
+            if self.ext and e and e in "bBAz":
+                self.i += 1
+                return ({"b": "wordb", "B": "nwordb", "A": "bol", "z": "eol"}[e],)
             self.i -= 1
             kind, v = self.escape()
-            return ("set", v, False) if kind == "set" else ("set", [(v, v)], False)
-        return ("set", [(ord(c), ord(c))], False)
+            return ("set", self.fold(v), False) if kind == "set" else ("set", self.fold([(v, v)]), False)
+        return ("set", self.fold([(ord(c), ord(c))]), False)
 
     def escape(self):
         """At a backslash: ("set", ranges) or ("one", code point)."""
@@ -196,7 +323,7 @@ class _Parser:
         c, at = self.peek(), self.i
         if c is None or c not in "*+?{":
             return atom
-        if atom[0] in ("bol", "eol"):
+        if atom[0] in _ASSERTIONS:
             raise RegexError("nothing to repeat", at)
         self.i += 1
         if c == "*":
@@ -257,7 +384,7 @@ class _Parser:
                 if self.peek() == "-" and self.i + 1 < self.n and self.s[self.i + 1] != "]":
                     raise RegexError("bad range", item_at)       # [\\d-z]
                 ranges.extend(lo[1])
-        return ("set", _normal(ranges), neg)
+        return ("set", self.fold(_normal(ranges)), neg)
 
     def item(self):
         if self.s[self.i] == "\\":
@@ -281,7 +408,7 @@ class _Compiler:
         k, prog = x[0], self.prog
         if k == "set":
             self.emit(["set", x[1], x[2]])
-        elif k in ("bol", "eol"):
+        elif k in _ASSERTIONS:
             self.emit([k])
         elif k == "cat":
             for y in x[1]:
@@ -332,13 +459,18 @@ class _Compiler:
 
 
 class Regex:
-    __slots__ = ("prog", "encl", "groups", "slots", "anchored")
+    __slots__ = ("prog", "encl", "groups", "slots", "anchored", "names")
 
-    def __init__(self, src):
-        p = _Parser(src)
+    def __init__(self, src, extended=False, whole=False):
+        """extended: the dialect of the namespace `regex`; whole: a match must span the whole text (as if the
+        pattern were \\A(?:pattern)\\z)."""
+        p = _Parser(src, extended)
         tree = p.alt(0)
         if p.i < p.n:
             raise RegexError("unbalanced )", p.i)
+        if whole:
+            tree = ("cat", [("bol",), ("group", None, tree), ("eol",)])
+        self.names = p.names
         c = _Compiler(2 * (p.groups + 1))
         c.emit(["save", 0])
         c.node(tree)
@@ -350,14 +482,17 @@ class Regex:
         first = (tree[1][0] if tree[1] else None) if tree[0] == "cat" else tree
         self.anchored = first is not None and first[0] == "bol"     # only a match at 0: no later start
 
-    def search(self, text, start):
+    def search(self, text, start, sticky=False, avoid_empty=False):
         """The leftmost-first match at or after start: its slots, or None. A Pike VM: threads in priority order,
         one pass over the text, each thread's slots holding its captures and where its repetitions' current
         iterations began. Within one position, a thread reaching an instruction another (higher priority) thread
         has reached is dropped; for the instructions that don't consume, the state compared is the instruction and
         how many of its enclosing repetitions began their iteration at this position (that decides what follows).
-        So the work per character is bounded by the program's size times its repetition nesting."""
+        So the work per character is bounded by the program's size times its repetition nesting. sticky: only a
+        match starting at start; avoid_empty: no empty match at start (after an empty match there, as Python's re
+        finds the next one)."""
         prog, encl, n = self.prog, self.encl, len(text)
+        anchored = self.anchored or sticky
         init = [-1] * self.slots
         work = [0]
 
@@ -398,6 +533,16 @@ class Regex:
                 elif op == "eol":
                     if pos == n:
                         stack.append((pc + 1, caps))
+                elif op == "bol_m":
+                    if pos == 0 or text[pos - 1] == "\n":
+                        stack.append((pc + 1, caps))
+                elif op == "eol_m":
+                    if pos == n or text[pos] == "\n":
+                        stack.append((pc + 1, caps))
+                elif op == "wordb" or op == "nwordb":
+                    at = (pos > 0 and _is_word(ord(text[pos - 1]))) != (pos < n and _is_word(ord(text[pos])))
+                    if at == (op == "wordb"):
+                        stack.append((pc + 1, caps))
                 else:
                     lst.append((pc, caps))
 
@@ -411,6 +556,8 @@ class Regex:
             for pc, caps in clist:
                 ins = prog[pc]
                 if ins[0] == "match":
+                    if avoid_empty and caps[1] == start:
+                        continue
                     matched = caps
                     break
                 if c >= 0:
@@ -424,9 +571,9 @@ class Regex:
             if pos >= n:
                 break
             pos += 1
-            if matched is None and not self.anchored:
+            if matched is None and not anchored:
                 add(nlist, seen, 0, init, pos)
-            if not nlist and (matched is not None or self.anchored):
+            if not nlist and (matched is not None or anchored):
                 break
             clist = nlist
         return matched
@@ -436,14 +583,15 @@ _CACHE = {}
 CACHE_MAX = 256
 
 
-def compile_regex(src):
+def compile_regex(src, extended=False, whole=False):
     """-> a Regex, or raises RegexError."""
-    r = _CACHE.get(src)
+    key = (src, extended, whole)
+    r = _CACHE.get(key)
     if r is None:
-        r = Regex(src)
+        r = Regex(src, extended, whole)
         if len(_CACHE) >= CACHE_MAX:
             _CACHE.clear()
-        _CACHE[src] = r
+        _CACHE[key] = r
     return r
 
 

@@ -1,0 +1,345 @@
+// indexing: an indexed search over ANY resource type, through the catalogue's interfaces only (cu.tree:Listable,
+// cu.entry:Stat, std.content:Readable; coreutils/lib/interfaces.lis) and the `index` store provider
+// (examples/shared/providers/index.py). Nothing here knows files: ids may have any shape, a display path is the
+// Listable names from the scope down (never string surgery on ids), and several containers are indexed side by side
+// (the store links each entry to the containers it was listed in). Tags, rating and comment are indexed as fields
+// through `tagging.info(r)` (coreutils/lib/tagging.lis) when that module is there.
+//
+//   indexing.search(query, under, opts?)   -> Extension<List<Result>>, best first
+//   indexing.refresh(container, full?)     -> Extension<Int>: bring the store up to date below it (entries changed)
+//   indexing.touch(r)                      -> Extension<Int>: r changed (a provider whose containers' times don't say
+//                                             so, and that has no change journal): read it again now
+//   indexing.status(container, opts?)      -> Extension<record>: what the store holds
+//   indexing.parse(query)                  -> {terms, filters} (pure: the query language)
+//   indexing.result_node(r, node_for?)     -> Extension<Node>: one result's node, node_for(r)'s (default: its type's
+//                                             own through ux.for, else `generic_node`) with the Match first
+//   indexing.searchable(a)                 -> std.search:Searchable's search as a composite: a = {of, query}
+//
+// Result: {ref, parent, path: List<Str> (names from opts.base, default `under`), title (the path joined by "/"),
+//          name, kind, rank, score, snippet, line, name_match, content_match, field_match, tags, rating, comment,
+//          size, modified}.
+// opts: {limit: 50, max_age (seconds; null: the store's default), base (a container above `under`: the source
+//        walked, and where paths start; default `under`), skip (name => Bool: entries not indexed; default dotfiles), actions ({see, read, meta}: the actions
+//        the store checks with the caller's policy; default the catalogue's entry.read, content.read, meta.read),
+//        max_text (bytes; bigger contents are indexed by name only)}
+//
+// Freshness (the performance contract). A search does NOT walk the tree every time: a source (the container
+// searched) is walked when the store says it is due (never walked, or walked more than max_age seconds ago,
+// default 10 s: $LISSE_INDEX_MAX_AGE). A walk stats every known container in one pass (the plan comes from the
+// store in one call) and lists again only those whose modified time changed: it assumes a container's time changes
+// when an entry is added, removed or renamed in it, and an entry's when its content changes. Containers or entries
+// whose time is unknown (Known's `unknown`) are listed / read again on every walk. A provider whose times don't
+// follow that (an in-place write that keeps the folder's time) needs `touch(r)` or `refresh(c, true)`, unless it
+// implements the change journal (below).
+//
+// The change journal (std.change:Journal, coreutils/lib/interfaces.lis). When the source's type implements it, every
+// search (and status) first pulls what the provider changed since the cursor the store keeps for that source (one
+// call when nothing changed) and applies it at once: the containers concerned are listed again, changed entries read
+// again, moved-from and deleted entries dropped. So a change made through such a provider (cu-fs, the notes test
+// provider) is seen by the very next search, in-place edits included, and nobody needs to call touch. Events the
+// provider lost (complete false: it restarted, the cursor is too old) make the search walk. Changes made outside the
+// provider (an editor) aren't in its journal: the max_age walk stays as the backstop. A caller whose policy refuses
+// change.observe (a guest: it is not a `.read`) doesn't follow and never sees an event: it searches as without a
+// journal, and leaves the cursor where it was for the owner. What a caller couldn't read again stays pending in the
+// store (the source is due a walk), so a guest's partial view never hides a change from the owner. Only the source's
+// own type's journal is followed (a source holding resources of other providers relies on walks for those).
+//
+// Visibility (the no-leak contract). The store answers a lookup with the rows the CALLER's policy would allow:
+// ctx.allows_each(see) on every row shown, (read) before a content match or a snippet, (meta) before tag fields
+// (examples/shared/providers/index.py `lookup`). It is a hypothetical decision on the action the catalogue's
+// convention names, not a real read: a policy deciding on something else than the action and the resource (the
+// operation's name, its arguments) is answered as if for the store's own operation. See findings/search.md.
+
+// ------------------------------------------------------------------------------------------------ reading
+
+let ls = r => Extension.flat_map(interfaces.resolve("cu.tree:Listable", r), d => d.list());
+let stat = r => Extension.flat_map(interfaces.resolve("cu.entry:Stat", r), d => d.stat());
+let text = r => Extension.flat_map(interfaces.resolve("std.content:Readable", r), d => d.get());
+
+let known_or = (v, d) => match v { known(x) => x, _ => d };
+let tm = s => known_or(s.modified, -1);                    // -1: unknown (listed / read again on every walk)
+let is_container = e => if has(e, "container") then e.container else e.kind == "dir";
+
+let defaults = {limit: 50, max_age: null, base: null, skip: name => starts_with(name, "."), actions: {},
+                max_text: 10485760};
+let options = opts => merge(defaults, opts);
+
+// why a text couldn't be read, as the store records it
+let state_of = f => if f.code == "invalid" || f.code == "type" then "binary" else if f.code == "denied" then "denied"
+                    else if f.code == "too_large" then "large" else "error";
+
+// tags, rating and comment through the tagging module (none when it isn't there or refuses: then the store keeps
+// what it had)
+let fields = r => Extension.map(attempt(Extension.flat_map(Extension.pure(null), u => tagging.info(r))), t =>
+  match t { ok(x) => {tags: x.tags, rating: x.rating, comment: x.comment}, err(_) => {} });
+
+// one entry of the container `parent`, as this caller reads it (a record for index.put)
+let entry = (parent, e, s, o) => (
+  let base = {ref: e.ref, parent: parent, name: e.name, kind: if is_container(e) && e.kind == "file" then "dir"
+              else e.kind, size: known_or(s.size, 0), modified: tm(s)};
+  do Extension {
+    f <- fields(e.ref);
+    c <- if e.kind != "file" || is_container(e) then Extension.pure({state: "none"})
+         else if known_or(s.size, 0) > o.max_text then Extension.pure({state: "large"})
+         else Extension.map(attempt(text(e.ref)), t => match t {
+           ok(x) => {state: "text", text: x}, err(x) => {state: state_of(x)} });
+    <- Extension.pure(merge(merge(base, c), f))
+  });
+
+// ------------------------------------------------------------------------------------------------ walking
+
+// list the container c again (its modified time: m): diff its children against the store, read what changed, put
+// it in one call, and list new subcontainers the same way. How many entries changed. A child this caller can't
+// stat leaves c unrecorded (a better-privileged caller lists it again; what it saw is kept).
+letrec relist = (c, m, o) => Extension.flat_map(attempt(ls(c)), l => match l {
+  err(_) => Extension.pure(0),
+  ok(found) => (
+    let kids = filter(found, e => !o.skip(e.name));
+    do Extension {
+      had <- index.children({of: c});
+      let gone = filter(entries(had), kv => !any(kids, e => e.name == kv[0] && e.ref == kv[1].ref));
+      _ <- traverse(gone, kv => index.drop({of: kv[1].ref, parent: c}), Extension);
+      seen <- traverse(kids, e => Extension.flat_map(attempt(stat(e.ref)), x => match x {
+        err(_) => Extension.pure({ok: false, put: none, sub: none}),
+        ok(s) => (
+          let old = if has(had, e.name) && had[e.name].ref == e.ref then some(had[e.name]) else none;
+          let changed = match old {
+            some(h) => h.kind != e.kind && !(is_container(e) && h.kind == "dir") || tm(s) < 0
+                       || h.modified < 0 && !is_container(e) || h.state == "denied"
+                       || !is_container(e) && (h.size != known_or(s.size, 0) || h.modified != tm(s)),
+            none => true };
+          if !changed then Extension.pure({ok: true, put: none, sub: none})
+          else Extension.map(entry(c, e, s, o), r => {ok: true, put: some(r),
+            sub: if is_container(e) && old == none then some({ref: e.ref, m: tm(s)}) else none}))
+      }), Extension);
+      let puts = concat(map(seen, x => match x.put { some(r) => [r], none => [] }));
+      _ <- if len(puts) > 0 then index.put_many({entries: puts}) else Extension.pure(0);
+      subs <- traverse(concat(map(seen, x => match x.sub { some(d) => [d], none => [] })),
+                       d => relist(d.ref, d.m, o), Extension);
+      _ <- if all(seen, x => x.ok) then index.listed({of: c, modified: m}) else Extension.pure(null);
+      <- Extension.pure(len(gone) + len(puts) + sum(subs))
+    })
+});
+
+// the tag fields below src, from the tagging module's tag index (one call): the items it gives are updated, and
+// the ones the store had tags for and it didn't give are asked one by one (tagging.info), never cleared blindly
+let sync_tags = src => Extension.flat_map(attempt(Extension.flat_map(Extension.pure(null), u => tagging.tagged(src))),
+  t => match t {
+    err(_) => Extension.pure(0),
+    ok(items) => do Extension {
+      a <- index.tags_sync({under: src, items: items});
+      // what this caller can't read is left as it is (a guest never clears what the owner indexed)
+      asked <- traverse(a.stale, r => Extension.map(fields(r), f => if has(f, "tags") then [merge({ref: r}, f)] else []),
+                        Extension);
+      let again = concat(asked);
+      b <- if len(again) > 0 then index.tags_sync({under: src, items: again}) else Extension.pure({changed: 0});
+      <- Extension.pure(a.changed + b.changed)
+    }
+  });
+
+// bring the store up to date below src: stat every known container (the plan: one call), list again the ones whose
+// time changed (or every one: full), sync the tag fields when the tagging module offers a tag index, and record
+// the walk. How many entries changed.
+let walk = (src, full, o) => do Extension {
+  plan <- index.containers({under: src});
+  ns <- traverse(plan, c => Extension.flat_map(attempt(stat(c.ref)), st => match st {
+    err(_) => Extension.pure(0),
+    ok(s) => if full || c.modified < 0 || tm(s) < 0 || tm(s) != c.modified then relist(c.ref, tm(s), o)
+             else Extension.pure(0)
+  }), Extension);
+  k <- sync_tags(src);
+  _ <- index.checked({of: src});
+  _ <- index.flush({});
+  <- Extension.pure(sum(ns) + k)
+};
+
+let refresh = (container, full = false, opts = {}) => walk(container, full, options(opts));
+
+// ------------------------------------------------------------------------------------------------ the change journal
+
+// read one entry again (a journal said it changed): its stat, its text, put in one call. A failure leaves it pending
+// in the store (the next walk, anyone's, lists its container again)
+let reread = (x, o) => Extension.flat_map(attempt(stat(x.ref)), st => match st {
+  err(_) => Extension.pure(0),
+  ok(s) => Extension.flat_map(
+    entry(x.parent, merge({ref: x.ref, name: x.name, kind: s.kind}, if has(s, "container") then {container: s.container}
+                                                                     else {}), s, o),
+    r => Extension.map(index.put(r), _ => 1))
+});
+
+// list a container again now (a journal said something in it was created, moved or deleted)
+let relist_now = (c, o) => Extension.flat_map(attempt(stat(c)), st => match st {
+  ok(s) => relist(c, tm(s), o), err(_) => Extension.pure(0) });
+
+// Follow src's type's change journal (std.change:Journal) from where the store left it (d: index.due's answer, which
+// carries the source's journal and cursor): pull what the provider changed since and apply it at once, so a search
+// right after a change made through the provider sees it (no touch, no walk). {walk, n}: walk when the store says the
+// events can't be applied exactly (complete false: a restarted provider, a cursor too old; another journal; a move
+// it can't place). No journal, or a caller its policy refuses change.observe: nothing happens ({walk: false}): the
+// store is used as without a journal (the max_age walk). When nothing changed: one call (the provider's changes).
+let follow = (src, d, o) => Extension.flat_map(
+  attempt(Extension.flat_map(interfaces.resolve("std.change:Journal", src), j => j.changes({since: d.cursor}))),
+  c => match c {
+    err(_) => Extension.pure({walk: false, n: 0}),
+    ok(ch) => if ch.complete && len(ch.events) == 0 && ch.journal == d.journal && ch.cursor == d.cursor
+              then Extension.pure({walk: false, n: 0})
+              // (a caller refused the store's cache writes leaves the journal to others: as without one)
+              else Extension.flat_map(attempt(index.journal({of: src, journal: ch.journal, since: d.cursor,
+                                        cursor: ch.cursor, complete: ch.complete, events: ch.events})), x => match x {
+                err(_) => Extension.pure({walk: false, n: 0}),
+                ok(a) => do Extension {
+                  r1 <- traverse(a.reread, y => reread(y, o), Extension);
+                  r2 <- traverse(a.relist, y => relist_now(y, o), Extension);
+                  _ <- index.flush({});
+                  <- Extension.pure({walk: a.walk, n: sum(r1) + sum(r2)})
+                }
+              })
+  });
+
+// follow the journal (when there is one), then walk src when the store says it is due (or the journal said to)
+let fresh = (src, o) => do Extension {
+  d <- index.due(if o.max_age == null then {of: src} else {of: src, max_age: o.max_age});
+  j <- follow(src, d, o);
+  n <- if d.due || j.walk then walk(src, false, o) else Extension.pure(0);
+  <- Extension.pure(n + j.n)
+};
+
+// r changed: list again what holds it (or r itself, a container), now
+let touch = (r, opts = {}) => (
+  let o = options(opts);
+  do Extension {
+    k <- index.known({of: r});
+    _ <- index.touch({of: r});
+    ns <- traverse(if k.container then [r] else k.parents, c => Extension.flat_map(attempt(stat(c)), st => match st {
+      ok(s) => relist(c, tm(s), o), err(_) => Extension.pure(0) }), Extension);
+    _ <- index.flush({});
+    <- Extension.pure(sum(ns))
+  });
+
+// ------------------------------------------------------------------------------------------------ the query language
+
+// Lisse has no number parsing and no substrings (yet): digits are read one by one
+let digit = c => find(range(10), i => "0123456789"[i] == c);
+let is_num = s => len(s) > 0 && all(split(s, "."), p => len(p) > 0 && all(split(p, ""), c => digit(c) != none))
+                  && len(split(s, ".")) <= 2;
+let int_of = s => reduce(split(s, ""), 0, (n, c) => n * 10 + match digit(c) { some(i) => i, none => 0 });
+let num_of = s => (let p = split(s, "."); if len(p) == 1 then int_of(p[0])
+                   else int_of(p[0]) + int_of(p[1]) / reduce(split(p[1], ""), 1, (n, c) => n * 10));
+let chars = s => split(s, "");
+let from = (s, i) => join(drop(chars(s), i), "");
+let upto = (s, i) => join(take(chars(s), i), "");
+
+let SIZES = {b: 1, k: 1024, kb: 1024, m: 1048576, mb: 1048576, g: 1073741824, gb: 1073741824};
+let AGES = {s: 1, min: 60, h: 3600, d: 86400, w: 604800, mo: 2592000, y: 31536000};
+
+// "<7d", ">=4", "1M", "=0": {op, n} scaled by its unit, or err(message)
+let measure = (v, units, what) => (
+  let op = if starts_with(v, "<=") || starts_with(v, ">=") then upto(v, 2)
+           else if starts_with(v, "<") || starts_with(v, ">") || starts_with(v, "=") then upto(v, 1) else "=";
+  let rest = lower(trim(from(v, if op == "=" && !starts_with(v, "=") then 0 else len(op))));
+  let unit = find(sort_by(keys(units), u => -len(u)), u => ends_with(rest, u) && is_num(upto(rest, len(rest) - len(u))));
+  match unit {
+    some(u) => ok({op: op, n: num_of(upto(rest, len(rest) - len(u))) * units[u]}),
+    none => if is_num(rest) then ok({op: op, n: num_of(rest)})
+            else err(what + ": write a number after <, >, <=, >= or =, as " + (
+              if what == "size" then "size:>1M" else if what == "rating" then "rating:>=4" else "modified:<7d"))
+  });
+
+let FILTERS = ["type", "kind", "ext", "size", "modified", "rating"];
+let FIELDS = ["name", "content", "tag", "comment"];
+let UNITS = {size: SIZES, modified: AGES, rating: {}};
+
+let term = (f, v) => if ends_with(v, "*") && len(v) > 1 then {field: f, kind: "prefix", value: replace(v, "*", "")}
+                     else {field: f, kind: "word", value: v};
+
+let add = (acc, k, x) => if k == "terms" then merge(acc, {terms: concat([acc.terms, [x]])})
+                         else if k == "filters" then merge(acc, {filters: concat([acc.filters, [x]])})
+                         else merge(acc, {errors: concat([acc.errors, [x]])});
+
+// one word of a query: field:value, a filter, or a word
+let word = (acc, w) => (
+  let parts = split(w, ":");
+  let f = lower(parts[0]);
+  let v = join(drop(parts, 1), ":");
+  if len(parts) > 1 && v != "" && contains(FILTERS, f) then (
+    if has(UNITS, f) then match measure(v, UNITS[f], f) {
+      ok(m) => add(acc, "filters", {name: f, op: m.op, value: v, n: m.n}),
+      err(e) => add(acc, "errors", e) }
+    else add(acc, "filters", {name: f, op: "=", value: v, n: 0}))
+  else if len(parts) > 1 && v != "" && contains(FIELDS, f) then add(acc, "terms", term(f, v))
+  else if replace(replace(w, "*", ""), ":", "") == "" then acc
+  else add(acc, "terms", term("any", w)));
+
+let spaces = s => replace(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), " ", " ");
+let words = s => filter(split(spaces(s), " "), w => w != "");
+
+// words (AND: each in the name, the text, or a tag), "a phrase", prefix*, name:w, content:w, tag:t, comment:w,
+// field:"a phrase", type:, kind:, ext:, size:, modified:, rating:. An unknown field:value is a plain word.
+let parse = q => (
+  let parts = split(q, "\"");
+  // a quoted part whose previous part ends with `field:` is that field's phrase
+  let field_before = i => (let ws = words(parts[i - 1]);
+    let raw = if ends_with(parts[i - 1], ":") && len(ws) > 0 then ws[len(ws) - 1] else "";
+    let f = lower(replace(raw, ":", ""));
+    if raw != "" && contains(FIELDS, f) then some(f) else none);
+  let pieces = concat(map(range(len(parts)), i =>
+    if i % 2 == 1 then [{phrase: true, field: match field_before(i) { some(f) => f, none => "any" }, text: parts[i]}]
+    else (let ws = words(parts[i]);
+          let cut = i + 1 < len(parts) && field_before(i + 1) != none;
+          map(if cut then take(ws, len(ws) - 1) else ws, w => {phrase: false, field: "any", text: w}))));
+  reduce(pieces, {terms: [], filters: [], errors: []}, (acc, p) =>
+    if !p.phrase then word(acc, p.text)
+    else if trim(p.text) == "" then acc
+    else if len(words(p.text)) == 1 then add(acc, "terms", {field: p.field, kind: "word", value: trim(p.text)})
+    else add(acc, "terms", {field: p.field, kind: "phrase", value: trim(p.text)})));
+
+let syntax = "words (all of them, in the name, the text or a tag), \"a phrase\", prefix*, name:w, content:w, " +
+             "tag:t, comment:w, rating:>=4, type:code|doc|text|binary|dir|image, ext:md, modified:<7d, size:>1M";
+
+// ------------------------------------------------------------------------------------------------ searching
+
+let search = (query, under, opts = {}) => (
+  let o = options(opts);
+  let q = parse(query);
+  if len(q.errors) > 0 then Extension.flat_map(Extension.pure(null), u => fail({code: "arg", message: join(q.errors, "; ")}))
+  else if len(q.terms) == 0 && len(q.filters) == 0 then Extension.pure([])
+  else do Extension {
+    _ <- fresh(if o.base == null then under else o.base, o);
+    l <- index.lookup(merge({terms: q.terms, filters: q.filters, under: under, limit: o.limit, actions: o.actions},
+                            if o.base == null then {} else {base: o.base}));
+    <- Extension.pure(map(range(len(l.rows)), i => merge(l.rows[i], {rank: i + 1, title: join(l.rows[i].path, "/")})))
+  });
+
+let status = (container, opts = {}) => do Extension {
+  n <- fresh(container, options(opts));
+  s <- index.status({});
+  <- Extension.pure(merge(omit(s, ["now"]), {updated_now: n}))
+};
+
+// std.search:Searchable's search, for a composite registered by a provider (examples/shared/providers/index.py
+// `searchable_provider`): a = {of, query}
+let searchable = a => Extension.map(search(a.query, a.of), rs => map(rs, r => {ref: r.ref, title: r.title}));
+
+// ------------------------------------------------------------------------------------------------ experiences
+
+// where a result matched, for people
+let matched = r => join(concat([if r.name_match then ["name"] else [],
+                                if r.content_match then ["line " + str(r.line)] else [],
+                                if r.field_match then ["tags"] else []]), ", ");
+
+// a node for any result, from the interfaces: tagging's generic node (Tags, Rating, Details through Stat, Content
+// through Readable, and the metadata actions), which takes an entry whose path is a string
+let generic_node = r => tagging.default_node(merge(r, {path: r.title}));
+
+// a result's own node when its type registers one (ux.for: std.ux:Experience, so a chat found from the file explorer
+// opens as a chat), else the generic one: an Extension giving the node
+let typed_node = r => ux.for(r.ref, _ => generic_node(r));
+
+// one result as a node, with the Match first: an Extension giving it (a collection's `item` may give one). node_for(r)
+// gives a node or an Extension giving one; default typed_node
+let result_node = (r, node_for = typed_node) => Extension.map(ux.later(node_for(r)), n => (
+  let b = ux.body(n);
+  ux.group({id: r.title, title: r.title, icon: b.icon, children: concat([[
+    ux.information({id: "match", title: "Match", value: {rank: r.rank, where: matched(r), snippet: r.snippet},
+                    hints: {format: "kv"}})
+  ], filter(b.children, c => ux.body(c).id != "match")])})));

@@ -124,6 +124,18 @@
     invoke(call) {
       const entry = this.commands.get(call.name);
       if (entry === undefined) throw new Fault("no_command", `no command ${quote(call.name)}`);
+      this.check(call);
+      try {
+        return entry[1](call);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw new Fault("failed", `${call.name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
+      }
+    }
+
+    /* Authorize one invocation (a command's, or a standard operation the host judges: time.now): nothing if
+       `authorize` allows it, else the fault denied (internal if authorize fails or gives something else). */
+    check(call) {
       let ok;
       try {
         ok = this.authorize(call);
@@ -136,12 +148,6 @@
           throw _own(new Fault("internal", `authorize must give true or false, got ${js_type(ok)}`));
         }
         throw new Fault("denied", `${call.name} is not allowed here`);
-      }
-      try {
-        return entry[1](call);
-      } catch (ex) {
-        if (ex instanceof Fault) throw ex;
-        throw new Fault("failed", `${call.name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
       }
     }
   }
@@ -223,14 +229,26 @@
   const REF = new Native("ref", [["type", true], ["ref", true]], _ref, false);
 
   /* Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`: Map type -> Set). */
-  function ref_ctor(domain) {
+  /* Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`). names (a runtime's
+     resource type names, spec/extension.md §5.1): I, when it spells a resource type, is read as its canonical name
+     (an ambiguous short name is the fault `ambiguous`), and the accepted types are accepted under every spelling. */
+  function ref_ctor(domain, names = null) {
     function build(args) {
       if (!args.length || args[0] === T.ANY || (args[0] instanceof T.Type && args[0].ctor === "Any"))
         return new T.Type("Ref", [null, new Set()]);
       if (typeof args[0] !== "string" || !args[0]) throw new Fault("type", `Ref takes an interface name, got ${describe(args[0])}`);
-      const accepted = new Set();
-      for (const [k, ifaces] of domain) if (ifaces.has(args[0])) accepted.add(k);
-      return new T.Type("Ref", [args[0], accepted]);
+      const i = names === null ? args[0] : (names.resolve(args[0]) || args[0]);
+      const kinds = [];
+      for (const [k, ifaces] of domain) if (ifaces.has(i)) kinds.push(k);
+      if (names === null) return new T.Type("Ref", [i, new Set(kinds)]);
+      // the ambiguous short names of the accepted types: a reference spelled so is the fault `ambiguous`
+      const amb = new Map();
+      for (const k of kinds) {
+        const s = names.short_of(k);
+        if (s !== null) amb.set(s, names.ambiguous.get(s).join(", "));
+      }
+      const accepted = new Set(kinds.flatMap(k => names.spellings(k)));
+      return new T.Type("Ref", amb.size ? [i, accepted, amb] : [i, accepted]);
     }
     return new T.TypeCtor("Ref", 0, 1, build, ["interface"]);
   }

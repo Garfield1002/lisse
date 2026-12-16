@@ -239,6 +239,7 @@ class Review2(unittest.TestCase):
             if deadline[0] and time.time() > deadline[0]:
                 raise Fault("cancelled", "time budget")
         err = tempfile.TemporaryFile("w+")
+        self.addCleanup(err.close)
         store = _provider("purgeprov.py", stderr=err)
         try:
             rt = lisse.Runtime(poll=poll)

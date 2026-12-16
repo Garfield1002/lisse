@@ -145,6 +145,51 @@ class ExtensionMonad(World):
                 self.rt.run(src)
 
 
+class EmptyTraverseAndUnions(World):
+    """An empty traverse needs no dictionary to run as an Extension; a provider's types may use `A | B`."""
+
+    def test_traverse_over_nothing_runs(self):
+        src = ('do Extension { hits <- files.search({query: %s}); '
+               'texts <- traverse(hits, h => files.read({of: ref("File", h.ref.ref)})); <- Extension.pure(texts) }')
+        self.assertEqual(self.go(src % '"zzz"'), [])
+        self.assertEqual(self.go(src % '"shopping"'), ["shopping"])
+        # an Extension's operations and the executor resolve it wherever it appears
+        self.assertEqual(self.go("Extension.map(traverse([], x => files.read({of: x})), len)"), 0)
+        self.assertEqual(self.go("traverse([], x => files.read({of: x}))"), [])
+        self.assertEqual(self.go("Extension.flat_map(Extension.pure(1), _ => sequence([]))"), [])
+        self.assertEqual(self.go("check(sequence([]), Extension<List<Int>>)"), [])
+        self.assertEqual(self.rt.inspect(self.rt.run("sequence([])")), {"known": [], "dynamic": False})
+
+    def test_spawned_pure(self):
+        v = asyncio.run(self.rt.execute_async(self.rt.run(
+            "do Extension { p <- async.spawn(sequence([])); <- async.await(p.promise) }"),
+            context=self.ctx))
+        self.assertEqual(v, [])
+
+    def test_provider_with_union_types(self):
+        p = Provider("org.example.opt", namespace="opt")
+
+        @p.pure(input="{a: Str | Null, b?: Int | Null}", output="Str | Null")
+        def pick(a, b=None):
+            return a
+
+        @p.effect(input="{names: List<Str | Null>}", output="List<Str> | Null")
+        def keep(ctx, names):
+            return [n for n in names if n is not None] or None
+        rt = lisse.Runtime()
+        rt.register(p)
+        self.assertEqual(rt.run('[opt.pick(null), opt.pick("x", null), opt.pick("y", 2)]'), [None, "x", "y"])
+        ctx = rt.create_context("agent", "r => auth.allow")
+        self.assertEqual(rt.execute(rt.run('opt.keep({names: ["a", null]})'), context=ctx), ["a"])
+        self.assertIsNone(rt.execute(rt.run('opt.keep({names: [null]})'), context=ctx))
+        for src in ("opt.pick(1)", 'opt.pick("x", "2")', "opt.keep({names: [1]})",
+                    "opt.keep({})"):                        # a nullable field is still required
+            with self.subTest(src=src):
+                with self.assertRaises(Fault) as cm:
+                    rt.run(src)
+                self.assertEqual(cm.exception.code, "contract")
+
+
 class Permissions(World):
     def test_deny_and_canonical_identity(self):
         self.assertEqual(self.fault('files.read({of: ref("File", "/private/c.md")})').code, "denied")

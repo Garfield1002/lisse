@@ -1,0 +1,1671 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lisse files</title>
+<!--
+  A generic Lisse UX web frontend (spec/ux.md). It renders the views server.py reads with the ux module (ux.resolve,
+  ux.view: titles, icons, descriptions, inputs, availability, confirm) and sends back paths and inputs (ux.perform,
+  with the elevation server.py decides). It knows nothing about files: everything shown comes from the experience
+  and its hints. The hint vocabulary it implements is documented in findings/frontend.md:
+    group        role: "sidebar" | "panel" | "toolbar", collapsed
+    collection   layout: "table" | "grid" | "list", columns: ["id" | "id.field"], formats, sort: {by, descending, first},
+                 group_by, hidden: "<column>", conditional, main, select: [action ids]
+    any node     hidden: true, target: [path]
+    information  format: text markdown chips rating bytes date table kv image badge; formats: {field: format}
+    action       placement: "toolbar" | "menu" | "inline", primary, shortcut, multiline: [input], prefill: {input: id},
+                 options_open / suggest: [input], result: "table" | "list" | "text" | "kv"
+  Collections are read by windows (POST /api/page: ux.page): a view stops above them (items: none), then the first
+  window of each is read (100 rows: keys, the items' views at depth 0, their outlines, and the cells a table's
+  columns name), more on scroll. Filtering (by key) and sorting are the server's: the page only shows windows.
+-->
+<style>
+  :root {
+    color-scheme: light; --bg: #f3f4f6; --panel: #ffffff; --side: #eceef1; --fg: #1f2328; --muted: #6b7280;
+    --faint: #9ca3af; --line: #e2e4e8; --line2: #d4d7dc; --accent: #2b6fd6; --accent-weak: #dbe7fb; --sel: #cfe0fb;
+    --sel-fg: #10294f; --hover: #eef1f5; --bad: #c43b31; --warn: #b7791f; --ok: #15803d;
+    --folder: #5b9ce6; --folder-back: #3f7fcc; --sheet: #ffffff; --sheet-line: #c9cdd3; --sheet-fold: #e6e8eb;
+    --shadow: 0 8px 30px rgb(15 23 42 / .16), 0 1px 3px rgb(15 23 42 / .1);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  :root.dark {
+    color-scheme: dark; --bg: #1b1d21; --panel: #23262b; --side: #1f2226; --fg: #e6e7e9; --muted: #9aa0a8;
+    --faint: #6b7178; --line: #31353b; --line2: #3b4047; --accent: #6aa3f5; --accent-weak: #22344f; --sel: #2c4a75;
+    --sel-fg: #eef4ff; --hover: #2b2f35; --bad: #f2786d; --warn: #e5b350; --ok: #4ade80;
+    --folder: #5b9ce6; --folder-back: #3a72b8; --sheet: #e9ebee; --sheet-line: #9aa0a8; --sheet-fold: #c4c8ce;
+    --shadow: 0 8px 30px rgb(0 0 0 / .5), 0 1px 3px rgb(0 0 0 / .4);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg);
+         color: var(--fg); overflow: hidden; }
+  svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
+          stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
+  button { font: inherit; color: inherit; }
+  kbd { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line2); border-bottom-width: 2px;
+        border-radius: 4px; padding: 0 4px; background: var(--bg); }
+
+  #app { display: grid; grid-template-rows: auto auto 1fr auto; height: 100vh; }
+  /* --------------------------------------------------------------------------------------------- top bars */
+  .topbar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--panel);
+            border-bottom: 1px solid var(--line); }
+  .iconbtn { border: 1px solid transparent; background: none; border-radius: 6px; padding: 4px 6px; cursor: pointer;
+             display: inline-flex; align-items: center; gap: 5px; color: var(--fg); }
+  .iconbtn:hover:not(:disabled) { background: var(--hover); border-color: var(--line); }
+  .iconbtn:disabled { opacity: .35; cursor: default; }
+  .iconbtn.on { background: var(--accent-weak); color: var(--accent); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg .iconbtn { border-radius: 0; border: 0; }
+  .crumbs { flex: 1; min-width: 0; display: flex; align-items: center; gap: 1px; border: 1px solid var(--line);
+            background: var(--bg); border-radius: 7px; padding: 2px 6px; overflow: hidden; white-space: nowrap; height: 30px; }
+  .crumbs a { color: var(--fg); text-decoration: none; padding: 2px 6px; border-radius: 5px; cursor: pointer;
+              display: inline-flex; align-items: center; gap: 5px; }
+  .crumbs a:hover { background: var(--hover); }
+  .crumbs a.here { font-weight: 600; }
+  .crumbs .sep { color: var(--faint); display: inline-flex; }
+  .filter { display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--bg);
+            border-radius: 7px; padding: 0 8px; height: 30px; color: var(--muted); }
+  .filter input { border: 0; background: none; outline: none; color: var(--fg); font: inherit; width: 180px; }
+  .filter:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+  .actionbar { display: flex; align-items: center; gap: 2px; padding: 4px 10px; background: var(--panel);
+               border-bottom: 1px solid var(--line); min-height: 38px; flex-wrap: wrap; }
+  .actionbar .label { color: var(--muted); font-size: 12px; margin: 0 6px 0 2px; }
+  .actionbar .sp { flex: 1; }
+  .actionbar .div { width: 1px; height: 20px; background: var(--line); margin: 0 6px; }
+  .act { border: 1px solid transparent; background: none; border-radius: 6px; padding: 4px 9px; cursor: pointer;
+         display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .act:hover:not(:disabled) { background: var(--hover); border-color: var(--line); }
+  .act:disabled { opacity: .4; cursor: not-allowed; }
+  .act.primary { background: var(--accent); color: #fff; }
+  .act.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+  .act.danger { color: var(--bad); }
+  .act .sudo { color: var(--warn); display: inline-flex; }
+  .act.boxed { border-color: var(--line); background: var(--panel); }
+
+  /* --------------------------------------------------------------------------------------------- body */
+  .body { display: grid; grid-template-columns: 220px 1fr 300px; min-height: 0; }
+  .body.nopanel { grid-template-columns: 220px 1fr 0; }
+  .body.nopanel #panel { display: none; }
+  #sidebar { background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; padding: 8px 6px 20px; }
+  .sect { margin-bottom: 8px; }
+  .sect > .head { display: flex; align-items: center; gap: 4px; padding: 6px 8px 3px; font-size: 11px; font-weight: 600;
+                  letter-spacing: .05em; text-transform: uppercase; color: var(--muted); cursor: pointer; user-select: none; }
+  .sect > .head svg.i { width: 12px; height: 12px; transition: transform .12s; }
+  .sect.closed > .head svg.i { transform: rotate(-90deg); }
+  .sect.closed > .content { display: none; }
+  .place { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+           color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .place:hover { background: var(--hover); }
+  .place.active { background: var(--sel); color: var(--sel-fg); }
+  .place .t { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .place .v { color: var(--muted); font-size: 12px; }
+  .place svg.i { color: var(--accent); }
+  .place.act-row svg.i { color: var(--muted); }
+  .side-info { padding: 3px 10px; display: flex; gap: 8px; font-size: 12.5px; white-space: nowrap; overflow: hidden; }
+  .side-info > span:last-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .side-info .k { color: var(--muted); }
+  .sub { padding-left: 12px; }
+
+  #main { overflow: auto; background: var(--panel); min-width: 0; position: relative; outline: none; }
+  #panel { background: var(--side); border-left: 1px solid var(--line); overflow-y: auto; padding: 14px; min-width: 0; }
+
+  /* table */
+  table.items { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+  table.items th { position: sticky; top: 0; z-index: 1; background: var(--panel); text-align: left; font-weight: 500;
+                   color: var(--muted); font-size: 12px; padding: 6px 10px; border-bottom: 1px solid var(--line);
+                   cursor: pointer; user-select: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  table.items th:hover { color: var(--fg); background: var(--hover); }
+  table.items th.num, table.items td.num { text-align: right; }
+  table.items th .dir { color: var(--accent); margin-left: 4px; font-size: 10px; }
+  table.items td { padding: 3px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 30px;
+                   border-bottom: 1px solid transparent; }
+  table.items tr.row:nth-child(even of .row) td { background: color-mix(in srgb, var(--bg) 45%, transparent); }
+  table.items tr.row { cursor: default; }
+  table.items tr.row:hover td { background: var(--hover); }
+  table.items tr.row.sel td { background: var(--sel) !important; color: var(--sel-fg); }
+  table.items tr.row.focus td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+  table.items td.name { display: flex; align-items: center; gap: 8px; }
+  table.items td.name .t { overflow: hidden; text-overflow: ellipsis; }
+  table.items td.muted, .muted { color: var(--muted); }
+  tr.row.sel td.muted { color: inherit; }
+  table.items tr.grp td { font-weight: 600; font-size: 12px; color: var(--accent); padding-top: 12px;
+                          border-bottom: 1px solid var(--line); background: var(--panel) !important; }
+  .inline-acts { display: inline-flex; gap: 2px; margin-left: auto; opacity: 0; }
+  tr.row:hover .inline-acts, tr.row.sel .inline-acts, .tile:hover .inline-acts { opacity: 1; }
+  .inline-acts .act { padding: 1px 5px; }
+
+  /* grid */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px; padding: 12px; }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 6px 8px; border-radius: 8px;
+          border: 1px solid transparent; text-align: center; cursor: default; min-width: 0; }
+  .tile:hover { background: var(--hover); }
+  .tile.sel { background: var(--sel); color: var(--sel-fg); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+  .tile.focus { border-color: var(--accent); }
+  .tile .t { font-size: 12.5px; line-height: 1.3; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2;
+             -webkit-box-orient: vertical; overflow: hidden; max-width: 100%; }
+  .tile .s { font-size: 11px; color: var(--muted); }
+  .tile.sel .s { color: inherit; opacity: .8; }
+  .tile img.thumb { width: 64px; height: 64px; object-fit: contain; }
+  .gh { grid-column: 1 / -1; font-weight: 600; font-size: 12px; color: var(--accent); padding: 8px 4px 2px;
+        border-bottom: 1px solid var(--line); }
+
+  /* list */
+  .list { padding: 6px; }
+  .lrow { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 7px; cursor: default; }
+  .lrow:hover { background: var(--hover); }
+  .lrow.sel { background: var(--sel); color: var(--sel-fg); }
+  .lrow.focus { box-shadow: inset 2px 0 0 var(--accent); }
+  .lrow .tt { flex: 1; min-width: 0; }
+  .lrow .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lrow .s { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lrow.sel .s { color: inherit; opacity: .8; }
+
+  .section-title { font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+                   color: var(--muted); padding: 14px 16px 6px; display: flex; align-items: center; gap: 8px; }
+  .navcards { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 16px 8px; }
+  .navcard { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--line);
+             border-radius: 9px; cursor: pointer; background: var(--panel); }
+  .navcard:hover { border-color: var(--accent); }
+  .empty { color: var(--muted); padding: 40px 20px; text-align: center; }
+  .more { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px; }
+  th .spin { width: 10px; height: 10px; margin-left: 6px; vertical-align: -1px; }
+  .empty svg.i { width: 40px; height: 40px; stroke-width: 1.2; display: block; margin: 0 auto 8px; color: var(--faint); }
+  .fault { color: var(--bad); }
+
+  /* leaf page */
+  .page { padding: 22px 26px; max-width: 980px; }
+  .page-head { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; }
+  .page-head h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  .cards { display: grid; gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+  .card > h2 { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+               color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--line); display: flex;
+               align-items: center; gap: 8px; }
+  .card > h2 .sp { flex: 1; }
+  .card > .cb { padding: 10px 12px; overflow: auto; }
+  .card.big > .cb { max-height: 60vh; }
+
+  /* result drawer */
+  .result { margin: 10px 12px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 10px;
+            background: color-mix(in srgb, var(--accent-weak) 35%, var(--panel)); }
+  .result > h2 { border-bottom-color: color-mix(in srgb, var(--accent) 25%, var(--line)); }
+  .result > .cb { max-height: 40vh; }
+
+  /* info panel */
+  .ph { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 6px 0 12px; }
+  .ph .t { font-size: 15px; font-weight: 600; word-break: break-word; }
+  .ph .d { color: var(--muted); font-size: 12.5px; }
+  .ph img.preview { max-width: 100%; max-height: 160px; border-radius: 6px; background:
+     repeating-conic-gradient(var(--line) 0% 25%, transparent 0% 50%) 50% / 14px 14px; }
+  .pblock { border-top: 1px solid var(--line); padding: 10px 0; }
+  .pblock > .k { font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--muted);
+                 margin-bottom: 6px; display: flex; align-items: center; gap: 6px; cursor: default; }
+  .pblock.coll > .k { cursor: pointer; }
+  .pblock.closed > .v { display: none; }
+  .pblock .v pre, .pblock .v .md { max-height: 280px; overflow: auto; }
+  .pacts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pacts .act { border-color: var(--line); background: var(--panel); }
+  .pacts .act.primary { background: var(--accent); border-color: var(--accent); }
+  .row-kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; font-size: 12.5px; margin: 0; }
+  .row-kv dt { color: var(--muted); }
+  .row-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+  /* values */
+  pre { margin: 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; }
+  .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .chip { font-size: 11.5px; padding: 1px 8px; border-radius: 10px; background: var(--accent-weak); color: var(--accent);
+          white-space: nowrap; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 4px; font-weight: 500; white-space: nowrap; }
+  .stars { color: #e3a008; letter-spacing: 1px; white-space: nowrap; font-size: 13px; }
+  .stars .off { color: var(--line2); }
+  .md h1, .md h2, .md h3, .md h4 { margin: .6em 0 .3em; line-height: 1.25; }
+  .md h1 { font-size: 1.35em; } .md h2 { font-size: 1.15em; } .md h3 { font-size: 1.02em; }
+  .md p { margin: .4em 0; } .md ul, .md ol { margin: .3em 0; padding-left: 1.4em; }
+  .md code { font: 12px var(--mono); background: var(--bg); padding: 0 3px; border-radius: 3px; }
+  .md pre { background: var(--bg); padding: 8px; border-radius: 6px; }
+  .md :first-child { margin-top: 0; }
+  table.data { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+  table.data th { text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); padding: 4px 8px; }
+  table.data td { border-bottom: 1px solid var(--line); padding: 4px 8px; vertical-align: top; overflow-wrap: anywhere; }
+  table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ref { font-family: var(--mono); font-size: 12px; }
+  .tag { color: var(--muted); font-size: 12px; }
+  img.value { max-width: 100%; max-height: 50vh; }
+
+  /* icons for items */
+  .ii { flex: none; display: inline-block; }
+
+  /* status bar */
+  #status { display: flex; gap: 14px; align-items: center; padding: 4px 12px; font-size: 12px; color: var(--muted);
+            background: var(--panel); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
+  #status .sp { flex: 1; }
+
+  /* menus and dialogs */
+  .menu { position: fixed; z-index: 20; min-width: 210px; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 9px; box-shadow: var(--shadow); padding: 5px; }
+  .menu .mi { display: flex; align-items: center; gap: 9px; padding: 5px 10px; border-radius: 6px; cursor: pointer;
+              white-space: nowrap; }
+  .menu .mi:hover, .menu .mi.hl { background: var(--accent); color: #fff; }
+  .menu .mi:hover kbd, .menu .mi.hl kbd { color: #fff; background: transparent; border-color: rgb(255 255 255 / .5); }
+  .menu .mi.off { opacity: .4; pointer-events: none; }
+  .menu .mi .t { flex: 1; }
+  .menu .mi.danger { color: var(--bad); } .menu .mi.danger:hover { color: #fff; background: var(--bad); }
+  .menu .ms { height: 1px; background: var(--line); margin: 4px 6px; }
+  .menu .mh { font-size: 11px; color: var(--muted); padding: 4px 10px 2px; }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--fg); padding: 0;
+           width: min(560px, calc(100vw - 24px)); box-shadow: var(--shadow); }
+  dialog.wide { width: min(860px, calc(100vw - 24px)); }
+  dialog::backdrop { background: rgb(0 0 0 / .35); }
+  dialog form { padding: 18px 20px; display: grid; gap: 14px; }
+  dialog h3 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  dialog .where { color: var(--muted); font-weight: 400; font-size: 13px; }
+  dialog label { display: grid; gap: 5px; font-size: 13px; }
+  dialog label .ln { display: flex; gap: 6px; align-items: baseline; font-weight: 500; }
+  dialog input:not([type=checkbox]), dialog select, dialog textarea { font: inherit; padding: 7px 9px; border-radius: 7px;
+           border: 1px solid var(--line2); background: var(--bg); color: var(--fg); width: 100%; }
+  dialog input:focus, dialog select:focus, dialog textarea:focus { outline: none; border-color: var(--accent);
+           box-shadow: 0 0 0 3px var(--accent-weak); }
+  dialog textarea { font-family: var(--mono); font-size: 12.5px; min-height: 260px; resize: vertical; }
+  dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
+  dialog .buttons .hint { margin-right: auto; color: var(--muted); font-size: 12px; }
+  dialog .buttons button { padding: 6px 16px; border-radius: 7px; border: 1px solid var(--line2); background: var(--panel);
+           cursor: pointer; }
+  dialog .buttons button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  dialog .buttons button.primary.danger { background: var(--bad); border-color: var(--bad); }
+  dialog .desc { color: var(--muted); font-size: 12.5px; }
+  dialog .warnbox { display: flex; gap: 10px; padding: 10px 12px; border-radius: 8px; align-items: flex-start;
+                    background: color-mix(in srgb, var(--bad) 10%, transparent); }
+  dialog .warnbox.sudo { background: color-mix(in srgb, var(--warn) 13%, transparent); }
+  dialog .invocations { font: 12px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+                        padding: 8px; max-height: 200px; overflow: auto; }
+  #toast { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%) translateY(8px); background: var(--fg);
+           color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .18s, transform .18s;
+           pointer-events: none; max-width: 80vw; z-index: 30; box-shadow: var(--shadow); }
+  #toast.show { opacity: .95; transform: translateX(-50%); }
+  #toast.bad { background: var(--bad); color: #fff; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line2); border-top-color: var(--accent);
+          border-radius: 50%; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="topbar">
+    <button class="iconbtn" id="back" title="Back (Alt+Left)"></button>
+    <button class="iconbtn" id="fwd" title="Forward (Alt+Right)"></button>
+    <button class="iconbtn" id="up" title="Up (Backspace)"></button>
+    <button class="iconbtn" id="reload" title="Reload (F5)"></button>
+    <nav class="crumbs" id="crumbs"></nav>
+    <label class="filter" title="Filter (Ctrl+F)"><span id="filtericon"></span><input id="filter" placeholder="Filter…" autocomplete="off"></label>
+    <div class="seg" id="modes"></div>
+    <button class="iconbtn" id="paneltoggle" title="Information panel (F11)"></button>
+    <button class="iconbtn" id="theme" title="Light / dark"></button>
+  </div>
+  <div class="actionbar" id="actionbar"></div>
+  <div class="body" id="body">
+    <aside id="sidebar"></aside>
+    <main id="main" tabindex="0"></main>
+    <aside id="panel"></aside>
+  </div>
+  <footer id="status"></footer>
+</div>
+<dialog id="dlg"><form method="dialog" id="dlgform"></form></dialog>
+<div id="toast"></div>
+<script>
+"use strict";
+// =========================================================================================== icons (inline SVG)
+const P = {
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  desktop: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+  pictures: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
+  music: '<path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+  videos: '<rect x="3" y="5" width="13" height="14" rx="2"/><path d="M16 10l5-3v10l-5-3"/>',
+  code: '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  drive: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8h10l2 8"/><path d="M17 16.5h.01"/>',
+  tag: '<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z"/><circle cx="8" cy="8" r="1.5"/>',
+  star: '<path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  "git-branch": '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9a6 6 0 0 1-6 6H6"/>',
+  "git-commit": '<circle cx="12" cy="12" r="3"/><path d="M3 12h6M15 12h6"/>',
+  archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>',
+  places: '<path d="M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  bookmark: '<path d="M6 3h12v18l-6-4-6 4z"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+  rename: '<path d="M4 7h10M4 12h7M4 17h5"/><path d="M14 19l1-4 5-5 3 3-5 5z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  filter: '<path d="M4 5h16l-6 8v5l-4 2v-7z"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/>',
+  back: '<path d="M15 6l-6 6 6 6"/>', forward: '<path d="M9 6l6 6-6 6"/>', up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  "chevron-right": '<path d="M10 7l5 5-5 5"/>', "chevron-down": '<path d="M7 10l5 5 5-5"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+  more: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
+  shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
+  check: '<path d="M5 12l5 5 9-10"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  move: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  hash: '<path d="M5 9h14M5 15h14M10 4L8 20M16 4l-2 16"/>',
+  eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  pie: '<path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/>',
+  comment: '<path d="M4 5h16v11H9l-5 4z"/>',
+  layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  zap: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+  "folder-plus": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>',
+  "file-plus": '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 11v6M9 14h6"/>',
+  restore: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  warning: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  play: '<path d="M7 4l13 8-13 8z"/>',
+  sort: '<path d="M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4"/>',
+  dot: '<circle cx="12" cy="12" r="2"/>',
+};
+// aliases: names an experience may use for the same picture
+const ALIAS = {documents: "file", document: "file", downloads: "download", picture: "pictures", image: "pictures",
+  images: "pictures", video: "videos", recent: "clock", time: "clock", timeline: "calendar", disk: "drive",
+  storage: "drive", tags: "tag", rating: "star", favorite: "star", favorites: "star", delete: "trash", remove: "trash",
+  edit: "pencil", new: "plus", add: "plus", settings: "layers", git: "git-branch", branch: "git-branch",
+  commit: "git-commit", zip: "archive", note: "file", notebook: "bookmark", place: "places", location: "places",
+  "folder-open": "folder", directory: "folder", dir: "folder", bin: "trash", "file-text": "file", "file-code": "file",
+  "file-image": "file", "file-audio": "file", "file-video": "file", "file-archive": "file", "file-spreadsheet": "file"};
+
+const svg = (inner, cls = "i", size) =>
+  `<svg class="${cls}" viewBox="0 0 24 24"${size ? ` style="width:${size}px;height:${size}px"` : ""}>${inner}</svg>`;
+const glyph = name => P[name] ?? P[ALIAS[name]] ?? (name?.startsWith("file") ? P.file : name?.startsWith("folder") ? P.folder : null);
+function ico(name, size) {               // a small stroke icon, as an element
+  const s = document.createElement("span"); s.style.display = "inline-flex";
+  s.innerHTML = svg(glyph(name) ?? P.dot, "i", size); return s;
+}
+
+// item icons: filled folders, sheets with a coloured type glyph, tiles for anything else
+const FILE_KINDS = {"file-text": ["#64748b", '<path d="M9 13h6M9 16.5h6M9 9.5h2"/>'],
+  "file-code": ["#8b5cf6", '<path d="M10 11.5l-2 2.5 2 2.5M14 11.5l2 2.5-2 2.5"/>'],
+  "file-image": ["#16a34a", '<circle cx="10" cy="11.5" r="1.4"/><path d="M17 18l-3.5-4-5 4"/>'],
+  "file-audio": ["#f59e0b", '<circle cx="10" cy="16" r="1.8"/><path d="M11.8 16v-5.5l3 .8"/>'],
+  "file-video": ["#ef4444", '<path d="M10 11v6l5-3z"/>'],
+  "file-archive": ["#a16207", '<path d="M11 8h2M11 10.5h2M11 13h2M11 15.5h2v2.5h-2z"/>'],
+  "file-spreadsheet": ["#0d9488", '<path d="M8.5 11h7v6.5h-7zM8.5 14.2h7M12 11v6.5"/>'],
+  link: ["#0ea5e9", '<path d="M10 16l5-5M11 11h4v4"/>'], file: ["#94a3b8", ""]};
+const FOLDERISH = new Set(["folder", "home", "documents", "download", "downloads", "pictures", "music", "videos",
+  "desktop", "code", "directory", "dir", "folder-open"]);
+const FOLDER_GLYPH = {home: "home", documents: "file", download: "download", downloads: "download",
+  pictures: "pictures", music: "music", videos: "videos", desktop: "desktop", code: "code"};
+function itemIcon(name, size = 22, container = false) {
+  const s = document.createElement("span"); s.className = "ii";
+  let html;
+  if (FOLDERISH.has(name) || (!name && container)) {
+    const g = FOLDER_GLYPH[name];
+    html = `<svg viewBox="0 0 32 32" width="${size}" height="${size}">
+      <path d="M2.5 7.5a2 2 0 0 1 2-2h7.2l3 3h12.8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-23a2 2 0 0 1-2-2z" fill="var(--folder-back)"/>
+      <path d="M2.5 12a2 2 0 0 1 2-2h23a2 2 0 0 1 2 2v12.5a2 2 0 0 1-2 2h-23a2 2 0 0 1-2-2z" fill="var(--folder)"/>
+      ${g ? `<g transform="translate(10.5 12.2) scale(.46)" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">${P[g]}</g>` : ""}
+    </svg>`;
+  } else if (name && (name.startsWith("file") || name === "link")) {
+    const [color, g] = FILE_KINDS[name] ?? FILE_KINDS.file;
+    html = `<svg viewBox="0 0 24 24" width="${size}" height="${size}">
+      <path d="M6.5 2.5h8l5 5v13a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 20.5v-16.5a1.5 1.5 0 0 1 1.5-1.5z" fill="var(--sheet)" stroke="var(--sheet-line)" stroke-width=".9"/>
+      <path d="M14.5 2.5v4a1 1 0 0 0 1 1h4" fill="var(--sheet-fold)" stroke="var(--sheet-line)" stroke-width=".9"/>
+      <rect x="5" y="19" width="14.5" height="3" rx="0" fill="${color}" opacity=".9"/>
+      <g fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${g}</g></svg>`;
+  } else {
+    const g = glyph(name) ?? (container ? P.layers : P.dot);
+    html = `<svg viewBox="0 0 24 24" width="${size}" height="${size}"><rect x="1.5" y="1.5" width="21" height="21" rx="6"
+      fill="var(--accent-weak)"/><g transform="translate(5 5) scale(.5833)" fill="none" stroke="var(--accent)" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round">${g}</g></svg>`;
+  }
+  s.innerHTML = html; return s;
+}
+// an action's icon: its own, else one guessed from its title's verb (a heuristic: actions rarely carry icons)
+const VERBS = [[/\bfolder\b.*\b(new|create)|^(new|create)\b.*\bfolder/i, "folder-plus"], [/^(new|create)\b/i, "file-plus"],
+  [/^untag|\buntag\b/i, "tag"], [/^(delete|remove|trash|empty)/i, "trash"], [/^rename/i, "rename"],
+  [/^(edit|set|comment)/i, "pencil"], [/^(find|search|grep|query|filter)/i, "search"], [/tag/i, "tag"],
+  [/^rat(e|ing)/i, "star"], [/usage|^du\b/i, "pie"], [/checksum|hash/i, "hash"], [/^(copy|duplicate)/i, "copy"],
+  [/^move/i, "move"], [/^(open|view|show)/i, "eye"], [/^(restore|undo)/i, "restore"], [/commit/i, "git-commit"],
+  [/branch|checkout|switch/i, "git-branch"], [/extract|compress|archive|zip/i, "archive"], [/^add\b/i, "plus"],
+  [/^(refresh|reload|update)/i, "refresh"], [/^bookmark/i, "bookmark"]];
+const actionIcon = a => a.icon && glyph(a.icon) ? a.icon : (VERBS.find(([re]) => re.test(a.title))?.[1] ?? "zap");
+const isDanger = a => !!a.confirm;
+
+// =========================================================================================== helpers
+const $ = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "html") e.innerHTML = v;
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+};
+const key = p => JSON.stringify(p);
+const isTag = v => v && typeof v === "object" && !Array.isArray(v) && "$tag" in v;
+const isRef = v => v && typeof v === "object" && !Array.isArray(v) && "$ref" in v;
+const isRecord = v => v && typeof v === "object" && !Array.isArray(v) && !isTag(v) && !isRef(v);
+const ok = r => isTag(r) && r.$tag === "ok";
+const children = v => v?.kind === "group" && v.children?.$tag === "some" ? v.children.value : [];
+const itemsOf = c => c?.kind === "collection" && c.items?.$tag === "some" && c.items.value.$tag === "ok" ? c.items.value.value : null;
+const itemsFault = c => c?.items?.$tag === "some" && c.items.value.$tag === "err" ? c.items.value.value : null;
+const faultText = f => `${f.code}: ${f.message ?? ""}`;
+const hint = (v, h, d) => v?.hints && h in v.hints ? v.hints[h] : d;
+const humanize = s => (s.charAt(0).toUpperCase() + s.slice(1)).replace(/_/g, " ");
+const unwrap = v => isTag(v) && "value" in v && ["known", "some", "ok"].includes(v.$tag) ? unwrap(v.value) : v;
+
+let lastMs = null, timing = null;      // timing: {view, page} of the last node read
+async function api(endpoint, body) {
+  const t0 = performance.now();
+  const r = await fetch(endpoint, {method: "POST", headers: {"Content-Type": "application/json", "X-Lisse": "1"},
+                                   body: JSON.stringify(body)});
+  const a = await r.json();
+  lastMs = performance.now() - t0;
+  if (!r.ok) throw {code: "http", message: a.error || r.status};
+  if (a.fault) throw a.fault;
+  return a;
+}
+function toast(text, bad = false) {
+  const t = document.getElementById("toast");
+  t.textContent = text; t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(t._h); t._h = setTimeout(() => t.className = bad ? "bad" : "", bad ? 5000 : 2600);
+}
+
+// =========================================================================================== value formats
+const UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
+function bytes(n) {
+  if (typeof n !== "number") return null;
+  let i = 0, x = n; while (x >= 1024 && i < UNITS.length - 1) { x /= 1024; i++; }
+  return i === 0 ? `${n} B` : `${x < 10 ? x.toFixed(1) : Math.round(x)} ${UNITS[i]}`;
+}
+const DAY = 86400000;
+function date(s) {
+  if (typeof s !== "number") return null;
+  const d = new Date(s * 1000), now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const time = d.toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+  if (d.getTime() >= start) return `Today ${time}`;
+  if (d.getTime() >= start - DAY) return `Yesterday ${time}`;
+  return d.toLocaleDateString(undefined, {year: "numeric", month: "short", day: "numeric"}) + " " + time;
+}
+function dateBucket(s) {
+  if (typeof s !== "number") return "Unknown";
+  const now = new Date(), t = s * 1000;
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (t >= start) return "Today";
+  if (t >= start - DAY) return "Yesterday";
+  if (t >= start - 6 * DAY) return "Earlier this week";
+  if (t >= start - 30 * DAY) return "Last 30 days";
+  const d = new Date(t);
+  return d.getFullYear() === now.getFullYear() ? d.toLocaleDateString(undefined, {month: "long"}) : String(d.getFullYear());
+}
+function badgeColor(text) {
+  let h = 0; for (const c of String(text)) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `background: hsl(${h} 70% 50% / .15); color: hsl(${h} 60% 40%)`;
+}
+const themeDark = () => document.documentElement.classList.contains("dark");
+function stars(n) {
+  const r = Math.max(0, Math.min(10, Number(n) || 0)), full = Math.floor(r / 2), half = r % 2;
+  return $("span", {class: "stars", title: `${r}/10`}, "★".repeat(full), half ? $("span", {}, "⯪") : null,
+           $("span", {class: "off"}, "★".repeat(5 - full - half)));
+}
+const escapeHtml = s => s.replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+function inlineMd(s) {
+  return escapeHtml(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|\W)[*_]([^*_]+)[*_](?=\W|$)/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+function markdown(src) {
+  const out = []; let list = null, para = [], code = null;
+  const flush = () => { if (para.length) out.push(`<p>${inlineMd(para.join(" "))}</p>`); para = [];
+                        if (list) out.push(`</${list}>`); list = null; };
+  for (const line of src.split("\n")) {
+    if (code !== null) { if (/^```/.test(line)) { out.push(`<pre>${escapeHtml(code)}</pre>`); code = null; } else code += line + "\n"; continue; }
+    if (/^```/.test(line)) { flush(); code = ""; continue; }
+    let m;
+    if ((m = /^(#{1,6})\s+(.*)/.exec(line))) { flush(); const n = Math.min(m[1].length, 4); out.push(`<h${n}>${inlineMd(m[2])}</h${n}>`); }
+    else if ((m = /^\s*([-*+]|\d+\.)\s+(.*)/.exec(line))) {
+      const t = /\d/.test(m[1]) ? "ol" : "ul";
+      if (para.length) { out.push(`<p>${inlineMd(para.join(" "))}</p>`); para = []; }
+      if (list !== t) { if (list) out.push(`</${list}>`); out.push(`<${t}>`); list = t; }
+      out.push(`<li>${inlineMd(m[2])}</li>`);
+    } else if (!line.trim()) flush();
+    else { if (list) { out.push(`</${list}>`); list = null; } para.push(line); }
+  }
+  if (code !== null) out.push(`<pre>${escapeHtml(code)}</pre>`);
+  flush();
+  return $("div", {class: "md", html: out.join("")});
+}
+function imageSrc(v) {
+  if (typeof v !== "string") return null;
+  if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(v)) return v;
+  if (/^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(v)) return "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(v)));
+  return null;
+}
+// references: their id, with the prefix every reference shown together shares elided (no display names: a finding)
+let refPrefix = "";
+function refText(v) {
+  const id = String(v.$ref[1]);
+  return refPrefix && id.startsWith(refPrefix) && id.length > refPrefix.length ? "…" + id.slice(refPrefix.length) : id;
+}
+function commonRefPrefix(values) {
+  const ids = []; const walk = x => { if (isRef(x)) ids.push(String(x.$ref[1])); else if (Array.isArray(x)) x.forEach(walk);
+                                      else if (isRecord(x)) Object.values(x).forEach(walk); else if (isTag(x) && "value" in x) walk(x.value); };
+  walk(values);
+  if (ids.length < 2) return "";
+  let p = ids[0]; for (const s of ids) while (!s.startsWith(p)) p = p.slice(0, -1);
+  return p.slice(0, p.lastIndexOf("/") + 1);
+}
+const textOf = v => { v = unwrap(v); return v === null || v === undefined ? "" : typeof v === "string" ? v : isRef(v) ? refText(v)
+  : isTag(v) ? v.$tag + ("value" in v ? " " + textOf(v.value) : "") : Array.isArray(v) ? v.map(textOf).join(", ")
+  : typeof v === "object" ? Object.entries(v).map(([k, x]) => `${k}: ${textOf(x)}`).join(", ") : String(v); };
+// the text an input sends for a value (as server.py reads inputs: an option's text picks it, else typed text)
+const inputText = v => typeof v === "string" ? v : isRef(v) ? String(v.$ref[1]) : JSON.stringify(v);
+
+// a value in a format; compact: one line (table cells)
+function show(v, format, hints = {}, compact = false) {
+  v = unwrap(v);
+  if (v === null || v === undefined || v === "") return $("span", {class: "muted"}, compact ? "" : "—");
+  switch (format) {
+    case "bytes": { const t = bytes(v); if (t !== null) return $("span", {}, t); break; }
+    case "date": { const t = date(v); if (t !== null) return $("span", {title: new Date(v * 1000).toString()}, t); break; }
+    case "rating": if (typeof v === "number") return compact && v === 0 ? $("span", {}) : stars(v); break;
+    case "badge": return $("span", {class: "badge", style: badgeColor(textOf(v))}, textOf(v));
+    case "chips": if (Array.isArray(v)) return v.length ? $("span", {class: "chips"}, v.map(x => $("span", {class: "chip"}, textOf(x))))
+                                                         : $("span", {class: "muted"}, compact ? "" : "none"); break;
+    case "markdown": if (typeof v === "string") return compact ? $("span", {}, v.replace(/[#*_`>]/g, "").trim().split("\n")[0]) : markdown(v); break;
+    case "image": { const src = imageSrc(v); if (src) return $("img", {class: compact ? "thumb" : "value", src, alt: ""}); break; }
+    case "text": if (typeof v === "string") return compact ? $("span", {}, v.split("\n")[0]) : $("pre", {}, v); break;
+    case "kv": if (isRecord(v)) return compact ? $("span", {}, Object.entries(v).map(([k, x]) => `${k}: ${fieldText(x, hints.formats?.[k])}`).join(" · ")) : kv(v, hints.formats); break;
+    case "table": return compact ? $("span", {}, Array.isArray(v) ? `${v.length} rows` : textOf(v)) : table(v, hints.formats);
+  }
+  return auto(v, compact, hints.formats);
+}
+const fieldText = (x, f) => f === "bytes" ? bytes(unwrap(x)) ?? textOf(x) : f === "date" ? date(unwrap(x)) ?? textOf(x) : textOf(x);
+function auto(v, compact, formats) {
+  v = unwrap(v);
+  if (v === null || v === undefined) return $("span", {class: "muted"}, "—");
+  if (typeof v === "string") return !compact && v.includes("\n") ? $("pre", {}, v) : $("span", {}, compact ? v.split("\n")[0] : v);
+  if (typeof v === "boolean") return $("span", {}, v ? "yes" : "no");
+  if (typeof v !== "object") return $("span", {}, String(v));
+  if (isRef(v)) return $("span", {class: "ref", title: `${v.$ref[0]} ${v.$ref[1]}`}, refText(v));
+  if (isTag(v)) return "value" in v ? $("span", {}, $("span", {class: "tag"}, v.$tag + " "), auto(v.value, compact))
+                                    : $("span", {class: "tag"}, v.$tag);
+  if (compact) return $("span", {}, textOf(v));
+  if (Array.isArray(v)) {
+    if (!v.length) return $("span", {class: "muted"}, "(none)");
+    if (v.every(isRecord)) return table(v, formats);
+    return $("ul", {style: "margin:0;padding-left:18px"}, v.map(x => $("li", {}, auto(x))));
+  }
+  return kv(v, formats);
+}
+function kv(r, formats = {}) {
+  return $("dl", {class: "row-kv"}, Object.entries(r).flatMap(([k, x]) =>
+    [$("dt", {}, humanize(k)), $("dd", {}, formats?.[k] ? show(x, formats[k]) : auto(x, false))]));
+}
+function table(v, formats = {}) {
+  v = unwrap(v);
+  if (isRecord(v)) {        // a record: its lists of records as tables, the rest as key-values
+    const lists = Object.entries(v).filter(([, x]) => Array.isArray(x) && x.length && x.every(isRecord));
+    const rest = Object.fromEntries(Object.entries(v).filter(([, x]) => !(Array.isArray(x) && (!x.length || x.every(isRecord)))));
+    const empty = Object.entries(v).filter(([, x]) => Array.isArray(x) && !x.length).map(([k]) => humanize(k));
+    return $("div", {style: "display:grid;gap:10px"}, Object.keys(rest).length ? kv(rest, formats) : null,
+      lists.map(([k, x]) => $("div", {}, $("div", {class: "tag", style: "margin-bottom:4px"}, `${humanize(k)} (${x.length})`), table(x, formats))),
+      empty.length ? $("div", {class: "tag"}, `No ${empty.join(", ").toLowerCase()}`) : null);
+  }
+  if (!Array.isArray(v)) return auto(v, false);
+  if (!v.length) return $("span", {class: "muted"}, "(none)");
+  if (!v.every(isRecord)) return $("table", {class: "data"}, v.map(x => $("tr", {}, $("td", {}, auto(x)))));
+  const cols = [...new Set(v.flatMap(Object.keys))];
+  const saved = refPrefix; refPrefix = commonRefPrefix(v);
+  const t = $("table", {class: "data"}, $("tr", {}, cols.map(c => $("th", {}, humanize(c)))),
+    v.map(r => $("tr", {}, cols.map(c => { const x = unwrap(r[c]);
+      return $("td", {class: typeof x === "number" ? "num" : ""}, formats?.[c] ? show(x, formats[c], {}, true) : auto(x, true)); }))));
+  refPrefix = saved;
+  return t;
+}
+const infoValue = (v, compact = false) => ok(v.value) ? show(v.value.value, hint(v, "format"), v.hints ?? {}, compact)
+  : $("span", {class: "fault", title: faultText(v.value.value)}, compact ? "⚠" : "⚠ " + faultText(v.value.value));
+
+// =========================================================================================== state
+const S = {
+  path: [], view: null, trail: [],
+  titles: new Map(),              // path key -> {title, kind}
+  roles: {sidebar: [], panel: [], toolbar: []}, rootTitle: "", rootIcon: null,
+  cells: new Map(),               // item key -> {outline, cells} for the current collection (its windows')
+  sel: [], anchor: null, focus: null,
+  filter: "", mode: {}, sort: {}, panelOpen: localStorage.getItem("lisse.panel") !== "0",
+  itemViews: new Map(),           // path key -> view (depth 1), cleared after every action
+  rows: new Map(),                // item key -> a row's actions, read now (rowCtx), cleared after every action
+  result: null, history: [], hpos: -1, showHidden: false, hiddenCount: 0, closed: JSON.parse(localStorage.getItem("lisse.closed") || "{}"),
+};
+
+// the collection the current node is about (the main area's content), and its other parts
+function primary(view) {
+  if (view.kind === "collection") return view;
+  return mainOf(children(view));
+}
+// a node's main collection, among its children (views or outlines): one marked main, else the first that isn't
+// placed elsewhere (role), conditional (stands for one item) or collapsed (secondary). A heuristic: see frontend.md
+const mainOf = kids => kids.find(c => c.kind === "collection" && hint(c, "main")) ??
+  kids.find(c => c.kind === "collection" && !hint(c, "role") && !hint(c, "conditional") && !hint(c, "collapsed")) ?? null;
+// where activating a node goes: its target (a link to its place elsewhere in the experience), else itself
+const dest = v => Array.isArray(hint(v, "target")) ? hint(v, "target") : v.path;
+// a conditional collection (0 or 1 item) stands for its item, if any
+const standIn = v => v.kind === "collection" && hint(v, "conditional") ? (itemsOf(v)?.[0]?.view ?? null) : v;
+const isRoot = () => S.path.length === 0;
+// actions of the current node that take the selection: the collection's hint select: [action ids], input `items`
+const selectionActions = c => (hint(c, "select") ?? []).map(id => ownChildren(S.view).find(x => x.id === id && x.kind === "action"))
+  .filter(a => a && a.inputs.some(i => i.name === "items"));
+const ownChildren = view => children(view).filter(c => !(isRoot() && hint(c, "role")));
+// an item with contents (a folder): it has a main collection (the same rule as primary)
+const containerOf = it => !!mainOf(S.cells.get(it.key)?.outline ?? children(it.view));
+
+// =========================================================================================== windows (ux.page)
+// A collection is read by windows: c.items holds the rows read so far (as a view's items would), c.pg the rest:
+// {total (after the filter), cells: key -> {outline, cells}, loading: null | "first" | "more" | "sort", seq, inline}
+const PAGE = 100, MAX = 500;
+const pgOf = c => c.pg ??= {total: itemsOf(c)?.length ?? null, cells: new Map(), loading: null, seq: 0, inline: new Set()};
+const loadedOf = c => itemsOf(c)?.length ?? 0;
+const totalOf = c => c.pg?.total ?? itemsOf(c)?.length ?? 0;
+const complete = c => !!itemsOf(c) && loadedOf(c) >= totalOf(c);
+// the ids a window reads as cells: the columns' (without their .field), the hidden and group_by columns', and the
+// inline actions seen in earlier outlines (their availability)
+const columnIds = c => [...new Set([...(hint(c, "columns") ?? []), hint(c, "hidden"), hint(c, "group_by")]
+  .filter(x => typeof x === "string" && x !== "title").map(x => x.split(".")[0]))];
+// the order asked: the user's (a header), else the `sort` hint when it is by title (by key: cheap), else none (the
+// experience's order). A hint naming a column isn't applied: ux.page would read that column for every item, so a
+// folder's first window would cost the whole folder (frontend.md, Windows)
+const sortState = c => S.sort[key(c.path)] ??
+  (["title", undefined].includes(hint(c, "sort")?.by) && hint(c, "sort") ? {by: "title", descending: !!hint(c, "sort").descending} : null);
+// read a window of c: the first one (replacing what was read), or the next one (more). main: the main area's
+// collection (its columns, the filter box and the header's sort apply)
+async function loadWindow(c, {more = false, main = false, limit = PAGE} = {}) {
+  const pg = pgOf(c), seq = ++pg.seq;
+  const w = {offset: more ? loadedOf(c) : 0, limit: Math.min(limit, MAX)};
+  const so = main ? sortState(c) : null;
+  if (main) {
+    w.columns = [...columnIds(c), ...pg.inline];
+    if (S.filter) w.filter = S.filter;
+    if (so) w.sort = so.by === "title" ? {descending: so.descending} : {by: so.by, descending: so.descending};
+  }
+  pg.loading = more ? "more" : so && so.by !== "title" ? "sort" : "first";
+  if (main) renderStatus();
+  let r;
+  try { r = await api("/api/page", {path: c.path, window: w}); }
+  catch (f) {
+    if (seq !== pg.seq) return false;
+    pg.loading = null;
+    if (more) toast(`${c.title}: ${faultText(f)}`, true); else c.items = {$tag: "some", value: {$tag: "err", value: f}};
+    return true;
+  }
+  if (seq !== pg.seq) return false;                          // a newer window (another sort or filter) replaced it
+  pg.loading = null; pg.ms = lastMs; pg.total = r.total;
+  if (!more) pg.cells = new Map();
+  for (const i of r.items) {
+    pg.cells.set(i.key, {outline: i.outline, cells: i.cells});
+    for (const o of i.outline) if (o.kind === "action" && hint(o, "placement") === "inline") pg.inline.add(o.id);
+    S.titles.set(key(i.view.path), {title: i.view.title, kind: i.view.kind});
+  }
+  const rows = r.items.map(i => ({key: i.key, view: i.view}));
+  c.items = {$tag: "some", value: {$tag: "ok", value: more ? [...itemsOf(c) ?? [], ...rows] : rows}};
+  return true;
+}
+// the main collection again from its first window (a new sort or filter): shown while it is read
+async function reloadMain(c) {
+  const p = key(S.path);
+  renderMain();
+  if (!await loadWindow(c, {main: true}) || key(S.path) !== p) return;
+  S.cells = c.pg.cells; S.sel = S.sel.filter(k => c.pg.cells.has(k));
+  timing.page = c.pg.ms;
+  document.getElementById("main").scrollTop = 0;
+  renderMain(); renderStatus();
+}
+async function loadMore(c, rerender) {
+  if (c.pg?.loading || complete(c)) return;
+  const p = key(S.path);
+  const ok = loadWindow(c, {more: true, main: c === primary(S.view)});
+  rerender(); if (!await ok || key(S.path) !== p) return;
+  rerender(); renderStatus();
+}
+// the parts of a node read after it: groups placed in the panel (their children: one more view each) and the first
+// window of every collection without items (a conditional one: 2 rows, enough to know if it stands for one item)
+async function fill(v, skip = null) {
+  const kids = children(v), atRoot = v.path.length === 0;
+  await Promise.all(kids.map(async (g, i) => {
+    if (g.kind !== "group" || hint(g, "role") !== "panel" || atRoot || g.children?.$tag !== "none") return;
+    try { const {view} = await api("/api/view", {path: g.path, depth: 1}); kids[i] = view; remember(view); }
+    catch (f) { kids[i] = {...g, fault: f}; }
+  }));
+  const inPanel = kids.filter(k => k.kind === "group" && hint(k, "role") === "panel").flatMap(children);
+  const colls = [v, ...kids.filter(k => !(atRoot && hint(k, "role"))), ...inPanel]
+    .filter(x => x?.kind === "collection" && x !== skip && x.items?.$tag === "none");
+  await Promise.all(colls.map(c => loadWindow(c, {limit: hint(c, "conditional") ? 2 : PAGE})));
+}
+
+// =========================================================================================== loading
+let goSeq = 0;
+async function go(p, {push = true, keepResult = false, keepSel = false} = {}) {
+  const nav = ++goSeq;
+  let got;
+  timing = {};
+  const before = S.view && key(p) === key(S.path) ? primary(S.view) : null;   // read again: as many rows as shown
+  // a group at depth 1 (its collections without items: read by windows), a collection at depth 0
+  const depth = S.titles.get(key(p))?.kind === "collection" ? 0 : 1;
+  try { got = await api("/api/view", {path: p, depth}); timing.view = lastMs; }
+  catch (f) {
+    if (f.code === "not_found" && p.length) {                 // gone (deleted, renamed): its parent
+      if (!keepResult) toast(`${S.titles.get(key(p))?.title ?? p[p.length - 1]} is gone`);
+      return go(parentOf(p), {push, keepResult});
+    }
+    toast(faultText(f), true); return;
+  }
+  if (nav !== goSeq) return;
+  const {view, trail} = got;
+  trail.forEach((t, i) => S.titles.set(key(p.slice(0, i)), t));
+  const moved = key(p) !== key(S.path);
+  if (moved) { S.sel = []; S.focus = null; S.anchor = null; S.filter = ""; document.getElementById("filter").value = ""; }
+  else if (!keepSel) S.sel = [];
+  if (!keepResult) S.result = null;
+  if (push) { S.history = S.history.slice(0, S.hpos + 1); S.history.push(p); S.hpos = S.history.length - 1;
+              history.replaceState(null, "", "#" + encodeURIComponent(key(p))); }
+  remember(view);
+  const c = primary(view);
+  if (c?.items?.$tag === "none") {
+    // a new node shows at once, its rows when read; the same node read again keeps the old rows meanwhile
+    if (moved || !before) { S.path = p; S.view = view; S.trail = trail; S.cells = new Map(); render(); }
+    await loadWindow(c, {main: true, limit: before ? Math.max(PAGE, loadedOf(before)) : PAGE});
+    if (nav !== goSeq) return;
+    timing.page = c.pg?.ms;
+  }
+  S.path = p; S.view = view; S.trail = trail;
+  S.cells = c?.pg?.cells ?? new Map();
+  render();
+  await fill(view, c);                     // the node's other collections and panel groups
+  if (nav !== goSeq) return;
+  renderMain(); renderPanel(); renderStatus();
+}
+function remember(view) {
+  S.titles.set(key(view.path), {title: view.title, kind: view.kind});
+  for (const c of children(view)) remember(c);
+  for (const it of itemsOf(view) ?? []) S.titles.set(key(it.view.path), {title: it.view.title, kind: it.view.kind});
+}
+function parentOf(at) {                // a collection on the way is its group's content: skip it
+  let p = at.slice(0, -1);
+  while (p.length && S.titles.get(key(p))?.kind === "collection") p = p.slice(0, -1);
+  return p;
+}
+
+// root-level groups with a role: the sidebar, the information panel, the toolbar (read again after every action)
+async function loadRoles() {
+  try {
+    const {view} = await api("/api/view", {path: [], depth: 1});
+    S.rootTitle = view.title; S.rootIcon = view.icon;
+    S.titles.set(key([]), {title: view.title, kind: view.kind});
+    const roles = {sidebar: [], panel: [], toolbar: []};
+    const roleKids = children(view).filter(c => ["sidebar", "panel", "toolbar"].includes(hint(c, "role")));
+    // a group at depth 1, then the first window of its collections (and of a collection placed itself)
+    const views = await Promise.all(roleKids.map(c => c.kind === "group" || c.kind === "collection"
+      ? api("/api/view", {path: c.path, depth: c.kind === "group" ? 1 : 0})
+          .then(async r => { const v = r.view;
+            await Promise.all([v, ...children(v)].filter(x => x.kind === "collection" && x.items?.$tag === "none")
+              .map(x => loadWindow(x, {limit: hint(x, "conditional") ? 2 : PAGE})));
+            return v; })
+          .catch(f => ({...c, fault: f})) : c));
+    views.forEach(v => { roles[hint(v, "role")].push(v); remember(v); });
+    S.roles = roles;
+  } catch (f) { toast("roles: " + faultText(f), true); }
+  renderSidebar(); renderActionbar();
+  if (!S.sel.length) renderPanel();
+}
+
+async function itemView(path) {
+  const k = key(path);
+  if (!S.itemViews.has(k)) S.itemViews.set(k, api("/api/view", {path, depth: 1}).then(async r => { remember(r.view); await fill(r.view); return r.view; }));
+  try { return await S.itemViews.get(k); } catch (f) { S.itemViews.delete(k); throw f; }
+}
+
+// =========================================================================================== rendering
+function render() { renderCrumbs(); renderActionbar(); renderModes(); renderMain(); renderPanel(); renderSidebar(); renderStatus(); }
+
+function renderCrumbs() {
+  const nav = document.getElementById("crumbs"); nav.replaceChildren();
+  const stops = [[]];
+  for (let i = 1; i <= S.path.length; i++) {
+    const p = S.path.slice(0, i);
+    if (S.titles.get(key(p))?.kind !== "collection" || i === S.path.length) stops.push(p);
+  }
+  stops.forEach((p, i) => {
+    const t = i === 0 ? (S.rootTitle || S.trail[0]?.title || "/") : S.titles.get(key(p))?.title ?? p[p.length - 1];
+    if (i) nav.append($("span", {class: "sep", html: svg(P["chevron-right"], "i", 14)}));
+    nav.append($("a", {class: i === stops.length - 1 ? "here" : "", onclick: () => go(p)},
+      i === 0 ? ico(S.rootIcon ?? "home", 15) : null, t));
+  });
+  nav.scrollLeft = nav.scrollWidth;
+  document.getElementById("back").disabled = S.hpos <= 0;
+  document.getElementById("fwd").disabled = S.hpos >= S.history.length - 1;
+  document.getElementById("up").disabled = !S.path.length;
+  document.title = `${S.view?.title ?? "/"} — Lisse files`;
+}
+
+// the action bar: the current node's actions (placement toolbar, or none given) and a menu of the others (placement
+// menu), then the root's toolbar groups
+function renderActionbar() {
+  const bar = document.getElementById("actionbar"); bar.replaceChildren();
+  const acts = S.view ? ownChildren(S.view).filter(c => c.kind === "action") : [];
+  const explicit = acts.filter(a => hint(a, "placement") === "toolbar");
+  const unplaced = acts.filter(a => !hint(a, "placement") || hint(a, "placement") === "inline");
+  const room = Math.max(0, 7 - explicit.length);
+  const shown = acts.filter(a => explicit.includes(a) || unplaced.slice(0, room).includes(a));
+  const menu = acts.filter(a => !shown.includes(a));
+  if (S.view) bar.append($("span", {class: "label"}, S.view.title));
+  for (const a of shown) bar.append(actionButton(a, S.view));
+  if (menu.length) bar.append($("button", {class: "act", title: "More actions", onclick: e => openMenu(e.currentTarget, menu.map(a => ({action: a, ctx: S.view})))},
+    ico("more"), "More"));
+  bar.append($("span", {class: "sp"}));
+  for (const g of S.roles.toolbar) {
+    bar.append($("span", {class: "div"}));
+    const kids = g.kind === "group" ? children(g) : [g];
+    for (const c of kids) {
+      if (c.kind === "action") bar.append(actionButton(c, g));
+      else if (c.kind === "information") bar.append($("span", {class: "label", title: c.title}, c.title + ": ", infoValue(c, true)));
+      else bar.append($("button", {class: "act", onclick: () => go(c.path)}, ico(c.icon ?? "layers"), c.title));
+    }
+  }
+}
+
+function actionButton(a, ctx, {label = a.title, boxed = false, primary = false, small = false, selection = null} = {}) {
+  const av = a.availability?.$tag;
+  const sc = hint(a, "shortcut");
+  const tip = [a.description, av === "denied" ? "denied by the policy" : av === "ask" ? "needs approval (sudo)" : null,
+               sc ? `(${sc})` : null].filter(Boolean).join(" — ");
+  return $("button", {class: "act" + (boxed ? " boxed" : "") + (primary ? " primary" : "") + (isDanger(a) && !primary ? " danger" : ""),
+                      disabled: av === "denied", title: tip || a.title, onclick: e => { e.stopPropagation(); start(a, ctx, selection); }},
+    ico(actionIcon(a), small ? 14 : 16), small ? null : label,
+    av === "ask" ? $("span", {class: "sudo", html: svg(P.shield, "i", 13)}) : null);
+}
+
+function renderModes() {
+  const seg = document.getElementById("modes"); seg.replaceChildren();
+  const c = S.view && primary(S.view);
+  if (!c) { seg.style.visibility = "hidden"; return; }
+  seg.style.visibility = "";
+  const m = layoutOf(c);
+  for (const [mode, icon, t] of [["table", "table", "Details"], ["grid", "grid", "Icons"], ["list", "list", "Compact"]])
+    seg.append($("button", {class: "iconbtn" + (m === mode ? " on" : ""), title: `${t} view`,
+                            onclick: () => { S.mode[key(c.path)] = mode; renderModes(); renderMain(); }}, ico(icon)));
+}
+const layoutOf = c => S.mode[key(c.path)] ?? hint(c, "layout") ?? (hint(c, "columns") ? "table" : "list");
+
+// ------------------------------------------------------------------------------------------- the main area
+function renderMain() {
+  const main = document.getElementById("main");
+  const top = main.dataset.at === key(S.path) ? main.scrollTop : 0;    // the same node: stay where the user was
+  main.replaceChildren(); main.dataset.at = key(S.path);
+  const v = S.view; if (!v) return;
+  if (S.result) main.append(S.result);
+  const c = primary(v);
+  if (v.kind === "information") { main.append(leafPage(v, [v])); return; }
+  if (!c) { main.append(leafPage(v, ownChildren(v))); return; }
+  // other groups and collections of this node: sections above the items (e.g. "Rated 4 stars or more")
+  const navs = ownChildren(v).filter(x => x !== c && (x.kind === "group" || x.kind === "collection") && !hint(x, "role"));
+  if (navs.length) main.append(navCards(navs));
+  const fault = itemsFault(c);
+  if (fault) { main.append($("div", {class: "empty fault"}, ico("warning"), faultText(fault))); return; }
+  if (!itemsOf(c)) { main.append($("div", {class: "empty"}, $("span", {class: "spin"}), `Reading ${c.title}…`)); return; }
+  const rows = visibleItems(c);
+  if (!rows.length && complete(c)) {
+    main.append($("div", {class: "empty"}, ico(S.filter ? "filter" : "folder"),
+      S.filter ? `Nothing matches “${S.filter}”` : `${c.title}: empty`)); return;
+  }
+  const mode = layoutOf(c);
+  main.append(mode === "table" ? tableView(c, rows) : mode === "grid" ? gridView(c, rows) : listView(c, rows));
+  if (!complete(c)) main.append(moreRow(c));
+  main.scrollTop = top;
+  const f = main.querySelector(".focus"); if (f) f.scrollIntoView({block: "nearest"});
+}
+// below the rows read so far: the next window (also read on scroll)
+function moreRow(c) {
+  const busy = c.pg?.loading === "more";
+  return $("div", {class: "more"}, $("button", {class: "act boxed", disabled: busy, onclick: () => loadMore(c, renderMain)},
+    busy ? $("span", {class: "spin"}) : ico("chevron-down", 14), busy ? "Reading…" : `Load ${Math.min(PAGE, totalOf(c) - loadedOf(c))} more`),
+    $("span", {class: "muted"}, `${loadedOf(c)} of ${totalOf(c)}`));
+}
+
+// a spec: {spec, title, get(item) -> raw value, render(item), format, num}
+function specOf(c, spec) {
+  if (spec === "title") return {spec, title: "Name", get: it => it.view.title, format: null, num: false, render: it => it.view.title};
+  const [id, field] = spec.split(".");
+  const sample = itemsOf(c)?.map(it => S.cells.get(it.key)).find(Boolean);
+  const out = sample?.outline.find(o => o.id === id);
+  const cellOf = it => S.cells.get(it.key)?.cells?.[id];
+  const get = it => { const cl = cellOf(it); if (!cl || !ok(cl.value)) return undefined;
+                      const v = unwrap(cl.value.value); return field ? (isRecord(v) ? unwrap(v[field]) : undefined) : v; };
+  const own = h => field ? h?.formats?.[field] : h?.format;
+  const format = hint(c, "formats")?.[spec] ?? own(out?.hints);
+  return {spec, title: field ? humanize(field) : out?.title ?? humanize(id), get, format,
+    num: ["bytes", "date", "rating"].includes(format) || (sample && typeof get(itemsOf(c).find(it => S.cells.has(it.key))) === "number"),
+    render: it => { const cl = cellOf(it);
+      if (!cl) return $("span", {class: "muted"}, "");
+      if (!ok(cl.value)) return $("span", {class: "fault", title: faultText(cl.value.value)}, "⚠");
+      return show(get(it), hint(c, "formats")?.[spec] ?? own(cl.hints), cl.hints ?? {}, true); }};
+}
+const columnsOf = c => (hint(c, "columns") ?? []).map(x => specOf(c, x));
+function sortOf(c) {
+  const s = sortState(c);
+  return {by: s?.by ?? null, descending: !!s?.descending};
+}
+// hidden items: a node marked hidden, or the collection's hidden column true (shown with Ctrl+H)
+function isHidden(c, it) {
+  if (hint(it.view, "hidden")) return true;
+  const h = hint(c, "hidden"); return typeof h === "string" && !!specOf(c, h).get(it);
+}
+// the rows shown: those read so far (filtered and sorted by the server), hidden ones aside, with group headers
+// (group_by: consecutive rows only; a window can't be regrouped without reading every item)
+function visibleItems(c) {
+  const all = itemsOf(c) ?? [];
+  const rows = S.showHidden ? all : all.filter(it => !isHidden(c, it));
+  S.hiddenCount = all.length - rows.length;
+  const g = hint(c, "group_by");
+  let out = rows;
+  if (g) {
+    const gc = specOf(c, g);
+    const label = it => { const v = g === "title" ? it.view.title.charAt(0).toUpperCase() : gc?.get(it);
+      if (gc?.format === "date") return dateBucket(v);
+      if (gc?.format === "rating") return typeof v === "number" ? `${v / 2} stars` : "Not rated";
+      if (Array.isArray(v)) return v.length ? textOf(v[0]) : "None";
+      return v === undefined || v === null || v === "" ? "Unknown" : textOf(v); };
+    const runs = [];
+    for (const it of rows) { const l = label(it); if (!runs.length || runs.at(-1)[0] !== l) runs.push([l, []]); runs.at(-1)[1].push(it); }
+    out = runs.flatMap(([l, its]) => its.map((it, i) => Object.assign(Object.create(it), {group: i === 0 ? `${l} (${its.length})` : null})));
+  }
+  S.visible = out;
+  return out;
+}
+
+function inlineActions(it) {
+  const acts = (S.cells.get(it.key)?.outline ?? []).filter(o => o.kind === "action" && hint(o, "placement") === "inline");
+  if (!acts.length) return null;
+  const cells = S.cells.get(it.key)?.cells ?? {};
+  return $("span", {class: "inline-acts"}, acts.map(o => $("button", {class: "act", title: o.title,
+    disabled: cells[o.id]?.availability?.$tag === "denied",
+    onclick: async e => { e.stopPropagation();
+      try { const ctx = await rowCtx(it); const a = children(ctx).find(x => x.id === o.id); if (a) start(a, ctx); }
+      catch (f) { toast(faultText(f), true); } }}, ico(actionIcon(o), 14))));
+}
+
+function itemEvents(it, el) {
+  el.dataset.key = it.key;
+  el.addEventListener("click", e => select(it.key, e));
+  el.addEventListener("dblclick", () => open(it));
+  if (isHidden(primary(S.view), it)) el.style.opacity = ".6";
+  el.addEventListener("contextmenu", e => { e.preventDefault(); if (!S.sel.includes(it.key)) select(it.key, {}); contextMenu(it, e.clientX, e.clientY); });
+}
+const selClass = it => (S.sel.includes(it.key) ? " sel" : "") + (S.focus === it.key ? " focus" : "");
+const iconFor = it => it.view.icon ?? (containerOf(it) ? "folder" : null);
+
+function tableView(c, rows) {
+  const cols = columnsOf(c), {by, descending} = sortOf(c);
+  const sorting = c.pg?.loading === "sort" || c.pg?.loading === "first";
+  // the name: by key (cheap); any other column: ux.page reads it for every item (said in the tooltip, and a spinner)
+  const head = (spec, title, num, w) => $("th", {class: num ? "num" : "", style: w ? `width:${w}` : null,
+      title: spec === "title" ? "Sort by name" : `Sort by ${title.toLowerCase()}: reads it for all ${totalOf(c)} items`,
+      onclick: () => { S.sort[key(c.path)] = {by: spec, descending: by === spec ? !descending : false}; reloadMain(c); }},
+    title, by === spec ? (sorting ? $("span", {class: "spin"}) : $("span", {class: "dir"}, descending ? "▼" : "▲")) : null);
+  const t = $("table", {class: "items"},
+    $("thead", {}, $("tr", {}, head("title", "Name", false, null),
+      cols.map(col => head(col.spec, col.title, col.num, {chips: "18%", date: "165px", bytes: "90px", rating: "100px", badge: "120px"}[col.format] ?? `${Math.round(45 / cols.length)}%`)))),
+    $("tbody", {}, rows.flatMap(it => {
+      const tr = $("tr", {class: "row" + selClass(it)},
+        $("td", {class: "name", title: it.view.description ?? it.view.title}, itemIcon(iconFor(it), 20, containerOf(it)),
+          $("span", {class: "t"}, it.view.title), inlineActions(it)),
+        cols.map(col => $("td", {class: (col.num ? "num " : "") + (col.format === "date" || col.format === "bytes" ? "muted" : "")}, col.render(it))));
+      itemEvents(it, tr);
+      return it.group ? [$("tr", {class: "grp"}, $("td", {colspan: cols.length + 1}, it.group)), tr] : [tr];
+    })));
+  return t;
+}
+function gridView(c, rows) {
+  const cols = columnsOf(c);
+  const img = cols.find(col => col.format === "image");
+  return $("div", {class: "grid"}, rows.flatMap(it => {
+    const thumb = img && imageSrc(img.get(it));
+    const sub = cols.find(col => col !== img && col.format !== "chips");
+    const el = $("div", {class: "tile" + selClass(it), title: it.view.description ?? it.view.title},
+      thumb ? $("img", {class: "thumb", src: thumb, alt: ""}) : itemIcon(iconFor(it), 56, containerOf(it)),
+      $("div", {class: "t"}, it.view.title), sub ? $("div", {class: "s"}, sub.render(it)) : null);
+    itemEvents(it, el);
+    return it.group ? [$("div", {class: "gh"}, it.group), el] : [el];
+  }));
+}
+function listView(c, rows) {
+  const cols = columnsOf(c);
+  return $("div", {class: "list"}, rows.flatMap(it => {
+    const el = $("div", {class: "lrow" + selClass(it)}, itemIcon(iconFor(it), 26, containerOf(it)),
+      $("div", {class: "tt"}, $("div", {class: "t"}, it.view.title),
+        cols.length || it.view.description ? $("div", {class: "s"}, it.view.description ?? null,
+          cols.map((col, i) => [i || it.view.description ? " · " : null, col.render(it)])) : null),
+      inlineActions(it));
+    itemEvents(it, el);
+    return it.group ? [$("div", {class: "section-title"}, it.group), el] : [el];
+  }));
+}
+
+// groups (and conditional collections, as their item) as cards that go to them
+function navCards(navs) {
+  const cards = navs.map(n => { const t = standIn(n); if (!t) return null;
+    return $("div", {class: "navcard", onclick: () => go(dest(t)), title: n.description ?? ""},
+      itemIcon(n.icon ?? t.icon ?? (n.kind === "collection" ? "list" : "layers"), 20, false), n.title); }).filter(Boolean);
+  return cards.length ? $("div", {class: "navcards"}, cards) : null;
+}
+// a secondary collection on a page: its items as rows that go to them
+function sectionList(n) {
+  const items = itemsOf(n), f = itemsFault(n);
+  return $("section", {class: "card"}, $("h2", {}, n.title, items ? $("span", {class: "tag"}, String(totalOf(n))) : null),
+    f ? $("div", {class: "cb fault"}, faultText(f)) : !items ? $("div", {class: "cb muted"}, "…")
+    : !items.length ? $("div", {class: "cb muted"}, "none")
+    : $("div", {class: "list"}, items.map(it => $("div", {class: "lrow", style: "cursor:pointer", onclick: () => go(dest(it.view))},
+        itemIcon(it.view.icon, 20, false), $("div", {class: "tt"}, $("div", {class: "t"}, it.view.title),
+        it.view.description ? $("div", {class: "s"}, it.view.description) : null))),
+      complete(n) ? null : $("div", {class: "lrow", style: "cursor:pointer;color:var(--accent)", onclick: () => loadMore(n, renderMain)},
+        n.pg?.loading ? $("span", {class: "spin"}) : ico("chevron-down", 14), `load more (${items.length} of ${totalOf(n)})`)));
+}
+// a node without a collection (a file): its informations as cards, its groups as links
+function leafPage(v, kids) {
+  const infos = kids.filter(c => c.kind === "information");
+  const navs = kids.filter(c => (c.kind === "group" || c.kind === "collection") && !hint(c, "role"));
+  const big = i => ["text", "markdown", "image", "table"].includes(hint(i, "format")) ||
+                   (ok(i.value) && typeof i.value.value === "string" && i.value.value.includes("\n"));
+  const small = infos.filter(i => !big(i)), large = infos.filter(big);
+  return $("div", {class: "page"},
+    $("div", {class: "page-head"}, itemIcon(v.icon, 48, false),
+      $("div", {}, $("h1", {}, v.title), v.description ? $("div", {class: "muted"}, v.description) : null)),
+    $("div", {class: "cards"},
+      small.length ? $("section", {class: "card"}, $("div", {class: "cb"},
+        $("dl", {class: "row-kv"}, small.flatMap(i => [$("dt", {}, i.title), $("dd", {}, infoValue(i))])))) : null,
+      large.map(i => $("section", {class: "card big"}, $("h2", {}, i.title), $("div", {class: "cb"}, infoValue(i)))),
+      navs.filter(n => n.kind === "collection" && !hint(n, "conditional")).map(n => sectionList(n)),
+      navCards(navs.filter(n => n.kind === "group" || hint(n, "conditional")))));
+}
+
+// ------------------------------------------------------------------------------------------- the information panel
+let panelSeq = 0;
+async function renderPanel() {
+  const panel = document.getElementById("panel");
+  document.getElementById("body").classList.toggle("nopanel", !S.panelOpen);
+  document.getElementById("paneltoggle").classList.toggle("on", S.panelOpen);
+  if (!S.panelOpen || !S.view) return;
+  const seq = ++panelSeq;
+  const c = primary(S.view);
+  const sel = c ? (itemsOf(c) ?? []).filter(it => S.sel.includes(it.key)) : [];
+  let content;
+  if (sel.length === 1) {
+    const it = sel[0];
+    panel.replaceChildren(panelHead(it.view.icon, it.view.title, it.view.description, containerOf(it)), $("div", {class: "muted", style: "text-align:center"}, $("span", {class: "spin"})));
+    let v;
+    try { v = await itemView(it.view.path); } catch (f) { v = null; content = [$("div", {class: "fault"}, faultText(f))]; }
+    if (seq !== panelSeq) return;
+    if (v) content = panelNode(v, containerOf(it), it);
+  } else if (sel.length > 1) {
+    content = await panelMany(sel);
+    if (seq !== panelSeq) return;
+  } else if (!c) {                    // a leaf page shows its informations itself: the panel keeps the rest
+    content = [panelHead(S.view.icon, S.view.title, S.view.description, false)];
+    for (const g of children(S.view).filter(k => k.kind === "group" && hint(k, "role") === "panel")) content.push(panelGroup(g));
+    for (const g of S.roles.panel) content.push(panelGroup(g));
+  } else {
+    content = panelNode(S.view, S.view.kind === "group", null);
+    for (const g of S.roles.panel) content.push(panelGroup(g));
+  }
+  panel.replaceChildren(...content);
+}
+function panelHead(icon, title, desc, container, preview) {
+  return $("div", {class: "ph"}, preview ? $("img", {class: "preview", src: preview, alt: ""}) : itemIcon(icon, 72, container),
+           $("div", {class: "t"}, title), desc ? $("div", {class: "d"}, desc) : null);
+}
+// a node in the panel: its informations, groups and actions (the current node: without its main collection)
+function panelNode(v, container, it) {
+  const kids = (v === S.view ? ownChildren(v) : children(v));
+  const c = v === S.view ? primary(v) : null;
+  const image = kids.find(k => k.kind === "information" && hint(k, "format") === "image" && ok(k.value));
+  const out = [panelHead(v.icon ?? (v.kind === "collection" ? "list" : null), v.title, v.description, container, image && imageSrc(image.value.value))];
+  if (c) { const n = itemsOf(c) ? totalOf(c) : undefined; if (n !== undefined) out.push($("div", {class: "muted", style: "text-align:center;margin:-6px 0 10px"}, `${n} ${n === 1 ? "item" : "items"}`)); }
+  const infos = kids.filter(k => k.kind === "information" && k !== image);
+  const compact = infos.filter(i => !["text", "markdown", "table", "kv"].includes(hint(i, "format")) && !(ok(i.value) && isRecord(i.value.value)));
+  const rich = infos.filter(i => !compact.includes(i));
+  if (compact.length) out.push($("div", {class: "pblock"}, $("dl", {class: "row-kv"}, compact.flatMap(i => [$("dt", {}, i.title), $("dd", {}, infoValue(i))]))));
+  for (const i of rich) out.push(panelBlock(i.title, infoValue(i), i.path));
+  const acts = kids.filter(k => k.kind === "action");
+  if (acts.length && v !== S.view) {
+    const sorted = [...acts].sort((a, b) => (hint(b, "primary") ? 1 : 0) - (hint(a, "primary") ? 1 : 0));
+    out.push($("div", {class: "pblock"}, $("div", {class: "k"}, "Actions"),
+      $("div", {class: "pacts"}, it ? $("button", {class: "act", onclick: () => go(dest(v)), title: "Open (Enter)"}, ico("eye"), "Open") : null,
+        sorted.map(a => actionButton(a, v, {primary: hint(a, "primary")})))));
+  }
+  for (const g of kids.filter(k => k.kind === "group" && hint(k, "role") === "panel")) out.push(panelGroup(g));
+  const navs = kids.filter(k => (k.kind === "group" || k.kind === "collection") && k !== c && !hint(k, "role"));
+  if (navs.length) out.push($("div", {class: "pblock"}, $("div", {class: "k"}, "Inside"),
+    navs.map(n => { const t = standIn(n); return t ? $("div", {class: "place", onclick: () => go(dest(t))}, ico(n.icon ?? t.icon ?? (n.kind === "collection" ? "list" : "layers")), $("span", {class: "t"}, n.title)) : null; })));
+  return out;
+}
+function panelBlock(title, body, path) {
+  const k = "panel:" + title;
+  const b = $("div", {class: "pblock coll" + (S.closed[k] ? " closed" : "")},
+    $("div", {class: "k", onclick: () => { S.closed[k] = !S.closed[k]; localStorage.setItem("lisse.closed", JSON.stringify(S.closed)); b.classList.toggle("closed"); }},
+      ico("chevron-down", 12), title), $("div", {class: "v"}, body));
+  return b;
+}
+function panelGroup(g) {
+  const k = "role:" + key(g.path);
+  const closed = k in S.closed ? S.closed[k] : !!hint(g, "collapsed");
+  const body = g.fault ? $("div", {class: "fault"}, faultText(g.fault)) : $("div", {}, sideContent(g));
+  const b = $("div", {class: "pblock coll" + (closed ? " closed" : "")},
+    $("div", {class: "k", onclick: () => { S.closed[k] = !b.classList.contains("closed"); localStorage.setItem("lisse.closed", JSON.stringify(S.closed)); b.classList.toggle("closed"); }},
+      ico("chevron-down", 12), ico(g.icon ?? "layers", 13), g.title), $("div", {class: "v"}, body));
+  return b;
+}
+// several items: what they share (the actions every one of them has, by id: run on each)
+async function panelMany(sel) {
+  const out = [$("div", {class: "ph"}, itemIcon(null, 72, true), $("div", {class: "t"}, `${sel.length} items selected`))];
+  const c = primary(S.view);
+  const sizes = columnsOf(c).filter(col => col.format === "bytes");
+  for (const col of sizes) {
+    const total = sel.reduce((s, it) => s + (typeof col.get(it) === "number" ? col.get(it) : 0), 0);
+    out.push($("div", {class: "pblock"}, $("dl", {class: "row-kv"}, $("dt", {}, `Total ${col.title.toLowerCase()}`), $("dd", {}, bytes(total)))));
+  }
+  const outlines = sel.map(it => S.cells.get(it.key)?.outline ?? []);
+  const common = outlines[0].filter(o => o.kind === "action" && outlines.every(ol => ol.some(x => x.id === o.id && x.kind === "action")));
+  if (common.length) out.push($("div", {class: "pblock"}, $("div", {class: "k"}, `Actions on all ${sel.length}`),
+    $("div", {class: "pacts"}, common.map(o => $("button", {class: "act" + (isDanger(o) ? " danger" : ""), title: o.description ?? o.title,
+      onclick: () => startMany(o.id, sel)}, ico(actionIcon(o)), o.title)))));
+  else out.push($("div", {class: "pblock muted"}, "No action is shared by all of them."));
+  const selActs = selectionActions(c);
+  if (selActs.length) out.push($("div", {class: "pblock"}, $("div", {class: "k"}, "With the selection"),
+    $("div", {class: "pacts"}, selActs.map(a => actionButton(a, S.view, {selection: sel.map(it => it.key)})))));
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------- the sidebar
+function renderSidebar() {
+  const side = document.getElementById("sidebar"); side.replaceChildren();
+  const active = p => key(S.path) === key(p);
+  side.append($("div", {class: "sect"}, $("div", {class: "content"},
+    $("div", {class: "place" + (active([]) ? " active" : ""), onclick: () => go([])}, ico(S.rootIcon ?? "home"),
+      $("span", {class: "t"}, S.rootTitle || "Home")))));
+  for (const g of S.roles.sidebar) {
+    const k = "role:" + key(g.path);
+    const closed = k in S.closed ? S.closed[k] : !!hint(g, "collapsed");
+    const sect = $("div", {class: "sect" + (closed ? " closed" : "")},
+      $("div", {class: "head", onclick: () => { S.closed[k] = !sect.classList.contains("closed"); localStorage.setItem("lisse.closed", JSON.stringify(S.closed)); sect.classList.toggle("closed"); }},
+        ico("chevron-down"), g.title),
+      $("div", {class: "content"}, g.fault ? $("div", {class: "side-info fault"}, faultText(g.fault)) : sideContent(g)));
+    side.append(sect);
+  }
+}
+// a role group's content as rows: items and groups navigate, actions run, informations are shown
+function sideContent(g, depth = 0) {
+  const kids = g.kind === "group" ? children(g) : [g];
+  const isActive = p => key(S.path) === key(p) || (p.length > 1 && key(S.path.slice(0, p.length)) === key(p));
+  const row = (v, extra) => $("div", {class: "place" + (isActive(dest(v)) ? " active" : ""), title: v.description ?? v.title,
+    onclick: () => go(dest(v))}, ico(v.icon ?? (v.kind === "collection" ? "list" : "folder")), $("span", {class: "t"}, v.title), extra);
+  return kids.map(c => {
+    if (c.kind === "collection" && hint(c, "conditional")) { const t = standIn(c); return t ? row({...t, title: c.title, icon: c.icon ?? t.icon}) : null; }
+    if (c.kind === "collection") {
+      const items = itemsOf(c), f = itemsFault(c);
+      if (f) return $("div", {class: "side-info fault", title: faultText(f)}, "⚠ " + c.title);
+      if (!items) return row(c);
+      if (!items.length) return $("div", {class: "side-info muted"}, `${c.title}: none`);
+      return $("div", {}, kids.length > 1 ? $("div", {class: "side-info muted", style: "font-size:11.5px"}, c.title) : null,
+        items.map(it => row(it.view)),
+        complete(c) ? null : $("div", {class: "place", style: "color:var(--accent)", title: `${items.length} of ${totalOf(c)}`,
+          onclick: () => loadMore(c, () => { renderSidebar(); renderPanel(); })},
+          c.pg?.loading ? $("span", {class: "spin"}) : ico("chevron-down"), $("span", {class: "t"}, `load more (${items.length} of ${totalOf(c)})`)));
+    }
+    if (c.kind === "group") return row(c);
+    if (c.kind === "action") {
+      const av = c.availability?.$tag;
+      return $("div", {class: "place act-row" + (av === "denied" ? " muted" : ""), title: c.description ?? c.title,
+        onclick: () => av !== "denied" && start(c, g)}, ico(actionIcon(c)), $("span", {class: "t"}, c.title),
+        av === "ask" ? $("span", {class: "sudo", html: svg(P.shield, "i", 12)}) : null);
+    }
+    return $("div", {class: "side-info", title: ok(c.value) ? textOf(c.value.value) : ""}, $("span", {class: "k"}, c.title), infoValue(c, true));
+  });
+}
+
+function renderStatus() {
+  const st = document.getElementById("status"); st.replaceChildren();
+  const c = S.view && primary(S.view);
+  if (c && itemsOf(c)) {
+    const n = loadedOf(c), total = totalOf(c), shown = S.visible ?? itemsOf(c);
+    const conts = shown.filter(containerOf).length;
+    st.append($("span", {}, (n < total ? `${n} of ${total} items` : `${total} items`) + (S.filter ? ` matching “${S.filter}”` : ""),
+      complete(c) && conts ? ` (${conts} with contents, ${shown.length - conts} without)` : ""));
+    if (S.sel.length) {
+      const sizes = columnsOf(c).filter(col => col.format === "bytes");
+      const sel = itemsOf(c).filter(it => S.sel.includes(it.key));
+      const total = sizes.length ? sel.reduce((s, it) => s + (typeof sizes[0].get(it) === "number" ? sizes[0].get(it) : 0), 0) : null;
+      st.append($("span", {}, `${S.sel.length} selected` + (total !== null ? `, ${bytes(total)}` : "")));
+    }
+  }
+  if (S.hiddenCount || S.showHidden) st.append($("a", {style: "cursor:pointer;color:var(--accent)", title: "Ctrl+H",
+    onclick: () => { S.showHidden = !S.showHidden; renderMain(); renderStatus(); }}, S.showHidden ? "hide hidden items" : `${S.hiddenCount} hidden`));
+  const busy = c?.pg?.loading;
+  if (busy) {
+    const by = sortOf(c).by, title = by && by !== "title" ? specOf(c, by).title.toLowerCase() : null;
+    st.append($("span", {}, $("span", {class: "spin"}), busy === "sort" ? ` sorting by ${title}: reading it for every item…`
+      : busy === "more" ? " reading the next rows…" : " reading…"));
+  }
+  st.append($("span", {class: "sp"}));
+  if (timing?.view !== undefined) st.append($("span", {title: "round trips for this node: ux.view (depth 1), then ux.page (its first window)"},
+    `view ${Math.round(timing.view)} ms` + (timing.page !== undefined ? ` · window ${Math.round(timing.page)} ms` : "")));
+}
+
+// =========================================================================================== selection & keyboard
+function select(k, e = {}) {
+  const keys = (S.visible ?? []).map(it => it.key);
+  if (e.shiftKey && S.anchor !== null && keys.includes(S.anchor)) {
+    const [a, b] = [keys.indexOf(S.anchor), keys.indexOf(k)].sort((x, y) => x - y);
+    S.sel = keys.slice(a, b + 1);
+  } else if (e.ctrlKey || e.metaKey) {
+    S.sel = S.sel.includes(k) ? S.sel.filter(x => x !== k) : [...S.sel, k]; S.anchor = k;
+  } else { S.sel = [k]; S.anchor = k; }
+  S.focus = k;
+  refreshSelection();
+}
+function refreshSelection() {
+  document.querySelectorAll("#main [data-key]").forEach(el => {
+    el.classList.toggle("sel", S.sel.includes(el.dataset.key)); el.classList.toggle("focus", S.focus === el.dataset.key);
+  });
+  document.querySelector("#main .focus")?.scrollIntoView({block: "nearest"});
+  clearTimeout(refreshSelection.t); refreshSelection.t = setTimeout(renderPanel, 90);
+  renderStatus();
+}
+const itemByKey = k => (itemsOf(primary(S.view)) ?? []).find(it => it.key === k);
+
+// open an item: run its primary action if it has one and isn't a container, else go into it
+async function open(it) {
+  const prim = !containerOf(it) && (S.cells.get(it.key)?.outline ?? []).find(o => o.kind === "action" && hint(o, "primary"));
+  if (prim) { try { const v = await rowCtx(it); const a = children(v).find(x => x.id === prim.id); if (a) return start(a, v); } catch (f) { toast(faultText(f), true); } }
+  go(dest(it.view));
+}
+
+function gridColumns() {
+  const tiles = [...document.querySelectorAll("#main .tile")];
+  if (tiles.length < 2) return 1;
+  const top = tiles[0].offsetTop; const n = tiles.findIndex(t => t.offsetTop !== top);
+  return n === -1 ? tiles.length : n;
+}
+function shortcutMatches(sc, e) {
+  const parts = sc.split("+").map(s => s.trim().toLowerCase());
+  const k = parts.pop();
+  const want = {ctrl: parts.includes("ctrl") || parts.includes("cmd"), shift: parts.includes("shift"), alt: parts.includes("alt")};
+  const ek = e.key.toLowerCase() === "del" ? "delete" : e.key.toLowerCase();
+  return ek === k && (e.ctrlKey || e.metaKey) === want.ctrl && e.shiftKey === want.shift && e.altKey === want.alt;
+}
+async function runShortcut(e) {
+  // the selected item's actions first (its view, read now), then the current node's, then the toolbar groups'
+  const scopes = [];
+  if (S.sel.length === 1) { const it = itemByKey(S.sel[0]);
+    if (it && (S.cells.get(it.key)?.outline ?? []).some(o => o.kind === "action" && hint(o, "shortcut") && shortcutMatches(hint(o, "shortcut"), e)))
+      scopes.push(async () => { const v = await rowCtx(it); return [v, children(v)]; }); }
+  else if (S.sel.length > 1) {
+    const outs = S.sel.map(k => S.cells.get(k)?.outline ?? []);
+    const o = outs[0].find(x => x.kind === "action" && hint(x, "shortcut") && shortcutMatches(hint(x, "shortcut"), e) && outs.every(ol => ol.some(y => y.id === x.id)));
+    if (o) { e.preventDefault(); startMany(o.id, S.sel.map(itemByKey)); return true; }
+  }
+  if (!S.sel.length) scopes.push(async () => [S.view, ownChildren(S.view)]);
+  for (const g of S.roles.toolbar) scopes.push(async () => [g, children(g)]);
+  for (const scope of scopes) {
+    const [ctx, kids] = await scope();
+    const a = kids.find(x => x.kind === "action" && hint(x, "shortcut") && shortcutMatches(hint(x, "shortcut"), e));
+    if (a) { start(a, ctx); return true; }
+  }
+  return false;
+}
+document.addEventListener("keydown", async e => {
+  if (document.getElementById("dlg").open || e.target.closest?.("dialog")) return;
+  if (menuEl && handleMenuKey(e)) return;
+  const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !e.shiftKey) { e.preventDefault(); document.getElementById("filter").focus(); return; }
+  if (inField) {
+    if (e.key === "Escape") { document.activeElement.blur(); document.getElementById("main").focus(); }
+    if (e.key === "ArrowDown" && document.activeElement.id === "filter") { e.preventDefault(); document.getElementById("main").focus(); moveFocus(1, e); }
+    return;
+  }
+  if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); return histGo(-1); }
+  if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); return histGo(1); }
+  if ((e.altKey && e.key === "ArrowUp") || e.key === "Backspace") { e.preventDefault(); if (S.path.length) go(parentOf(S.path)); return; }
+  if (e.key === "F5") { e.preventDefault(); return refresh(); }
+  if (e.key === "F11") { e.preventDefault(); return togglePanel(); }
+  if (e.ctrlKey && e.key.toLowerCase() === "h") { e.preventDefault(); S.showHidden = !S.showHidden; renderMain(); renderStatus(); return; }
+  const hasShortcut = e.key.length > 1 || e.ctrlKey || e.altKey || e.metaKey;
+  if (hasShortcut && !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Home", "End", "ContextMenu", "Shift", "Control", "Alt", "Meta"].includes(e.key)) {
+    if (await runShortcut(e)) { e.preventDefault(); return; }
+  }
+  const cols = layoutOf(primary(S.view) ?? {}) === "grid" ? gridColumns() : 1;
+  switch (e.key) {
+    case "ArrowDown": e.preventDefault(); return moveFocus(cols, e);
+    case "ArrowUp": e.preventDefault(); return moveFocus(-cols, e);
+    case "ArrowRight": if (cols > 1) { e.preventDefault(); return moveFocus(1, e); } break;
+    case "ArrowLeft": if (cols > 1) { e.preventDefault(); return moveFocus(-1, e); } break;
+    case "Home": e.preventDefault(); return moveFocus(-1e9, e);
+    case "End": e.preventDefault(); return moveFocus(1e9, e);
+    case "Enter": { const it = S.focus && itemByKey(S.focus); if (it) { e.preventDefault(); open(it); } return; }
+    case "Escape": if (S.filter) { S.filter = ""; document.getElementById("filter").value = ""; const c = primary(S.view); if (c && itemsOf(c)) reloadMain(c); }
+                   else { S.sel = []; refreshSelection(); } closeMenu(); return;
+    case "ContextMenu": { const it = S.focus && itemByKey(S.focus); const el = document.querySelector("#main .focus");
+                          if (it && el) { e.preventDefault(); const r = el.getBoundingClientRect(); contextMenu(it, r.left + 40, r.bottom); } return; }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); S.sel = (S.visible ?? []).map(it => it.key); refreshSelection(); return; }
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && /\S/.test(e.key)) typeAhead(e.key);
+});
+function moveFocus(d, e) {
+  const keys = (S.visible ?? []).map(it => it.key); if (!keys.length) return;
+  let i = keys.indexOf(S.focus);
+  i = i === -1 ? (d > 0 ? 0 : keys.length - 1) : Math.max(0, Math.min(keys.length - 1, i + d));
+  select(keys[i], {shiftKey: e.shiftKey});
+}
+let ta = "", taT = 0;
+function typeAhead(ch) {
+  const now = Date.now(); ta = now - taT > 800 ? ch : ta + ch; taT = now;
+  const it = (S.visible ?? []).find(x => x.view.title.toLowerCase().startsWith(ta.toLowerCase()));
+  if (it) select(it.key, {});
+}
+function histGo(d) {
+  const i = S.hpos + d; if (i < 0 || i >= S.history.length) return;
+  S.hpos = i; go(S.history[i], {push: false}).then(renderCrumbs);
+}
+async function refresh(keepResult = false) {
+  S.itemViews.clear(); S.rows.clear();
+  await Promise.all([go(S.path, {push: false, keepResult, keepSel: true}), loadRoles()]);
+  S.sel = S.sel.filter(k => itemByKey(k)); refreshSelection();
+}
+function togglePanel() { S.panelOpen = !S.panelOpen; localStorage.setItem("lisse.panel", S.panelOpen ? "1" : "0"); renderPanel(); }
+
+// ------------------------------------------------------------------------------------------- menus
+let menuEl = null;
+function closeMenu() { menuEl?.remove(); menuEl = null; }
+function placeMenu(m, x, y) {
+  document.body.append(m); menuEl = m;
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 8) + "px";
+  m.style.top = (y + r.height > innerHeight - 8 ? Math.max(8, y - r.height) : y) + "px";
+}
+function menuItem(a, ctx) {
+  const av = a.availability?.$tag, sc = hint(a, "shortcut");
+  return $("div", {class: "mi" + (av === "denied" ? " off" : "") + (isDanger(a) ? " danger" : ""), title: a.description ?? "",
+                   onclick: () => { closeMenu(); start(a, ctx); }},
+    ico(actionIcon(a)), $("span", {class: "t"}, a.title + (a.inputs?.length || a.confirm ? "…" : "")),
+    av === "ask" ? $("span", {class: "sudo", html: svg(P.shield, "i", 12)}) : null, sc ? $("kbd", {}, sc) : null);
+}
+function openMenu(anchor, entries) {
+  closeMenu();
+  const r = anchor.getBoundingClientRect();
+  placeMenu($("div", {class: "menu"}, entries.map(({action, ctx}) => menuItem(action, ctx))), r.left, r.bottom + 4);
+}
+async function contextMenu(it, x, y) {
+  closeMenu();
+  if (S.sel.length > 1) {
+    const outs = S.sel.map(k => S.cells.get(k)?.outline ?? []);
+    const common = outs[0].filter(o => o.kind === "action" && outs.every(ol => ol.some(y => y.id === o.id)));
+    placeMenu($("div", {class: "menu"}, $("div", {class: "mh"}, `${S.sel.length} items`),
+      common.length ? common.map(o => $("div", {class: "mi" + (isDanger(o) ? " danger" : ""), onclick: () => { closeMenu(); startMany(o.id, S.sel.map(itemByKey)); }},
+        ico(actionIcon(o)), $("span", {class: "t"}, o.title + "…"), hint(o, "shortcut") ? $("kbd", {}, hint(o, "shortcut")) : null))
+        : $("div", {class: "mh"}, "no shared action")), x, y);
+    return;
+  }
+  // the row's outline gives the entries now; its actions' cells (rowCtx) their availability, inputs and confirm
+  const m = $("div", {class: "menu"}, $("div", {class: "mi", onclick: () => { closeMenu(); go(dest(it.view)); }}, ico("eye"),
+    $("span", {class: "t"}, "Open"), $("kbd", {}, "Enter")));
+  const acts = (S.cells.get(it.key)?.outline ?? []).filter(o => o.kind === "action");
+  const byPlace = p => acts.filter(a => (hint(a, "placement") ?? "toolbar") === p || (p === "toolbar" && hint(a, "placement") === "inline"));
+  const row = rowCtx(it);
+  const entries = new Map();
+  for (const g of [byPlace("toolbar"), byPlace("menu")].filter(g => g.length)) {
+    m.append($("div", {class: "ms"}));
+    for (const o of g) {
+      const sc = hint(o, "shortcut");
+      const el = $("div", {class: "mi" + (isDanger(o) ? " danger" : ""), title: o.description ?? "",
+        onclick: async () => { if (el.classList.contains("off")) return; closeMenu();
+          try { const ctx = await row; const a = children(ctx).find(x => x.id === o.id); if (a) start(a, ctx); }
+          catch (f) { toast(faultText(f), true); } }},
+        ico(actionIcon(o)), $("span", {class: "t"}, o.title), sc ? $("kbd", {}, sc) : null);
+      entries.set(o.id, el); m.append(el);
+    }
+  }
+  if (!acts.length) m.append($("div", {class: "ms"}), $("div", {class: "mh"}, "no actions"));
+  placeMenu(m, x, y);
+  let ctx; try { ctx = await row; } catch (f) { if (menuEl === m) m.append($("div", {class: "mh fault"}, faultText(f))); return; }
+  if (menuEl !== m) return;
+  for (const a of children(ctx).filter(x => x.kind === "action")) {
+    const el = entries.get(a.id); if (!el) continue;
+    const av = a.availability?.$tag;
+    el.classList.toggle("off", av === "denied");
+    if (av === "denied") el.title = "denied by the policy";
+    if (av === "ask") el.querySelector(".t").after($("span", {class: "sudo", html: svg(P.shield, "i", 12)}));
+    if (a.inputs?.length || a.confirm) el.querySelector(".t").textContent = a.title + "…";
+  }
+}
+// one row's actions, read now: a window of its collection filtered by its key, whose cells are the row's actions
+// (their views: availability, inputs, confirm) and the informations their prefill hints name, nothing else. As a
+// group view (the actions' context). ux.page has no exact key: the filter keeps keys containing it, so the row is
+// looked for among them (else, the item's whole view)
+function rowCtx(it) {
+  if (!S.rows.has(it.key)) S.rows.set(it.key, (async () => {
+    const c = primary(S.view);
+    const acts = (S.cells.get(it.key)?.outline ?? []).filter(o => o.kind === "action");
+    const ids = [...new Set([...acts.map(o => o.id), ...acts.flatMap(o => Object.values(hint(o, "prefill") ?? {}))])];
+    const r = await api("/api/page", {path: c.path, window: {filter: it.key, limit: MAX, columns: ids, sort: {}}});
+    const row = r.items.find(i => i.key === it.key);
+    if (!row) return itemView(it.view.path);
+    return {...it.view, children: {$tag: "some", value: ids.map(id => row.cells[id]).filter(Boolean)}};
+  })().catch(f => { S.rows.delete(it.key); throw f; }));
+  return S.rows.get(it.key);
+}
+function handleMenuKey(e) {
+  const items = [...menuEl.querySelectorAll(".mi:not(.off)")]; let i = items.findIndex(x => x.classList.contains("hl"));
+  if (e.key === "Escape") { closeMenu(); e.preventDefault(); return true; }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); items[i]?.classList.remove("hl");
+    i = e.key === "ArrowDown" ? (i + 1) % items.length : (i - 1 + items.length) % items.length; items[i]?.classList.add("hl"); return true; }
+  if (e.key === "Enter" && i >= 0) { e.preventDefault(); items[i].click(); return true; }
+  return false;
+}
+document.addEventListener("mousedown", e => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); });
+
+// =========================================================================================== actions
+function dialog(title, where, body, okText, {danger = false, wide = false, cancel = "Cancel", hintText = null} = {}) {
+  const dlg = document.getElementById("dlg"), form = document.getElementById("dlgform");
+  dlg.className = wide ? "wide" : "";
+  form.replaceChildren($("h3", {}, title, where ? $("span", {class: "where"}, "— " + where) : null), ...body.filter(Boolean),
+    $("div", {class: "buttons"}, hintText ? $("span", {class: "hint"}, hintText) : null,
+      cancel ? $("button", {value: "cancel", formnovalidate: true}, cancel) : null,
+      okText ? $("button", {value: "ok", class: "primary" + (danger ? " danger" : "")}, okText) : null));
+  return new Promise(res => {
+    dlg.onclose = () => { res(dlg.returnValue === "ok" ? Object.fromEntries(new FormData(form)) : null); document.getElementById("main").focus(); };
+    dlg.returnValue = ""; dlg.showModal();
+    form.querySelector("input:not([type=hidden]), textarea, select")?.focus();
+    const ta = form.querySelector("textarea");
+    // Enter (Ctrl+Enter in a text area) submits with the primary button: implicit submission would pick Cancel
+    form.onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey || e.target.tagName === "INPUT")) {
+      e.preventDefault(); e.stopPropagation(); const b = form.querySelector("button.primary"); if (b) form.requestSubmit(b); } };
+    if (ta) ta.setSelectionRange(0, 0);
+  });
+}
+
+// prefill: {input: id}: the input starts with a sibling information's current value (the action's group, read)
+function prefill(a, ctx, name) {
+  const from = hint(a, "prefill")?.[name];
+  const sib = from && children(ctx).find(c => c.id === from && c.kind === "information");
+  if (!sib || !ok(sib.value)) return null;
+  const v = unwrap(sib.value.value);
+  return typeof v === "string" ? v : v === null ? null : inputText(v);
+}
+let dl = 0;
+function field(a, ctx, i) {
+  const multiline = (hint(a, "multiline") ?? []).includes(i.name);
+  const open = hint(a, "options_open") ?? hint(a, "suggest") ?? [];
+  const suggest = open === true || (Array.isArray(open) && open.includes(i.name));
+  const initial = prefill(a, ctx, i.name) ?? (i.default !== undefined ? inputText(unwrap(i.default)) : "");
+  let input, list = null;
+  const opts = i.options && ok(i.options) ? i.options.value : null;
+  if (opts && !suggest) {
+    input = $("select", {name: i.name, required: i.required},
+      i.required && initial !== "" ? null : $("option", {value: ""}, i.required ? "Choose…" : "—"),
+      opts.map(o => $("option", {value: inputText(o), selected: inputText(o) === initial}, textOf(o))));
+  } else if (multiline) {
+    input = $("textarea", {name: i.name, spellcheck: "false"}); input.value = initial;
+  } else if (i.type_name === "Bool") {
+    input = $("select", {name: i.name}, i.required ? null : $("option", {value: ""}, "—"),
+      ["true", "false"].map(o => $("option", {value: o, selected: o === initial}, o === "true" ? "Yes" : "No")));
+  } else {
+    const type = i.type_name === "Int" || i.type_name === "Num" ? "number" : "text";
+    if (opts) list = $("datalist", {id: "dl" + (++dl)}, opts.map(o => $("option", {value: inputText(o)})));
+    input = $("input", {name: i.name, type, value: initial, required: i.required, step: i.type_name === "Num" ? "any" : null,
+                        placeholder: i.required ? "" : "optional", list: list?.id ?? null, autocomplete: "off"});
+  }
+  const note = i.options && !ok(i.options) ? $("span", {class: "fault"}, "options: " + faultText(i.options.value)) : null;
+  return $("label", {}, $("span", {class: "ln"}, i.title, i.required ? null : $("span", {class: "tag"}, "optional"),
+    /^(Str|Any)$/.test(i.type_name) ? null : $("span", {class: "tag"}, i.type_name)), input, list,
+    i.description ? $("span", {class: "desc"}, i.description) : null, note);
+}
+const whereOf = ctx => ctx?.title ?? S.view?.title ?? "";
+
+// start an action found in ctx (the group view holding it): ask for its inputs and confirmation, then run it
+async function start(a, ctx, selection = null) {
+  closeMenu();
+  if (a.availability?.$tag === "denied") { toast(`${a.title}: denied by the policy`, true); return; }
+  if (!selection && S.sel.length && primary(S.view) && selectionActions(primary(S.view)).includes(a)) selection = [...S.sel];
+  const preset = selection ? {items: JSON.stringify(selection)} : {};   // a Lisse list of the selected keys
+  const asked = a.inputs.filter(i => !(i.name in preset));
+  let values = {...preset};
+  if (asked.length || a.confirm) {
+    const body = [a.description ? $("div", {class: "desc"}, a.description) : null,
+      selection ? $("div", {class: "desc"}, `On the selection: ${selection.join(", ")}`) : null, ...asked.map(i => field(a, ctx, i))];
+    if (a.confirm) body.push($("div", {class: "warnbox"}, ico("warning", 18),
+      $("div", {}, `${a.title} “${whereOf(ctx)}”? This can't be undone.`)));
+    const ml = (hint(a, "multiline") ?? []).length;
+    const got = await dialog(a.title, whereOf(ctx), body, a.title, {danger: a.confirm, wide: ml > 0,
+      hintText: ml ? "Ctrl+Enter to save" : null});
+    if (!got) return;
+    values = {...got, ...preset};
+  }
+  await run(a, values, ctx);
+}
+// the same action (by id) on several items: one dialog, then each item's own action node (read now), each run
+async function startMany(id, items) {
+  closeMenu();
+  let views;
+  try { views = await Promise.all(items.map(it => itemView(it.view.path))); } catch (f) { toast(faultText(f), true); return; }
+  const acts = views.map(v => children(v).find(c => c.id === id && c.kind === "action"));
+  if (acts.some(x => !x)) { toast("not every item has this action", true); return; }
+  const a = acts[0];
+  const denied = acts.filter(x => x.availability?.$tag === "denied").length;
+  const body = [a.description ? $("div", {class: "desc"}, a.description) : null,
+    ...a.inputs.map(i => field(a, null, i)),          // no prefill: there is no one sibling to take it from
+    $("div", {class: a.confirm ? "warnbox" : "desc"}, a.confirm ? ico("warning", 18) : null,
+      $("div", {}, `${a.title} on ${items.length} items: ${items.slice(0, 6).map(it => it.view.title).join(", ")}${items.length > 6 ? "…" : ""}`,
+        denied ? ` (${denied} denied by the policy)` : ""))];
+  const values = await dialog(`${a.title} (${items.length} items)`, null, body, a.title, {danger: a.confirm});
+  if (!values) return;
+  // each perform alone; those needing approval are gathered, approved once (one dialog), and sent again
+  const pending = [], failed = [];
+  for (const [k, act] of acts.entries()) {
+    try { const ans = await api("/api/perform", {path: act.path, values});
+          if (ans.approval) pending.push({act, lines: ans.approval}); }
+    catch (f) { failed.push(`${items[k].view.title}: ${faultText(f)}`); }
+  }
+  if (pending.length) {
+    const okd = await dialog("Approval needed", null, [$("div", {class: "warnbox sudo"}, ico("shield", 18),
+      $("div", {}, `${pending.length} of these need elevation (sudo). They will run:`)),
+      $("div", {class: "invocations"}, pending.flatMap(p => p.lines).map(l => $("div", {}, l)))], "Approve all", {danger: true});
+    if (okd) for (const p of pending) {
+      try { const ans = await api("/api/perform", {path: p.act.path, values, approved: p.lines});
+            if (ans.approval) failed.push(`${p.act.path.at(-2)}: not approved`); }
+      catch (f) { failed.push(`${p.act.path.at(-2)}: ${faultText(f)}`); }
+    }
+  }
+  toast(failed.length ? `${a.title}: ${failed.length} failed — ${failed[0]}` : `${a.title}: done on ${items.length} items`, failed.length > 0);
+  await refresh();
+}
+
+async function run(a, values, ctx, approved) {
+  let answer;
+  try {
+    answer = await api("/api/perform", {path: a.path, values, approved});
+    if (answer.approval) {
+      const okd = await dialog("Approval needed", `${a.title}: ${whereOf(ctx)}`, [
+        $("div", {class: "warnbox sudo"}, ico("shield", 18), $("div", {}, "This action needs elevation (sudo). It will run exactly:")),
+        $("div", {class: "invocations"}, answer.approval.map(l => $("div", {}, l)))], "Approve and run", {danger: true});
+      if (okd) return run(a, values, ctx, answer.approval);
+      return;
+    }
+  } catch (f) { toast(`${a.title}: ${faultText(f)}`, true); return; }
+  showResult(a, ctx, answer);
+  await refresh(true);                                     // §5: everything shown is stale after an action
+}
+// result: "table" | "list" | "text" (else shown as its value): a card above the items, until dismissed
+function showResult(a, ctx, answer) {
+  const r = answer.result;
+  if (r === null || r === undefined) { toast(`${a.title}: done`); S.result = null; return; }
+  const how = hint(a, "result");
+  const v = unwrap(r);
+  let body;
+  if (how === "text") body = $("pre", {}, typeof v === "string" ? v : answer.shown ?? textOf(v));
+  else if (how === "list") body = $("ul", {style: "margin:0;padding-left:18px"},
+    (Array.isArray(v) ? v : isRecord(v) ? (Object.values(v).find(Array.isArray) ?? [v]) : [v]).map(x => $("li", {}, auto(x, true))));
+  else if (how === "table") body = table(v);
+  else if (how === "kv") body = isRecord(v) ? kv(v) : auto(v, false);
+  else body = auto(v, false);
+  const count = Array.isArray(v) ? v.length : isRecord(v) ? Object.values(v).find(x => Array.isArray(x) && x.length)?.length : null;
+  S.result = $("section", {class: "card result"},
+    $("h2", {}, ico(actionIcon(a), 13), `${a.title} — ${whereOf(ctx)}`, count ? $("span", {class: "tag"}, `${count}`) : null,
+      $("span", {class: "sp"}), $("button", {class: "iconbtn", title: "Close", onclick: () => { S.result = null; renderMain(); }}, ico("x", 14))),
+    $("div", {class: "cb"}, body));
+  toast(`${a.title}: done`);
+}
+
+// =========================================================================================== chrome
+const setIcon = (id, name) => document.getElementById(id).replaceChildren(ico(name));
+setIcon("back", "back"); setIcon("fwd", "forward"); setIcon("up", "up"); setIcon("reload", "refresh");
+setIcon("filtericon", "search"); setIcon("paneltoggle", "panel");
+function applyTheme(t) {
+  document.documentElement.classList.toggle("dark", t === "dark");
+  setIcon("theme", t === "dark" ? "sun" : "moon");
+}
+let theme = localStorage.getItem("lisse.theme") ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+applyTheme(theme);
+document.getElementById("theme").onclick = () => { theme = theme === "dark" ? "light" : "dark"; localStorage.setItem("lisse.theme", theme); applyTheme(theme); };
+document.getElementById("back").onclick = () => histGo(-1);
+document.getElementById("fwd").onclick = () => histGo(1);
+document.getElementById("up").onclick = () => S.path.length && go(parentOf(S.path));
+document.getElementById("reload").onclick = () => refresh();
+document.getElementById("paneltoggle").onclick = togglePanel;
+// the filter box: sent to the server (ux.page's filter: keys containing it), 250 ms after the last key
+let filterT = 0;
+document.getElementById("filter").addEventListener("input", e => { S.filter = e.target.value; clearTimeout(filterT);
+  filterT = setTimeout(() => { const c = S.view && primary(S.view); if (c && itemsOf(c)) reloadMain(c); }, 250); });
+// infinite scroll: the next window when the end of the rows comes near
+document.getElementById("main").addEventListener("scroll", e => { const m = e.currentTarget, c = S.view && primary(S.view);
+  if (c?.pg && !c.pg.loading && !complete(c) && m.scrollTop + m.clientHeight > m.scrollHeight - 600) loadMore(c, renderMain); });
+document.getElementById("main").addEventListener("click", e => { if (e.target.id === "main" || e.target.classList.contains("grid") || e.target.classList.contains("list")) { S.sel = []; refreshSelection(); } });
+// no live updates (watches aren't followed): read again when the page comes back
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.view) refresh(true); });
+window.addEventListener("popstate", () => { const p = fromHash(); go(p, {push: false}); });
+const fromHash = () => { try { const p = JSON.parse(decodeURIComponent(location.hash.slice(1))); return Array.isArray(p) && p.every(s => typeof s === "string") ? p : []; } catch { return []; } };
+
+loadRoles();
+go(fromHash());
+document.getElementById("main").focus();
+</script>
+</body>
+</html>

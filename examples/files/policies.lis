@@ -1,0 +1,18 @@
+// The explorer's policies: each is given the root folder the server shows, and answers allow, ask or deny for every
+// actual invocation. Nothing outside the root is ever allowed.
+
+let inside = (root, p) => p == root || starts_with(p, root + "/");
+let confined = (root, r) => all(r.resources, x => inside(root, x.ref));
+
+// the owner: reads, creates and writes freely; removing and renaming need approval (sudo); chmod is refused
+let owner = root => r =>
+  if !confined(root, r) then auth.deny
+  else if r.action == "entry.remove" || r.action == "entry.rename" then auth.ask
+  else if r.action == "entry.write" then auth.deny
+  else auth.allow;
+
+// a guest: reads only (and the search index's own cache, features/search.lis: it brings it up to date as it reads)
+let guest = root => r =>
+  if confined(root, r) && (r.action == "search" || r.action == "index.cache" || ends_with(r.action, ".read"))
+  then auth.allow
+  else auth.deny;

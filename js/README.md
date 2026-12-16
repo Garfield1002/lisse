@@ -22,7 +22,7 @@ easy to carry to the other:
 | `lisse/encoding.js` | `lisse/encoding.py` | value encoding and decoding |
 | `lisse/host.js` | `lisse/host.py` | Host, MockHost, RefValue, `fixture_host` |
 | `lisse/refs.js` | `lisse/refs.py` | reference ids (structured: records, lists, Bytes, nested references): checking, host data, keys, the value envelope, show |
-| `lisse/extension.js` | `lisse/extension.py` | decisions, Context, Provider (the SDK), EffectContext, live handles (Cell, Watch, Reader, Writer, END, RetainedLog, StreamHandle, Promise), Bytes, Registry |
+| `lisse/extension.js` | `lisse/extension.py` | decisions, Context, Provider (the SDK), LisseProvider, EffectContext, live handles (Cell, Watch, Reader, Writer, END, RetainedLog, StreamHandle, Promise), Bytes, Registry |
 | `lisse/hosting.js` | `lisse/hosting.py` | the standard operations, `std_env`, the `Hosting` class Runtime extends (register, create_context, prefer, canonicalization and locations, decisions and audit, execute, execute_async, tasks) |
 | `lisse/composition.js` | `lisse/composition.py` | the handle table, nested invocations from providers (`EffectContext.invoke`, ...), authority modes and grants (`grant`, `revoke`), the `resource` and `handle` standard operations (mixed into `Hosting`) |
 | `lisse/runtime.js` | `lisse/runtime.py` | Runtime |
@@ -91,7 +91,10 @@ one, so anything that waits (sleep, cells, retained logs, joins, copies) gives o
 after every wait. Python's `inspect.isawaitable` is `is_thenable`. A promise a synchronous caller refuses (a
 policy's, a canonicalizer's, a pure native's) always gets a rejection handler: none may end the process. The
 embedder cancels `execute_async` with an `AbortSignal` (`{signal}`, the fourth argument); `poll` is never called
-while an execution waits (docs/PORTABILITY.md).
+while an execution waits (docs/PORTABILITY.md). Long pure work in an asynchronous execution pauses every `slice` seconds (`new
+Runtime(host, {slice})`, default 0.01, `null` off) and awaits a macrotask (`setImmediate`, else a `MessageChannel`
+message), so timers, I/O and other executions progress (spec/embedding.md §5.1). `time.now()` reads `new Runtime(host,
+{clock})` (seconds since 1970, default `Date.now() / 1000`, as Python's `clock=time.time`; spec/text.md §7).
 
 **Faults.** `class Fault extends Error` with `code` and `message` (and the same subclasses/marks as Python:
 `Mismatch`, `lisse_own`). Only Faults leave the evaluator; a JS exception inside it is `internal`, like Python.

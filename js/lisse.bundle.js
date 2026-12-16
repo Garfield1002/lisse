@@ -177,6 +177,20 @@
   Extension.KIND = Extension.prototype.KIND = "extension";
   Extension.DESCRIBE = Extension.prototype.DESCRIBE = "Extension";
 
+  class Pure {
+    /* pure(value) in a context not known yet: what `traverse` and `sequence` give for an empty list when no
+       dictionary is passed (spec/dictionaries.md §2). Every dictionary operation of the library, a do block's binding
+       and the executor resolve it with the dictionary they work in (`d.pure(value)`), so it stands for that
+       dictionary's pure wherever it meets one; a user's dictionary called directly receives it as it is. */
+    constructor(value) { this.value = value; }
+
+    equal_parts(other) { return other instanceof Pure ? [[this.value, other.value]] : false; }
+
+    toString() { return "<pure>"; }
+  }
+  Pure.KIND = Pure.prototype.KIND = "pure";
+  Pure.DESCRIBE = Pure.prototype.DESCRIBE = "Pure";
+
   // An identifier no enclosing binder binds, in a prepared AST (core.js exports it; Python's core.Global, a str
   // subclass). Defined here so dumps can write it as its name, as Python's json does for the str subclass.
   class Global {
@@ -544,7 +558,7 @@
 
   L.values = {
     RUNNING, poll_now, SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
-    Native, Partial, FUNCTIONS, is_function, Extension, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
+    Native, Partial, FUNCTIONS, is_function, Extension, Pure, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
     NO_EQUALITY, SHARED, equal, dumps, DuplicateKey, loads, _Lit,
     // JS helpers (no Python counterpart): code-point strings and ordering
     cp_compare, cp_len, cp_array, cp_slice, has_lone_surrogate, sorted_keys, is_plain_object, json_str, type_name,
@@ -1051,7 +1065,7 @@
     "strict"]);
   const CONSTANTS = new Map([["true", true], ["false", false], ["null", null]]);
   const BINARY = new Map([["||", 3], ["&&", 4], ["==", 5], ["!=", 5], ["<", 6], ["<=", 6], [">", 6], [">=", 6],
-    ["??", 7], ["+", 8], ["-", 8], ["*", 9], ["/", 9], ["%", 9]]);
+    ["|", 7], ["??", 8], ["+", 9], ["-", 9], ["*", 10], ["/", 10], ["%", 10]]);
   const LIB = new Map([["+", "add"], ["-", "sub"], ["*", "mul"], ["/", "div"], ["%", "mod"], ["==", "eq"],
     ["!=", "neq"], ["<", "lt"], ["<=", "lte"], [">", "gt"], [">=", "gte"]]);
   const BLOCKED = new Map([["lambda", "`_` inside `x => ...`: name the outer value instead of `_`"],
@@ -1788,7 +1802,7 @@
     }
 
     binary(minp) {
-      let left = this.unary();
+      let left = this.unary(), union = null;      // union: the Union(...) node `A | B` built here, extended by `| C`
       while (true) {
         const t = this.tok;
         if (t.kind === "name" && t.value === "is" && minp <= 5) {
@@ -1805,7 +1819,12 @@
           return left;
         this.i += 1;
         let right = this.nested(p => this.binary(p), BINARY.get(t.value) + (t.value !== "??" ? 1 : 0));   // ?? is right-associative
-        if (t.value === "&&" || t.value === "||") {
+        if (t.value === "|") {                    // A | B | C is Union(A, B, C), as in a type
+          if (left === union)
+            union.push(right);
+          else
+            left = union = [this.lib("Union"), left, right];
+        } else if (t.value === "&&" || t.value === "||") {
           right = ["if", right, true, false];
           left = t.value === "&&" ? ["if", left, right, false] : ["if", left, true, right];
         } else {
@@ -2247,6 +2266,10 @@
  *
  * A prepared AST (core.js): free identifiers are Global instances, local ones strings, records and let groups Maps,
  * a parameter a string or a Map {name, type?, default?}, quoted data Lisse values.
+ *
+ * A run may be sliced (call_sliced, resume): every POLL_EVERY steps, once the clock passes the run's deadline, the
+ * machine stops and gives a Paused (its whole state), which resume continues later: cooperative scheduling for the
+ * asynchronous executor (spec/embedding.md §5). Only the outermost run of a call_sliced pauses.
  */
 (function () {
   "use strict";
@@ -2255,6 +2278,27 @@
   const { Global } = L.core;
 
   const POLL_EVERY = 1024;
+  const now = typeof performance === "object" && performance !== null && typeof performance.now === "function"
+    ? () => performance.now() / 1000 : () => Date.now() / 1000;      // seconds, monotonic where the platform has it
+
+  /* A sliced run stopped at its deadline: the loop's registers and stack, continued by Machine.resume. */
+  class Paused {
+    constructor(regs, stack) {
+      this.regs = regs;
+      this.stack = stack;
+    }
+
+    /* Abandon the run: close its suspended generators, innermost first (their cleanups run now). */
+    close() {
+      const stack = this.stack || [];
+      this.stack = null;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i] instanceof GenF) {
+          try { stack[i].gen.return(); } catch (e) { /* abandoned regardless */ }
+        }
+      }
+    }
+  }
 
   class Env {
     /* A scope frame. vars: a Map. top: the frame where Global identifiers are looked up (see machine.py). */
@@ -2391,28 +2435,61 @@
       }
     }
 
-    _run(mode, e, env, fn, argpack) {
+    /* call, stopping once now() (seconds) passes `deadline` (checked every POLL_EVERY steps): gives the result, or a
+       Paused to pass to resume. */
+    call_sliced(f, args, deadline) {
+      try {
+        return this._run(APPLY, null, null, f, [Array.from(args), null], null, null, deadline);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw internal(ex);
+      }
+    }
+
+    /* Continue a Paused run until it ends (its result) or passes the new deadline (a Paused again). */
+    resume(paused, deadline) {
+      const stack = paused.stack;
+      paused.stack = null;
+      if (stack === null || stack === undefined) throw new Fault("internal", "this paused run was already resumed");
+      const [mode, e, env, fn, args, named, val] = paused.regs;
+      try {
+        return this._run(mode, e, env, fn, [args, named], stack, val, deadline);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw internal(ex);
+      }
+    }
+
+    _run(mode, e, env, fn, argpack, stack = null, val = null, deadline = null) {
       const prev = RUNNING.poll;
       RUNNING.poll = this.poll;
       try {
-        return this._loop(mode, e, env, fn, argpack);
+        return this._loop(mode, e, env, fn, argpack, stack, val, deadline);
       } finally {
         RUNNING.poll = prev;
       }
     }
 
-    _loop(mode, e, env, fn, argpack) {
-      const stack = [];
-      let val = null;
+    _loop(mode, e, env, fn, argpack, stack0 = null, val = null, deadline = null) {
+      const stack = stack0 === null ? [] : stack0;
       let [args, named] = argpack ? argpack : [null, null];
       let steps = this.steps;
-      const poll = this.poll;
+      const poll = this.poll === undefined ? null : this.poll;
+      // the next check point (a multiple of POLL_EVERY), or never: one comparison per step
+      let check = poll !== null || deadline !== null ? steps - steps % POLL_EVERY + POLL_EVERY : -1;
       let r;
       for (;;) {
         try {
           for (;;) {
             steps++;
-            if (poll !== null && poll !== undefined && steps % POLL_EVERY === 0) poll();
+            if (steps === check) {
+              check += POLL_EVERY;
+              if (poll !== null) poll();
+              if (deadline !== null && now() >= deadline) {
+                this.steps = steps;
+                return new Paused([mode, e, env, fn, args, named, val], stack);
+              }
+            }
             if (mode === EVAL) {
               if (e instanceof Global) {
                 val = lookup(env.top, e.name);
@@ -2721,7 +2798,7 @@
   }
 
   L.machine = {
-    POLL_EVERY, Env, UNINIT, lookup, Call, Eval, TailCall, TailEval, AppF, RecF, IfF, LetF, LetrecF, MatchF, GenF,
+    POLL_EVERY, Paused, now, Env, UNINIT, lookup, Call, Eval, TailCall, TailEval, AppF, RecF, IfF, LetF, LetrecF, MatchF, GenF,
     EVAL, RET, APPLY, make_closure, fn_name, native_args, Machine, _data_equal,
   };
 })();
@@ -3129,7 +3206,7 @@
   // with one record, not one argument per field: one parameter, required when a field still is (0 or 1 arguments).
   function _call_params(value, params_of) {
     const base = value instanceof L.values.Partial ? value.fn : value;
-    if (base !== null && typeof base === "object" && typeof base.field_types === "function") {
+    if (base !== null && typeof base === "object" && (typeof base.field_types === "function" || base.open_record)) {
       return [["input", params_of(value).some(p => p[1])]];
     }
     return params_of(value);
@@ -3441,6 +3518,8 @@
       return value;
     }
     if (c === "Extension") {
+      if (k === "pure")            // a Pure checked as an Extension is one: its context is decided by the type
+        return yield* _check_body(new L.values.Extension(["pure", value.value]), t, ctx, path);
       if (k !== "extension") throw mismatch(ctx.label, t, value, path);
       if (a[0].ctor === "Any") return value;
       // a higher-order contract, like Fn: the result is checked when the plan runs
@@ -3489,8 +3568,12 @@
     /* Ref<I>: a resource reference whose type is I or, by the host's declared metadata, implements I (the frozen
        set of such resource types, taken from the host's domain when the type was made). */
     if (kind(v) !== "ref") return false;
-    const [iface, accepted] = t.args;
-    return iface === null || v.type === iface || in_set(accepted, v.type);
+    const [iface, accepted, amb] = t.args;
+    if (iface === null || v.type === iface || in_set(accepted, v.type)) return true;
+    if (amb && amb.has(v.type))     // a short name two providers declare, one of them accepted here (spec/extension.md §5.1)
+      throw new Fault("ambiguous", `the resource type ${quote(v.type)} is ambiguous: several providers declare it ` +
+        `(name one of ${amb.get(v.type)}; Ref<${iface}> expected)`);
+    return false;
   }
 
   function* conforms_gen(value, type_) {
@@ -3631,7 +3714,7 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, describe, is_num, is_int, norm, equal,
+  const { Fault, Tagged, NONE, NOPAY, ABSENT, Closure, Native, Partial, Extension, Pure, describe, is_num, is_int, norm, equal,
     numstr, quote, SAFE, cp_compare } = L.values;
   const { Call, Eval, TailCall, Env, fn_name, make_closure } = L.machine;
   const { prepare, free_vars } = L.core;
@@ -3906,9 +3989,11 @@
     if (!values.size) return fn;
     const [base, bound] = fn instanceof Partial ? [fn.fn, new Map(fn.bound)] : [fn, new Map()];
     const open_names = new Set(params_of(fn).map(([n]) => n));
+    // a composite operation with no declared input takes any record (spec/extension.md §4.2): any field binds
+    const any_field = !!(base && base.open_record) && base.input === null;
     for (const k of values.keys()) {
       if (bound.has(k)) throw new Fault("rebind", `${quote(k)} is already bound`);
-      if (!open_names.has(k)) {
+      if (!open_names.has(k) && !any_field) {
         const have = params_of(fn).map(([n]) => n).join(", ") || "none";
         throw new Fault("arg", `${fn_name(fn)} has no parameter ${quote(k)} (parameters: ${have})`);
       }
@@ -3936,6 +4021,10 @@
       }
     } else if (method(base, "field_types") !== null) {     // a host command: its parameters are its input record's fields
       const types = base.field_types();
+      for (const k of sorted_strs(values.keys()))
+        bound.set(k, yield new Call(T.CHECK, [bound.get(k), types.get(k), `${base.name}: ${k}`]));
+    } else if (base && base.open_record && base.input !== null) {     // a composite with a declared input
+      const types = base.input.args[0];
       for (const k of sorted_strs(values.keys()))
         bound.set(k, yield new Call(T.CHECK, [bound.get(k), types.get(k), `${base.name}: ${k}`]));
     } else if (base instanceof T.Contracted) {
@@ -4029,6 +4118,13 @@
     return c;
   }
 
+  function resolve(v, ctx, what) {
+    /* v as a computation of the standard dictionary ctx: a Pure becomes ctx's pure, anything else is checked. */
+    if (v instanceof Pure) return DICTS.get(ctx).get("pure").impl(v.value);
+    need(v, ctx, what);
+    return v;
+  }
+
   function dict_name(d) {
     return DICT_NAMES.has(d) ? DICT_NAMES.get(d) : "this dictionary";
   }
@@ -4041,23 +4137,23 @@
     }
 
     function* map_(m, f) {
-      need(m, name, `${name}.map`);
+      m = resolve(m, name, `${name}.map`);
       if (m.tag !== s) return m;
       const r = yield new Call(f, [m.value]);
       return new Tagged(s, r);
     }
 
     function* flat_map(m, f) {
-      need(m, name, `${name}.flat_map`);
+      m = resolve(m, name, `${name}.flat_map`);
       if (m.tag !== s) return m;
-      const r = yield new Call(f, [m.value]);
-      need(r, name, `${name}.flat_map's function result`);
+      let r = yield new Call(f, [m.value]);
+      r = resolve(r, name, `${name}.flat_map's function result`);
       return r;
     }
 
     function product(a, b) {
-      need(a, name, `${name}.product`);
-      need(b, name, `${name}.product`);
+      a = resolve(a, name, `${name}.product`);
+      b = resolve(b, name, `${name}.product`);
       if (a.tag !== s) return a;
       if (b.tag !== s) return b;
       return new Tagged(s, [a.value, b.value]);
@@ -4071,7 +4167,7 @@
     }
 
     function has(value) {
-      return context_name(value) === name;
+      return context_name(value) === name || value instanceof Pure;
     }
     return { pure, map: map_, flat_map, product, apply, has };
   }
@@ -4082,26 +4178,26 @@
     }
 
     function* map_(m, f) {
-      need(m, "List", "List.map");
+      m = resolve(m, "List", "List.map");
       const out = [];
       for (const x of m) out.push(yield new Call(f, [x]));
       return out;
     }
 
     function* flat_map(m, f) {
-      need(m, "List", "List.flat_map");
+      m = resolve(m, "List", "List.flat_map");
       const out = [];
       for (const x of m) {
-        const r = yield new Call(f, [x]);
-        need(r, "List", "List.flat_map's function result");
+        let r = yield new Call(f, [x]);
+        r = resolve(r, "List", "List.flat_map's function result");
         for (const y of r) out.push(y);
       }
       return out;
     }
 
     function* product(a, b) {
-      need(a, "List", "List.product");
-      need(b, "List", "List.product");
+      a = resolve(a, "List", "List.product");
+      b = resolve(b, "List", "List.product");
       const out = [];
       for (const x of a) {
         for (const y of b) {
@@ -4113,15 +4209,15 @@
     }
 
     function* apply(mf, mx) {
-      need(mf, "List", "List.apply");
-      need(mx, "List", "List.apply");
+      mf = resolve(mf, "List", "List.apply");
+      mx = resolve(mx, "List", "List.apply");
       const out = [];
       for (const f of mf) for (const x of mx) out.push(yield new Call(f, [x]));
       return out;
     }
 
     function has(value) {
-      return Array.isArray(value);
+      return Array.isArray(value) || value instanceof Pure;
     }
     return { pure, map: map_, flat_map, product, apply, has };
   }
@@ -4158,42 +4254,41 @@
     }
 
     function map_(m, f) {
-      need(m, "Extension", "Extension.map");
+      m = resolve(m, "Extension", "Extension.map");
       return new Extension(["map", m, _fn("Extension.map", f)]);
     }
 
     function flat_map(m, f) {
-      need(m, "Extension", "Extension.flat_map");
+      m = resolve(m, "Extension", "Extension.flat_map");
       return new Extension(["bind", m, _fn("Extension.flat_map", f)]);
     }
 
     function product(a, b) {
-      need(a, "Extension", "Extension.product");
-      need(b, "Extension", "Extension.product");
+      a = resolve(a, "Extension", "Extension.product");
+      b = resolve(b, "Extension", "Extension.product");
       return new Extension(["all", [a, b]]);
     }
 
     function sequence(ms) {
       if (!Array.isArray(ms)) throw new Fault("type", `Extension.sequence: expected a list of plans, got ${describe(ms)}`);
-      for (const m of ms) need(m, "Extension", "Extension.sequence");
-      return new Extension(["all", ms.slice()]);
+      return new Extension(["all", ms.map(m => resolve(m, "Extension", "Extension.sequence"))]);
     }
 
     function has(value) {
-      return value instanceof Extension;
+      return value instanceof Extension || value instanceof Pure;
     }
 
     /* m, run under the current context intersected with policy (a Request -> Decision function): it can only remove
        authority (spec/extension.md §3). */
     function restrict(policy, m) {
-      need(m, "Extension", "Extension.restrict");
+      m = resolve(m, "Extension", "Extension.restrict");
       return new Extension(["restrict", _fn("Extension.restrict", policy), m]);
     }
 
     /* m, run in an elevated scope if the host approves it when execution reaches it: ask becomes allowed, deny
        stays denied; the scope ends with m. */
     function sudo(m) {
-      need(m, "Extension", "Extension.sudo");
+      m = resolve(m, "Extension", "Extension.sudo");
       return new Extension(["sudo", m]);
     }
     return { pure, map: map_, flat_map, product, sequence, has, restrict, sudo };
@@ -4260,12 +4355,16 @@
 
   native("context_for", "value")(function b_context_for(value) {
     /* The dictionary of a computation (the first one bound in a do block fixes the block's context). */
+    if (value instanceof Pure)
+      throw new Fault("context", "do: the first computation bound has no context yet (traverse or sequence of an empty " +
+        "list): name the block's, do Extension { ... }, or pass it, traverse(xs, f, Extension)");
     return context_dict(value, "do: a statement");
   });
 
   native("in_context", "ctx value")(function* b_in_context(ctx, value) {
     /* value, checked to be a computation of ctx when ctx can tell (a final `<- e` in a do block). */
     const d = dict_of(ctx, "do");
+    if (value instanceof Pure) return new TailCall(_op(d, "pure", "do"), [value.value]);
     const has = rec_get(d, "has");
     if (has === null) return value;
     const ok = yield new Call(has, [value]);
@@ -4285,11 +4384,33 @@
     return new TailCall(_op(d, "pure", "pure"), [value]);
   });
 
+  function* _resolved(d, vs, what) {
+    /* vs with each Pure made d's pure (a generator: a user's pure is Lisse code). */
+    const out = [];
+    for (const v of vs) out.push(v instanceof Pure ? yield new Call(_op(d, "pure", what), [v.value]) : v);
+    return out;
+  }
+
+  function _context(vs, ctx, what) {
+    /* The dictionary of a generic operation: ctx when given, else that of the first argument with a context (a Pure
+       has none); null when every argument is a Pure. */
+    if (!(ctx === NOPAY || ctx === null)) return dict_of(ctx, what);
+    for (const v of vs) if (!(v instanceof Pure)) return context_dict(v, what);
+    return null;
+  }
+
   function _generic(op, nfn) {
-    return function impl(m, f, ctx) {
+    return function* impl(m, f, ctx) {
       if (nfn !== null) _fn(op, f);
-      const d = ctx === NOPAY || ctx === null ? context_dict(m, op) : dict_of(ctx, op);
-      return new TailCall(_op(d, op, op), [m, f]);
+      const d = _context(nfn ? [m] : [m, f], ctx, op);
+      if (d === null) {         // by the laws, in every context: map(pure x, f) = pure(f(x)), flat_map(pure x, f) = f(x),
+        if (op === "map")       // product(pure x, pure y) = pure([x, y])
+          return new Pure(yield new Call(f, [m.value]));
+        if (op === "flat_map") return new TailCall(f, [m.value]);
+        return new Pure([m.value, f.value]);
+      }
+      const args = yield* _resolved(d, [m, f], op);
+      return new TailCall(_op(d, op, op), args);
     };
   }
 
@@ -4297,9 +4418,11 @@
   native("flat_map", "m f ?ctx")(_generic("flat_map", 1));
   native("product", "a b ?ctx")(_generic("product", null));
 
-  native("apply", "mf mx ?ctx")(function b_apply(mf, mx, ctx) {
-    const d = ctx === NOPAY || ctx === null ? context_dict(mf, "apply") : dict_of(ctx, "apply");
-    return new TailCall(_op(d, "apply", "apply"), [mf, mx]);
+  native("apply", "mf mx ?ctx")(function* b_apply(mf, mx, ctx) {
+    const d = _context([mf, mx], ctx, "apply");
+    if (d === null) return new Pure(yield new Call(mf.value, [mx.value]));       // apply(pure f, pure x) = pure(f(x))
+    const args = yield* _resolved(d, [mf, mx], "apply");
+    return new TailCall(_op(d, "apply", "apply"), args);
   });
 
   function _pair(what, v) {
@@ -4347,14 +4470,12 @@
 
   native("sequence", "ms ?ctx")(function* b_sequence(ms, ctx) {
     if (!Array.isArray(ms)) throw new Fault("type", `sequence: expected a list of computations, got ${describe(ms)}`);
-    const given = !(ctx === NOPAY || ctx === null);
-    let own = given ? _own(dict_of(ctx, "sequence"), "sequence") : null;
+    const d = _context(ms, ctx, "sequence");
+    if (d === null) return new Pure(ms.map(m => m.value));    // no element tells the context (none, or only Pure ones)
+    if (ms.some(m => m instanceof Pure)) ms = yield* _resolved(d, ms, "sequence");
+    let own = !(ctx === NOPAY || ctx === null) ? _own(d, "sequence") : null;
     if (own !== null) return new TailCall(own, [ms]);
-    if (!ms.length) {
-      if (!given) throw new Fault("context", "can't tell the context of an empty list: pass one, e.g. sequence(xs, Option)");
-      return new TailCall(_op(dict_of(ctx, "sequence"), "pure", "sequence"), [[]]);
-    }
-    const d = given ? dict_of(ctx, "sequence") : context_dict(ms[0], "sequence");
+    if (!ms.length) return new TailCall(_op(d, "pure", "sequence"), [[]]);
     const name = DICT_NAMES.has(d) ? DICT_NAMES.get(d) : null;
     if (SUCCESS.has(name) || name === "List") {
       for (const m of ms) need(m, name, "sequence");
@@ -4391,8 +4512,6 @@
   native("traverse", "xs f ?ctx")(function* b_traverse(xs, f, ctx) {
     _fn("traverse", f);
     if (!Array.isArray(xs)) throw new Fault("type", `traverse: expected a list, got ${describe(xs)}`);
-    if (!xs.length && (ctx === NOPAY || ctx === null))
-      throw new Fault("context", "can't tell the context of an empty list: pass one, e.g. traverse(xs, f, Option)");
     const ms = [];
     for (const x of xs) ms.push(yield new Call(f, [x]));
     return new TailCall(LIB.get("sequence"), ctx !== NOPAY ? [ms, ctx] : [ms]);
@@ -4514,8 +4633,21 @@
   });
 
   native("unique", "xs")(function b_unique(xs) {
-    const out = [];
-    for (const x of _list("unique", xs)) if (!out.some(y => equal(x, y))) out.push(x);
+    // strings, numbers and booleans are found by hashing: linear for the usual lists of keys; other values are
+    // compared (equal) with the other non-scalar values kept so far. NaN equals nothing: never hashed
+    const out = [], scalars = new Set(), others = [];
+    for (const x of _list("unique", xs)) {
+      const t = typeof x;
+      if (x === null || t === "string" || t === "boolean" || (t === "number" && x === x)) {
+        const k = x === null ? "n" : t[0] + (t === "number" && Object.is(x, -0) ? "0" : String(x));
+        if (scalars.has(k)) continue;
+        scalars.add(k);
+      } else {
+        if (others.some(y => equal(x, y))) continue;
+        others.push(x);
+      }
+      out.push(x);
+    }
     return out;
   });
 
@@ -4727,6 +4859,11 @@
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, types.get(name)));
       returns = new T.Type("Extension", [base.output]);
+    } else if (base && base.open_record) {          // a composite: its declared input's fields
+      const types = base.input !== null ? base.input.args[0] : new Map();
+      for (const [name, req] of params_of(base))
+        if (!bound.has(name)) params.push(param(name, req, types.get(name)));
+      returns = new T.Type("Extension", [base.output !== null ? base.output : T.ANY]);
     } else {
       for (const [name, req] of params_of(base))
         if (!bound.has(name)) params.push(param(name, req, T.ANY));
@@ -4759,8 +4896,8 @@
 (function () {
   "use strict";
   const L = globalThis.Lisse || (globalThis.Lisse = {});
-  const { Fault, Tagged, NOPAY, NONE, Extension, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
-  const { Call, TailCall, POLL_EVERY } = L.machine;
+  const { Fault, Tagged, NOPAY, NONE, Extension, Pure, Native, describe, norm, quote, well_formed, equal, cp_compare } = L.values;
+  const { Call, TailCall, Paused, now, POLL_EVERY } = L.machine;
   const S = L.stdlib;
   const T = L.types;
 
@@ -4858,13 +4995,75 @@
 
   const INVOKE = new Native("invoke", [["command", true], ["args", true], ["named", true]], _invoke_gen, true);
 
+  /* A provider's composite operation (spec/extension.md §4.2) as a value: a Lisse function `fn` (framed: what it
+     gives runs as the composite's invocation) called the way an operation is, with one record. Fields bound by `@`
+     (an interface's `of`, by interfaces.resolve) merge into the record it is given, as a command's do, so a
+     composite implementing an interface receives `{of, ...args}` exactly as a native operation would. Called with
+     one argument and nothing bound, it gets that argument as it is; with none, `{}`. `input` (a record type, or
+     null) is checked against the record; `output` (or null) against the result of the Extension it returns. */
+  class Composite {
+    constructor(name, fn, input_ = null, output = null) {
+      this.name = name;
+      this.fn = fn;
+      this.input = input_;
+      this.output = output;
+    }
+
+    apply(machine, args, named) {
+      return new TailCall(COMPOSITE_CALL, [this, Array.from(args), named || new Map()]);
+    }
+
+    params_of() {
+      if (this.input === null || this.input.ctor !== "Record") return [];
+      const [fields, opt] = this.input.args;
+      return rec_keys(fields).map(k => [k, !opt.has(k)]);
+    }
+
+    toString() { return "<composite " + this.name + ">"; }
+  }
+  Composite.prototype.KIND = "function";
+  Composite.prototype.open_record = true;      // `@` binds any field name (its input is a record, maybe undeclared)
+
+  function* _composite_gen(c, args, named) {
+    if (args.length > 1) throw new Fault("arity", `${c.name} takes one record (${args.length} arguments given)`);
+    named = named_map(named);
+    let arg;
+    if (named.size) {
+      const rec = args.length ? args[0] : new Map();
+      if (!(rec instanceof Map)) throw new Fault("type", `${c.name} takes a record, got ${describe(rec)}`);
+      for (const k of rec.keys()) {
+        if (named.has(k)) throw new Fault("rebind", `${quote(k)} is already bound`);
+      }
+      const merged = new Map(named);
+      for (const [k, v] of rec) merged.set(k, v);
+      arg = new Map(Array.from(merged.keys()).sort(cp_compare).map(k => [k, merged.get(k)]));
+    } else {
+      arg = args.length ? args[0] : new Map();
+    }
+    if (c.input !== null) arg = yield new Call(T.CHECK, [arg, c.input, `${c.name}: input`]);
+    if (c.output === null) return new TailCall(c.fn, [arg]);
+    const plan = as_plan(yield new Call(c.fn, [arg]));
+    if (!(plan instanceof Extension))
+      throw new Fault("type", `${c.name}: a composite gives an Extension, got ${describe(plan)}`);
+    return new Extension(["check", c.output, plan, `${c.name}: output`]);
+  }
+
+  const COMPOSITE_CALL = new Native("composite", [["composite", true], ["args", true], ["named", true]],
+    _composite_gen, true);
+
   // ---------------------------------------------------------------------------------------------------- inspection
 
   /* {known: [{cmd, args}...], dynamic}: the invocations visible without running anything, in execution order;
      dynamic is true when a continuation may add more (a flat_map: what it does depends on a result). */
+  /* v, or the Extension it stands for when it is a Pure (a pure value whose context is decided where it runs). */
+  function as_plan(v) {
+    return v instanceof Pure ? new Extension(["pure", v.value]) : v;
+  }
+
   const SEALED = new Set(["std.frame", "extension.as_provider"]);  // invocations effects reports without their arguments
 
   function* b_effects(plan) {
+    plan = as_plan(plan);
     if (!(plan instanceof Extension)) throw new Fault("type", `effects: expected an Extension, got ${describe(plan)}`);
     const known = [];
     let dynamic = false;
@@ -4926,6 +5125,41 @@
 
   /* What the executor asks its driver when it reaches sudo(m): may m run elevated? The driver sends back true or
      false (anything else is false). */
+  const SLICE = 0.01;      // seconds of pure work an asynchronous execution does before it lets other work run
+
+  /* The time slice of one asynchronous driver (spec/embedding.md §5): pure work stops at the first check after
+     `deadline` (now(), seconds); the driver calls reset() whenever it has let the event loop run. */
+  class Turn {
+    constructor(slice) {
+      this.slice = slice;
+      this.reset();
+    }
+
+    reset() { this.deadline = now() + this.slice; }
+
+    spent() { return now() >= this.deadline; }
+  }
+
+  /* What the executor yields when its turn's slice is spent: the driver sends back null once other work ran. */
+  const PAUSE = Object.freeze({ toString() { return "PAUSE"; } });
+
+  /* machine.call(f, args), pausing (yield PAUSE) whenever the turn's slice is spent. */
+  function* _call(machine, f, args, turn) {
+    if (turn === null) return machine.call(f, args);
+    let r = machine.call_sliced(f, args, turn.deadline);
+    while (r instanceof Paused) {
+      let ok = false;
+      try {
+        yield PAUSE;
+        ok = true;
+      } finally {
+        if (!ok) r.close();         // closed (cancelled) or a fault thrown in while paused: the run is abandoned
+      }
+      r = machine.resume(r, turn.deadline);
+    }
+    return r;
+  }
+
   class Approval {
     constructor(plan, state) {
       this.plan = plan;
@@ -4975,8 +5209,9 @@
      read and checked against the command's output type) or throws its fault in. Returns the plan's result. A
      failure stops the plan at once (no rollback, no later effect) unless an `attempt` node encloses it. Every
      elevation scope opened here ends when its sudo node is left, however it is left (a result, a fault, the driver
-     closing this generator with return()). */
-  function* steps(machine, plan, state = null) {
+     closing this generator with return()). Given a turn, it also yields PAUSE when the turn's slice is spent. */
+  function* steps(machine, plan, state = null, turn = null) {
+    plan = as_plan(plan);
     if (!(plan instanceof Extension)) throw new Fault("type", `execute: expected an Extension, got ${describe(plan)}`);
     const stack = [];   // frames: ["map", f] ["bind", f] ["attempt", state] ["check", T, label] ["all", plans, i, acc]
     //                             ["ctx", saved_state, scope|null]
@@ -4988,7 +5223,10 @@
         try {
           while (true) {
             machine.steps += 1;        // plan steps and continuation steps share the machine's poll counter
-            if (poll !== null && poll !== undefined && machine.steps % POLL_EVERY === 0) poll();
+            if ((poll !== null && poll !== undefined || turn !== null) && machine.steps % POLL_EVERY === 0) {
+              if (poll !== null && poll !== undefined) poll();
+              if (turn !== null && turn.spent()) yield PAUSE;
+            }
             if (running) {
               const node = p.node;
               const h = node[0];
@@ -5035,9 +5273,9 @@
             const fr = stack.pop();
             const h = fr[0];
             if (h === "map") {
-              val = machine.call(fr[1], [val]);
+              val = yield* _call(machine, fr[1], [val], turn);
             } else if (h === "bind") {
-              const q = machine.call(fr[1], [val]);
+              const q = as_plan(yield* _call(machine, fr[1], [val], turn));
               if (!(q instanceof Extension)) throw new Fault("context", `an Extension continuation gave ${describe(q)}, not an Extension`);
               p = q;
               running = true;
@@ -5057,7 +5295,7 @@
               cur = fr[1];
               if (fr[2] !== null) fr[2].end();
             } else {
-              val = machine.call(T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"]);
+              val = yield* _call(machine, T.CHECK, [val, fr[1], fr[2] + " (when the plan ran)"], turn);
             }
           }
         } catch (fault) {
@@ -5434,7 +5672,7 @@
 
   function _legacy(j, key) { return is_rec(j) && rec_size(j) === 1 && rec_has(j, key); }
 
-  L.plans = { Command, INVOKE, _invoke_gen, b_effects, Invocation, Approval, State, Scope, steps, HOST_DEPTH, ENCODED, to_host, _parts,
+  L.plans = { Command, Composite, INVOKE, _invoke_gen, b_effects, Invocation, Approval, State, Scope, as_plan, steps, SLICE, Turn, PAUSE, HOST_DEPTH, ENCODED, to_host, _parts,
     from_host, _Reader, any_encoded, _ambiguous, _ref_from, _same, _key, _legacy, H };
 })();
 // ---- js/lisse/encoding.js
@@ -6483,6 +6721,18 @@
     invoke(call) {
       const entry = this.commands.get(call.name);
       if (entry === undefined) throw new Fault("no_command", `no command ${quote(call.name)}`);
+      this.check(call);
+      try {
+        return entry[1](call);
+      } catch (ex) {
+        if (ex instanceof Fault) throw ex;
+        throw new Fault("failed", `${call.name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
+      }
+    }
+
+    /* Authorize one invocation (a command's, or a standard operation the host judges: time.now): nothing if
+       `authorize` allows it, else the fault denied (internal if authorize fails or gives something else). */
+    check(call) {
       let ok;
       try {
         ok = this.authorize(call);
@@ -6495,12 +6745,6 @@
           throw _own(new Fault("internal", `authorize must give true or false, got ${js_type(ok)}`));
         }
         throw new Fault("denied", `${call.name} is not allowed here`);
-      }
-      try {
-        return entry[1](call);
-      } catch (ex) {
-        if (ex instanceof Fault) throw ex;
-        throw new Fault("failed", `${call.name} failed: ${_exname(ex)}: ${_exmsg(ex)}`);
       }
     }
   }
@@ -6582,14 +6826,26 @@
   const REF = new Native("ref", [["type", true], ["ref", true]], _ref, false);
 
   /* Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`: Map type -> Set). */
-  function ref_ctor(domain) {
+  /* Ref (any reference) or Ref(I) (a reference whose type is I or implements I, by `domain`). names (a runtime's
+     resource type names, spec/extension.md §5.1): I, when it spells a resource type, is read as its canonical name
+     (an ambiguous short name is the fault `ambiguous`), and the accepted types are accepted under every spelling. */
+  function ref_ctor(domain, names = null) {
     function build(args) {
       if (!args.length || args[0] === T.ANY || (args[0] instanceof T.Type && args[0].ctor === "Any"))
         return new T.Type("Ref", [null, new Set()]);
       if (typeof args[0] !== "string" || !args[0]) throw new Fault("type", `Ref takes an interface name, got ${describe(args[0])}`);
-      const accepted = new Set();
-      for (const [k, ifaces] of domain) if (ifaces.has(args[0])) accepted.add(k);
-      return new T.Type("Ref", [args[0], accepted]);
+      const i = names === null ? args[0] : (names.resolve(args[0]) || args[0]);
+      const kinds = [];
+      for (const [k, ifaces] of domain) if (ifaces.has(i)) kinds.push(k);
+      if (names === null) return new T.Type("Ref", [i, new Set(kinds)]);
+      // the ambiguous short names of the accepted types: a reference spelled so is the fault `ambiguous`
+      const amb = new Map();
+      for (const k of kinds) {
+        const s = names.short_of(k);
+        if (s !== null) amb.set(s, names.ambiguous.get(s).join(", "));
+      }
+      const accepted = new Set(kinds.flatMap(k => names.spellings(k)));
+      return new T.Type("Ref", amb.size ? [i, accepted, amb] : [i, accepted]);
     }
     return new T.TypeCtor("Ref", 0, 1, build, ["interface"]);
   }
@@ -7117,7 +7373,9 @@
 
   /* One policy's decision on a request (a Lisse record), failing closed: a fault, an exception, or an answer that
      isn't a Decision is deny. Fatal faults (cancelled, ...) still stop the execution. */
-  function evaluate_policy(machine, policy, request) {
+  // failed: what a failing policy (a fault, or an answer that isn't a decision) gives: deny, or for a caller that must
+  // tell a failure from a refusal (ux.availability) "failed"
+  function evaluate_policy(machine, policy, request, failed = "deny") {
     let out;
     try {
       if (typeof policy === "function") {                     // the administrator's JavaScript policy
@@ -7127,9 +7385,10 @@
       } else out = machine.call(policy, [request]);
     } catch (f) {
       if (f instanceof Fault && f.fatal) throw f;
-      return "deny";
+      return failed;
     }
-    return decision_name(out);
+    const d = decision_name(out);
+    return d === "deny" && !(out instanceof Tagged && out.tag === "deny" && out.value === NOPAY) ? failed : d;
   }
 
   // ------------------------------------------------------------------------------------------------ live handles
@@ -7450,8 +7709,10 @@
       this.pures = new Map();            // local name -> {input, output, handler, doc}
       this.resource_types = new Map();   // name -> {canonicalize, interfaces}
       this.implementations = [];         // [resource_type, interface_id, Map {op: local name}]
-      this.composites = new Map();       // name -> a Lisse function's source text (or its canonical AST)
+      this.composites = new Map();       // name -> a Lisse function's source text (or its AST, or a function), or a
+                                         // declaration {source, input, output, readonly, action, doc}: composite
       this.conversions = [];             // {to: type, source: interface id or type}
+      this.implementations_any = [];     // [source interface, interface id, Map {op: local name}]: implements_any
     }
 
     /* An operation whose calls build Extensions; handler(ctx, args) runs only when an execution reaches the
@@ -7519,8 +7780,101 @@
       this.implementations.push([resource_type, iface, ops]);
     }
 
+    /* Register an implementation of interface for every resource type whose domain includes the interface `source`
+       (declared by its provider or implemented explicitly), whoever provides it (spec/extension.md §4.1): an
+       explicit implementation of interface for a type takes precedence over this one. */
+    implements_any(source, iface, operations) {
+      for (const [x, what] of [[source, "the source interface"], [iface, "an interface"]])
+        if (typeof x !== "string" || !x) throw new TypeError(`${what} is named by its stable id (a non-empty string)`);
+      const ops = new Map();
+      for (const k of rec_keys(operations)) ops.set(k, rec_get(operations, k));
+      this.implementations_any.push([source, iface, ops]);
+    }
+
+    /* A composite operation (spec/extension.md §4.2): a Lisse function of one record, `source` (text, its AST or a
+       function), run in the runtime's environment with this provider's `extension.as_provider`. input/output
+       (types, optional) are checked as an effect's are (output: the result of the Extension it returns). readonly:
+       true declares that it changes nothing. action: what a restriction sees (default "<provider id>/<name>"). */
+    composite(name, source, { input = null, output = null, readonly = false, action = null, doc = "" } = {}) {
+      this._new(name);
+      this.composites.set(name, { source, input, output, readonly: !!readonly, action, doc });
+    }
+
     _new(n) {
-      if (this.effects.has(n) || this.pures.has(n)) throw new Error(`${this.id}: ${JSON.stringify(n)} is already declared`);
+      if (this.effects.has(n) || this.pures.has(n) || (this.composites && this.composites.has(n)))
+        throw new Error(`${this.id}: ${JSON.stringify(n)} is already declared`);
+    }
+  }
+
+  /* A composite's declaration {source, input, output, readonly, action, doc}, from its source alone (text, AST or
+     function) or a declaration (provider.composite's form: a plain object or Map with `source`). */
+  function composite_decl(p, name, c) {
+    const FIELDS = ["source", "input", "output", "readonly", "action", "doc", "name"];
+    let d;
+    const isdecl = (c instanceof Map && c.has("source")) ||
+      (c !== null && typeof c === "object" && !Array.isArray(c) && !(c instanceof Map) &&
+       Object.prototype.hasOwnProperty.call(c, "source"));
+    if (isdecl) {
+      const get = k => { const v = c instanceof Map ? c.get(k) : c[k]; return v === undefined ? null : v; };
+      const keys = c instanceof Map ? Array.from(c.keys()) : Object.keys(c);
+      const unknown = keys.filter(k => !FIELDS.includes(k));
+      if (unknown.length) throw new Error(`${p.id}: composite ${JSON.stringify(name)}: unknown fields ${unknown.sort().join(", ")}`);
+      d = { source: get("source"), input: get("input"), output: get("output"), readonly: get("readonly") === true,
+        action: get("action"), doc: get("doc") || "" };
+    } else {
+      d = { source: c, input: null, output: null, readonly: false, action: null, doc: "" };
+    }
+    if (d.action !== null && !(typeof d.action === "string" && d.action))
+      throw new Error(`${p.id}: composite ${JSON.stringify(name)}: action is a non-empty string`);
+    if (typeof d.doc !== "string") throw new Error(`${p.id}: composite ${JSON.stringify(name)}: doc is a string`);
+    if (d.action === null) d.action = `${p.id}/${name}`;
+    return d;
+  }
+
+  /* A provider written in Lisse (spec/extension.md §4.3): its operations are composites, the functions a Lisse module
+     exports. module: a module name the runtime's loader resolves; or source: a module's text (`let f = ...; ...`),
+     evaluated once per composite (each has its own lexical extension.as_provider). exports: names, or {name:
+     {input?, output?, readonly?, action?, doc?}}; every operation named by implements/implements_any is offered too.
+     readonly: names declared read-only. implements: [[type, interface, {method: name}]]; implements_any: [[source
+     interface, interface, {method: name}]].
+
+       const p = new Lisse.LisseProvider("org.example.search", { namespace: "search", module: "indexing",
+         implements: [["File", "std.search:Searchable", { search: "search" }]] });
+  */
+  class LisseProvider extends Provider {
+    constructor(id, { namespace = null, source = null, module = null, exports = [], implements: impls = [],
+      implements_any = [], readonly = [], version = "0" } = {}) {
+      super(id, { namespace, version });
+      if ((source === null) === (module === null))
+        throw new TypeError("LisseProvider: give exactly one of source (a module's text) and module (its name)");
+      if (module !== null && !(typeof module === "string" && module)) throw new TypeError("LisseProvider: module is a module name");
+      if (source !== null && typeof source !== "string") throw new TypeError("LisseProvider: source is a module's text");
+      const decls = new Map();
+      if (Array.isArray(exports)) for (const n of exports) decls.set(n, {});
+      else for (const k of rec_keys(exports)) decls.set(k, rec_get(exports, k));
+      for (const [r, i, ops] of impls) {
+        this.implements(r, i, ops);
+        for (const n of this.implementations[this.implementations.length - 1][2].values())
+          if (!decls.has(n)) decls.set(n, {});
+      }
+      for (const [src, i, ops] of implements_any) {
+        this.implements_any(src, i, ops);
+        for (const n of this.implementations_any[this.implementations_any.length - 1][2].values())
+          if (!decls.has(n)) decls.set(n, {});
+      }
+      const ro = typeof readonly === "string" ? [readonly] : Array.from(readonly);
+      for (const n of ro)
+        if (!decls.has(n)) throw new Error(`LisseProvider: ${JSON.stringify(n)} is declared read-only but not offered`);
+      const body = source !== null ? L.parser.parse_module(source) : null;
+      for (const n of Array.from(decls.keys()).sort()) {
+        if (typeof n !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n))
+          throw new Error(`LisseProvider: ${JSON.stringify(n)} is not an exported name`);
+        const d = decls.get(n) || {};
+        const opt = {};
+        for (const k of rec_keys(d)) opt[k] = rec_get(d, k);
+        if (ro.includes(n)) opt.readonly = true;
+        this.composite(n, module !== null ? `${module}.${n}` : ["get", body, ["quote", n]], opt);
+      }
     }
   }
 
@@ -7585,7 +7939,13 @@
 
     discover(iface, args = null) { return this._rt._nested_discover(this, iface, _args(args)); }
 
-    convert(ref, to) { return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]])); }
+    convert(ref, to) {
+      if (typeof to === "string") {     // its own short name names its own type (spec/extension.md §5.1)
+        const own = this._rt.names.local.get(this._op.provider);
+        if (own && own.has(to)) to = own.get(to);
+      }
+      return this._rt._nested_std(this, "resource.convert", new Map([["ref", ref], ["to", to]]));
+    }
 
     /* The next item of a host stream (a StreamHandle or a stream dictionary), or END. */
     read(stream) { return this._rt._nested_stream(this, "read", stream); }
@@ -7629,6 +7989,7 @@
       this.done = false;
       this.is_async = false;
       this.imported = [];       // live handles of other executions imported here (handle.import)
+      this.used = new Set();    // the providers whose operations it invoked (unregister refuses them meanwhile)
       this.rt = null;
     }
 
@@ -7649,6 +8010,16 @@
     constructor() {
       this.impls = new Map();
       this.prefer = new Map();
+      this.names = null;          // the runtime's resource type names (TypeNames): preferences under any spelling
+    }
+
+    /* The administrator's choice for (key, canonical type rtype), however `prefer` spelled the type. */
+    preferred(key, rtype) {
+      for (const s of this.names !== null ? this.names.spellings(rtype) : [rtype]) {
+        const k = JSON.stringify([key, s]);
+        if (this.prefer.has(k)) return this.prefer.get(k);
+      }
+      return undefined;
     }
 
     add(iface, rtype, provider, ops) {
@@ -7661,7 +8032,7 @@
       const k = JSON.stringify([iface, rtype]);
       let cands = this.impls.get(k) || [];
       if (cands.length > 1) {
-        const want = this.prefer.get(k);
+        const want = this.preferred(iface, rtype);
         cands = cands.filter(c => c[0] === want);
         if (cands.length !== 1)
           throw new Fault("ambiguous", `several implementations of ${iface} for ${rtype} and no preference ` +
@@ -7687,7 +8058,7 @@
 
   L.extension = { ALLOW, ASK, DENY, RANK, NAMES, decision_name, intersect, Context, _check_policy, evaluate_policy,
     Handle, Bytes, is_raw, Promise: TaskPromise, TaskPromise, Cell, Watch, Reader, Writer, END, RetainedLog,
-    _RetainedReader, StreamHandle, Operation, Auth, Provider, EffectContext, Execution, Registry, is_rec, _then };
+    _RetainedReader, StreamHandle, Operation, Auth, Provider, LisseProvider, composite_decl, EffectContext, Execution, Registry, is_rec, _then };
 })();
 // ---- js/lisse/intrinsics.js
 /* Intrinsics (spec/composition.md §7.2): optional, typed, pure functions this executor provides, in the standard
@@ -7771,7 +8142,8 @@
   function _digest_bytes(algorithm, data) { return _hex(_update(_new(algorithm), data)); }
 
   // ----------------------------------------------------------------------------------------- regular expressions
-  // The dialect: see lisse/intrinsics.py (the same parser, compiler and machine, line for line).
+  // The dialect: see lisse/intrinsics.py (the same parser, compiler and machine, line for line), with its extended
+  // dialect (named groups, flags i m s, \b \B \A \z) for the standard namespace `regex` (textlib.js).
 
   const MAX_REPEAT = 1000;
   const MAX_PROGRAM = 50000;
@@ -7820,13 +8192,116 @@
 
   const cp = c => c.codePointAt(0);
 
+  function _cp_len(s) {
+    let n = 0;
+    for (const _ of s) n += 1;
+    return n;
+  }
+
+  let _FOLD = null;
+
+  function _fold_table() {
+    /* [[code point, members of its case class]], sorted: see lisse/intrinsics.py _fold_table. */
+    if (_FOLD === null) {
+      const classes = new Map();
+      for (let c = 0; c < 0x20000; c++) {
+        if (c >= 0xD800 && c <= 0xDFFF) continue;
+        const ch = String.fromCodePoint(c);
+        let u = ch.toUpperCase();
+        if (_cp_len(u) !== 1) u = ch;
+        let low = u.toLowerCase();
+        if (_cp_len(low) !== 1) low = u;
+        const k = low.codePointAt(0);
+        if (!classes.has(k)) classes.set(k, []);
+        classes.get(k).push(c);
+      }
+      const table = [];
+      for (const members of classes.values())
+        if (members.length > 1) for (const m of members) table.push([m, members]);
+      table.sort((x, y) => x[0] - y[0]);
+      _FOLD = table;
+    }
+    return _FOLD;
+  }
+
+  function _fold(ranges) {
+    /* ranges (normal: sorted, disjoint) closed under case folding. */
+    const out = ranges.slice(), n = ranges.length;
+    let j = 0;
+    for (const [c, members] of _fold_table()) {
+      while (j < n && ranges[j][1] < c) j += 1;
+      if (j === n) break;
+      if (ranges[j][0] <= c) for (const m of members) out.push([m, m]);
+    }
+    return _normal(out);
+  }
+
+  const _ASSERTIONS = ["bol", "eol", "bol_m", "eol_m", "wordb", "nwordb"];
+  const _FLAGS = "ims";
+
+  function _is_word(c) { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 95 || (c >= 97 && c <= 122); }
+
   class _Parser {
-    constructor(src) {
+    constructor(src, extended = false) {
       this.s = Array.from(src);
       this.i = 0;
       this.n = this.s.length;
       this.groups = 0;
+      this.ext = extended;
+      this.names = new Map();
+      this.flags = new Set();
+      if (extended) this.leading_flags();
     }
+
+    leading_flags() {
+      /* (?ims) at the very start: the flags for the whole pattern. */
+      if (!(this.s[0] === "(" && this.s[1] === "?")) return;
+      let j = 2;
+      while (j < this.n && _FLAGS.includes(this.s[j])) j += 1;
+      if (j > 2 && j < this.n && this.s[j] === ")") {
+        this.flags = this.read_flags(this.s.slice(2, j), 0);
+        this.i = j + 1;
+      }
+    }
+
+    read_flags(text, at) {
+      const out = new Set();
+      for (const f of text) {
+        if (!_FLAGS.includes(f)) throw new RegexError("unknown flag", at);
+        if (out.has(f)) throw new RegexError("repeated flag", at);
+        out.add(f);
+      }
+      return out;
+    }
+
+    group_head(at) {
+      /* After "(?" in the extended dialect: ["name", name] or ["flags", flags]. */
+      const s = this.s;
+      if ((s[this.i] === "P" && s[this.i + 1] === "<") || s[this.i] === "<") {
+        this.i += s[this.i] === "P" ? 2 : 1;
+        const j = this.i;
+        while (this.i < this.n && (s[this.i] === "_" || _ascii_alnum(s[this.i]))) this.i += 1;
+        const name = s.slice(j, this.i).join("");
+        if (!name || (name[0] >= "0" && name[0] <= "9") || this.peek() !== ">")
+          throw new RegexError("bad group name", at);
+        if (this.names.has(name)) throw new RegexError("repeated group name", at);
+        this.i += 1;
+        return ["name", name];
+      }
+      const j = this.i;
+      while (this.i < this.n && s[this.i] !== ":" && s[this.i] !== ")") this.i += 1;
+      if (this.peek() !== ":") throw new RegexError("unknown group syntax", at);
+      const text = s.slice(j, this.i), dash = text.indexOf("-");
+      const on = this.read_flags(dash < 0 ? text : text.slice(0, dash), at);
+      const off = this.read_flags(dash < 0 ? [] : text.slice(dash + 1), at);
+      for (const f of on) if (off.has(f)) throw new RegexError("repeated flag", at);
+      this.i += 1;
+      const flags = new Set([...this.flags, ...on]);
+      for (const f of off) flags.delete(f);
+      return ["flags", flags];
+    }
+
+    fold(ranges) { return this.flags.has("i") ? _fold(ranges) : ranges; }
 
     peek() { return this.i < this.n ? this.s[this.i] : null; }
 
@@ -7851,14 +8326,24 @@
         if (depth >= MAX_NEST) throw new RegexError("groups nested too deeply", at);
         this.i += 1;
         let idx = null;
+        const outer = this.flags;
         if (this.peek() === "?") {
-          if (this.s[this.i + 1] !== ":") throw new RegexError("unknown group syntax", at);
-          this.i += 2;
+          if (this.ext) {
+            this.i += 1;
+            const [kind, v] = this.group_head(at);
+            if (kind === "name") {
+              this.groups += 1;
+              idx = this.groups;
+              this.names.set(v, idx);
+            } else this.flags = v;
+          } else if (this.s[this.i + 1] !== ":") throw new RegexError("unknown group syntax", at);
+          else this.i += 2;
         } else {
           this.groups += 1;
           idx = this.groups;
         }
         const inner = this.alt(depth + 1);
+        this.flags = outer;
         if (this.peek() !== ")") throw new RegexError("missing )", at);
         this.i += 1;
         return ["group", idx, inner];
@@ -7866,15 +8351,20 @@
       if ("*+?{".includes(c)) throw new RegexError("nothing to repeat", at);
       if (c === "[") return this.cls();
       this.i += 1;
-      if (c === ".") return ["set", [[10, 10]], true];
-      if (c === "^") return ["bol"];
-      if (c === "$") return ["eol"];
+      if (c === ".") return ["set", this.flags.has("s") ? [] : [[10, 10]], true];
+      if (c === "^") return [this.flags.has("m") ? "bol_m" : "bol"];
+      if (c === "$") return [this.flags.has("m") ? "eol_m" : "eol"];
       if (c === "\\") {
+        const e = this.s[this.i];
+        if (this.ext && e !== undefined && "bBAz".includes(e)) {
+          this.i += 1;
+          return [{ b: "wordb", B: "nwordb", A: "bol", z: "eol" }[e]];
+        }
         this.i -= 1;
         const [kind, v] = this.escape();
-        return kind === "set" ? ["set", v, false] : ["set", [[v, v]], false];
+        return kind === "set" ? ["set", this.fold(v), false] : ["set", this.fold([[v, v]]), false];
       }
-      return ["set", [[cp(c), cp(c)]], false];
+      return ["set", this.fold([[cp(c), cp(c)]]), false];
     }
 
     escape() {
@@ -7902,7 +8392,7 @@
     quant(atom) {
       const c = this.peek(), at = this.i;
       if (c === null || !"*+?{".includes(c)) return atom;
-      if (atom[0] === "bol" || atom[0] === "eol") throw new RegexError("nothing to repeat", at);
+      if (_ASSERTIONS.includes(atom[0])) throw new RegexError("nothing to repeat", at);
       this.i += 1;
       let lo, hi;
       if (c === "*") [lo, hi] = [0, null];
@@ -7962,7 +8452,7 @@
           for (const r of lo[1]) ranges.push(r);
         }
       }
-      return ["set", _normal(ranges), neg];
+      return ["set", this.fold(_normal(ranges)), neg];
     }
 
     item() {
@@ -7990,7 +8480,7 @@
     node(x) {
       const k = x[0], prog = this.prog;
       if (k === "set") this.emit(["set", x[1], x[2]]);
-      else if (k === "bol" || k === "eol") this.emit([k]);
+      else if (_ASSERTIONS.includes(k)) this.emit([k]);
       else if (k === "cat") for (const y of x[1]) this.node(y);
       else if (k === "alt") {
         const jumps = [], last = x[1].length - 1;
@@ -8039,10 +8529,13 @@
   }
 
   class Regex {
-    constructor(src) {
-      const p = new _Parser(src);
-      const tree = p.alt(0);
+    constructor(src, extended = false, whole = false) {
+      /* extended: the dialect of the namespace `regex`; whole: a match must span the whole text. */
+      const p = new _Parser(src, extended);
+      let tree = p.alt(0);
       if (p.i < p.n) throw new RegexError("unbalanced )", p.i);
+      if (whole) tree = ["cat", [["bol"], ["group", null, tree], ["eol"]]];
+      this.names = p.names;
       const c = new _Compiler(2 * (p.groups + 1));
       c.emit(["save", 0]);
       c.node(tree);
@@ -8057,10 +8550,12 @@
       this.anchored = first !== null && first[0] === "bol";    // only a match at 0: no later start
     }
 
-    search(text, start) {
+    search(text, start, sticky = false, avoid_empty = false) {
       /* text: an array of code points. The leftmost-first match at or after start: its slots, or null (see
-         lisse/intrinsics.py Regex.search). */
+         lisse/intrinsics.py Regex.search). sticky: only a match starting at start; avoid_empty: no empty match at
+         start. */
       const prog = this.prog, encl = this.encl, n = text.length;
+      const anchored = this.anchored || sticky;
       const init = new Array(this.slots).fill(-1);
       let work = 0;
 
@@ -8092,6 +8587,13 @@
             if (pos === 0) stack.push([pc + 1, caps]);
           } else if (op === "eol") {
             if (pos === n) stack.push([pc + 1, caps]);
+          } else if (op === "bol_m") {
+            if (pos === 0 || text[pos - 1] === 10) stack.push([pc + 1, caps]);
+          } else if (op === "eol_m") {
+            if (pos === n || text[pos] === 10) stack.push([pc + 1, caps]);
+          } else if (op === "wordb" || op === "nwordb") {
+            const at = (pos > 0 && _is_word(text[pos - 1])) !== (pos < n && _is_word(text[pos]));
+            if (at === (op === "wordb")) stack.push([pc + 1, caps]);
           } else lst.push([pc, caps]);
         }
       }
@@ -8106,6 +8608,7 @@
         for (const [pc, caps] of clist) {
           const ins = prog[pc];
           if (ins[0] === "match") {
+            if (avoid_empty && caps[1] === start) continue;
             matched = caps;
             break;
           }
@@ -8122,8 +8625,8 @@
         }
         if (pos >= n) break;
         pos += 1;
-        if (matched === null && !this.anchored) add(nlist, seen, 0, init, pos);
-        if (!nlist.length && (matched !== null || this.anchored)) break;
+        if (matched === null && !anchored) add(nlist, seen, 0, init, pos);
+        if (!nlist.length && (matched !== null || anchored)) break;
         clist = nlist;
       }
       return matched;
@@ -8133,13 +8636,14 @@
   let _CACHE = new Map();
   const CACHE_MAX = 256;
 
-  function compile_regex(src) {
+  function compile_regex(src, extended = false, whole = false) {
     /* -> a Regex, or throws RegexError. */
-    let r = _CACHE.get(src);
+    const key = (extended ? (whole ? "w" : "x") : "-") + src;
+    let r = _CACHE.get(key);
     if (r === undefined) {
-      r = new Regex(src);
+      r = new Regex(src, extended, whole);
       if (_CACHE.size >= CACHE_MAX) _CACHE = new Map();
-      _CACHE.set(src, r);
+      _CACHE.set(key, r);
     }
     return r;
   }
@@ -8357,8 +8861,814 @@
     ["signature", new Native("intrinsic.signature", [["name", true]], _i_signature, false)],
   ]));
 
-  L.intrinsics = { Digest, ALGORITHMS, RegexError, Regex, compile_regex, CATALOGUE, INTRINSICS, SIGNATURES,
+  L.intrinsics = { Digest, ALGORITHMS, RegexError, Regex, compile_regex, _fold_table, CATALOGUE, INTRINSICS, SIGNATURES,
     _glob, _split_lines, crc32, has_crypto: () => crypto !== null };
+})();
+// ---- js/lisse/textlib.js
+/* Text, regular expressions, number and JSON parsing, civil time (spec/text.md): the standard namespaces `text`,
+ * `regex` and `time`, and parse_num, parse_int, parse_json. Mirrors lisse/textlib.py function for function. Positions
+ * and lengths are code points (JS strings are UTF-16: a text is read as an array of code points where it matters).
+ * Unicode data (normalization, case mappings, categories) is the engine's: the same as Python's up to the Unicode
+ * versions of the two (docs/PORTABILITY.md).
+ */
+(function () {
+  "use strict";
+  const L = globalThis.Lisse || (globalThis.Lisse = {});
+  const { Fault, Tagged, NONE, NOPAY, Native, describe, is_num, is_int, norm, quote, SAFE, poll_now, cp_compare } = L.values;
+  const { Call } = L.machine;
+  const { LIB, native, _str, _list, _nat } = L.stdlib;
+  const { compile_regex, RegexError } = L.intrinsics;
+
+  const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+
+  function _namespace(ns) {
+    /* A registrar of natives in the namespace record LIB[ns] (named "ns.name"). */
+    if (!LIB.has(ns)) LIB.set(ns, new Map());
+    const record = LIB.get(ns);
+    return (name, params = "") => fn => {
+      const spec = params.split(/\s+/).filter(p => p).map(p => [p.replace(/^\?/, ""), !p.startsWith("?")]);
+      record.set(name, new Native(`${ns}.${name}`, spec, fn, fn instanceof GeneratorFunction));
+      // keep the record's keys sorted, as a Lisse record's are
+      const sorted = [...record.keys()].sort(cp_compare);
+      const copy = new Map(record);
+      record.clear();
+      for (const k of sorted) record.set(k, copy.get(k));
+      return fn;
+    };
+  }
+
+  function _int(what, v) {
+    if (!is_int(v)) throw new Fault("type", `${what}: expected an Int, got ${describe(v)}`);
+    return v;
+  }
+
+  function _pos(what, v) {
+    if (_int(what, v) < 0) throw new Fault("arg", `${what}: a position is not negative, got ${v}`);
+    return v;
+  }
+
+  const cp = c => c.codePointAt(0);
+  const rec = obj => {
+    const m = new Map();
+    for (const k of Object.keys(obj).sort(cp_compare)) m.set(k, obj[k]);
+    return m;
+  };
+
+  // One text read as code points, kept for the next call: parsers call regex.match_at on the same text many times.
+  let _last_text = null, _last_chars = null, _last_cps = null;
+  function _read(text) {
+    if (text !== _last_text) {
+      _last_chars = Array.from(text);
+      _last_cps = _last_chars.map(cp);
+      _last_text = text;
+    }
+    return [_last_chars, _last_cps];
+  }
+
+  // ---------------------------------------------------------------------------------------------------- regex
+
+  const regex = _namespace("regex");
+
+  function _rx(what, pattern, whole = false) {
+    _str(what, pattern);
+    try {
+      return compile_regex(pattern, true, whole);
+    } catch (e) {
+      if (e instanceof RegexError) throw new Fault("arg", `${what}: ${e.text}`);
+      throw e;
+    }
+  }
+
+  function _match(r, chars, caps) {
+    const groups = [];
+    for (let g = 1; g <= r.groups; g++) {
+      const a = caps[2 * g], b = caps[2 * g + 1];
+      groups.push(a >= 0 && b >= 0 ? new Tagged("some", chars.slice(a, b).join("")) : NONE);
+    }
+    const named = new Map();
+    for (const name of [...r.names.keys()].sort(cp_compare)) named.set(name, groups[r.names.get(name) - 1]);
+    return rec({ start: caps[0], end: caps[1], text: chars.slice(caps[0], caps[1]).join(""), groups, named });
+  }
+
+  function _all(r, cps) {
+    /* Every non-overlapping match (see lisse/textlib.py _all). */
+    const out = [], n = cps.length;
+    let pos = 0, avoid = false;
+    while (pos <= n) {
+      const caps = r.search(cps, pos, false, avoid);
+      if (caps === null) break;
+      out.push(caps);
+      avoid = caps[0] === caps[1];
+      pos = caps[1];
+    }
+    return out;
+  }
+
+  regex("valid", "pattern")(function r_valid(pattern) {
+    try {
+      compile_regex(_str("regex.valid", pattern), true);
+    } catch (e) {
+      if (e instanceof RegexError) return new Tagged("err", e.text);
+      throw e;
+    }
+    return new Tagged("ok", null);
+  });
+
+  regex("test", "pattern text")(function r_test(pattern, text) {
+    const r = _rx("regex.test", pattern);
+    return r.search(_read(_str("regex.test", text))[1], 0) !== null;
+  });
+
+  regex("search", "pattern text ?start")(function r_search(pattern, text, start) {
+    const r = _rx("regex.search", pattern);
+    const [chars, cps] = _read(_str("regex.search", text));
+    start = start === NOPAY ? 0 : _pos("regex.search", start);
+    if (start > cps.length) return NONE;
+    const caps = r.search(cps, start);
+    return caps === null ? NONE : new Tagged("some", _match(r, chars, caps));
+  });
+
+  regex("match", "pattern text")(function r_match(pattern, text) {
+    const r = _rx("regex.match", pattern, true);
+    const [chars, cps] = _read(_str("regex.match", text));
+    const caps = r.search(cps, 0);
+    return caps === null ? NONE : new Tagged("some", _match(r, chars, caps));
+  });
+
+  regex("match_at", "pattern text pos")(function r_match_at(pattern, text, pos) {
+    const r = _rx("regex.match_at", pattern);
+    const [chars, cps] = _read(_str("regex.match_at", text));
+    if (_pos("regex.match_at", pos) > cps.length) return NONE;
+    const caps = r.search(cps, pos, true);
+    return caps === null ? NONE : new Tagged("some", _match(r, chars, caps));
+  });
+
+  regex("find_all", "pattern text")(function r_find_all(pattern, text) {
+    const r = _rx("regex.find_all", pattern);
+    const [chars, cps] = _read(_str("regex.find_all", text));
+    return _all(r, cps).map(caps => _match(r, chars, caps));
+  });
+
+  function _template(r, t) {
+    /* A replacement text -> [string | group number] (see lisse/textlib.py _template). */
+    const s = Array.from(t), n = s.length, out = [];
+    let i = 0, lit = "";
+    while (i < n) {
+      const c = s[i];
+      if (c !== "$") {
+        lit += c;
+        i += 1;
+        continue;
+      }
+      const nxt = i + 1 < n ? s[i + 1] : "";
+      if (nxt === "$") {
+        lit += "$";
+        i += 2;
+        continue;
+      }
+      let ref;
+      if (nxt >= "0" && nxt <= "9" && nxt.length === 1) {
+        ref = nxt;
+        i += 2;
+      } else if (nxt === "{") {
+        const j = s.indexOf("}", i + 2);
+        if (j < 0) throw new Fault("arg", "regex.replace: an unclosed ${ in the replacement");
+        ref = s.slice(i + 2, j).join("");
+        i = j + 1;
+      } else throw new Fault("arg", "regex.replace: a $ in the replacement is $$, $n, ${n} or ${name}");
+      let g;
+      if (/^[0-9]+$/.test(ref)) {
+        g = Number(ref);
+        if (g > r.groups) throw new Fault("arg", `regex.replace: no group ${g}`);
+      } else if (r.names.has(ref)) g = r.names.get(ref);
+      else throw new Fault("arg", `regex.replace: no group named ${quote(ref)}`);
+      if (lit) {
+        out.push(lit);
+        lit = "";
+      }
+      out.push(g);
+    }
+    if (lit) out.push(lit);
+    return out;
+  }
+
+  regex("replace", "pattern text with")(function* r_replace(pattern, text, with_) {
+    const r = _rx("regex.replace", pattern);
+    _str("regex.replace", text);
+    const fn = typeof with_ !== "string";
+    const tpl = fn ? null : _template(r, with_);
+    const [chars0, cps] = _read(text);
+    const chars = chars0;         // the calls below may read other texts: keep this one's
+    const out = [];
+    let last = 0;
+    for (const caps of _all(r, cps)) {
+      out.push(chars.slice(last, caps[0]).join(""));
+      if (fn) {
+        const s = yield new Call(with_, [_match(r, chars, caps)]);
+        if (typeof s !== "string") throw new Fault("type", `regex.replace: the function must give a Str, got ${describe(s)}`);
+        out.push(s);
+      } else {
+        for (const part of tpl) {
+          if (typeof part === "string") out.push(part);
+          else {
+            const a = caps[2 * part], b = caps[2 * part + 1];
+            if (a >= 0 && b >= 0) out.push(chars.slice(a, b).join(""));
+          }
+        }
+      }
+      last = caps[1];
+    }
+    out.push(chars.slice(last).join(""));
+    return out.join("");
+  });
+
+  regex("split", "pattern text")(function r_split(pattern, text) {
+    const r = _rx("regex.split", pattern);
+    const [chars, cps] = _read(_str("regex.split", text));
+    const out = [];
+    let last = 0;
+    for (const caps of _all(r, cps)) {
+      out.push(chars.slice(last, caps[0]).join(""));
+      last = caps[1];
+    }
+    out.push(chars.slice(last).join(""));
+    return out;
+  });
+
+  const _META = "\\.^$|?*+()[]{}-";
+  regex("escape", "text")(function r_escape(text) {
+    let out = "";
+    for (const c of _str("regex.escape", text)) out += _META.includes(c) ? "\\" + c : c;
+    return out;
+  });
+
+  // ----------------------------------------------------------------------------------------------------- text
+
+  const text_ns = _namespace("text");
+  const FORMS = ["NFC", "NFD", "NFKC", "NFKD"];
+
+  text_ns("normalize", "s form")(function t_normalize(s, form) {
+    _str("text.normalize", s);
+    if (!FORMS.includes(form))
+      throw new Fault("arg", `text.normalize: the form is NFC, NFD, NFKC or NFKD, got ${quote(String(form))}`);
+    return s.normalize(form);
+  });
+
+  const MN = /\p{Mn}/u;
+  function _fold_text(s) {
+    let a = "";
+    for (const c of s.normalize("NFKD")) a += c.toUpperCase().toLowerCase();
+    let b = "";
+    for (const c of a.normalize("NFKD")) if (!MN.test(c)) b += c;
+    return b.normalize("NFC");
+  }
+
+  text_ns("fold", "s")(s => _fold_text(_str("text.fold", s)));
+
+  const UPPER = /^[\p{Lu}\p{Lt}]$/u, LOWER = /^\p{Ll}$/u, OTHER = /^[\p{Lm}\p{Lo}]$/u, NUM = /^\p{N}$/u,
+    MARK = /^\p{M}$/u;
+  function _class(c) {
+    if (UPPER.test(c)) return "U";
+    if (LOWER.test(c)) return "L";
+    if (OTHER.test(c)) return "O";
+    if (NUM.test(c)) return "D";
+    if (MARK.test(c)) return "M";
+    return "X";
+  }
+
+  text_ns("words", "s")(function t_words(s) {
+    /* See lisse/textlib.py t_words. */
+    const out = [];
+    let word = [], kinds = [];
+    for (const c of _str("text.words", s)) {
+      const k = _class(c);
+      if (k === "X" || (k === "M" && !word.length)) {
+        if (word.length) out.push(word.join(""));
+        word = [];
+        kinds = [];
+        continue;
+      }
+      if (k === "M") {
+        word.push(c);
+        continue;
+      }
+      const prev = kinds.length ? kinds[kinds.length - 1] : null;
+      let split = false;
+      if (prev !== null) {
+        if ((k === "D") !== (prev === "D")) split = true;
+        else if (k === "U" && prev === "L") split = true;
+        else if (k === "L" && prev === "U" && kinds.length > 1 && kinds[kinds.length - 2] === "U") {
+          let i = word.length - 1;
+          while (_class(word[i]) === "M") i -= 1;
+          out.push(word.slice(0, i).join(""));
+          word = word.slice(i);
+          kinds = ["U"];
+        }
+      }
+      if (split) {
+        out.push(word.join(""));
+        word = [];
+        kinds = [];
+      }
+      word.push(c);
+      kinds.push(k);
+    }
+    if (word.length) out.push(word.join(""));
+    return out;
+  });
+
+  text_ns("slice", "s start ?end")(function t_slice(s, start, end) {
+    const chars = Array.from(_str("text.slice", s));
+    _int("text.slice", start);
+    return (end === NOPAY ? chars.slice(start) : chars.slice(start, _int("text.slice", end))).join("");
+  });
+
+  function _u16(s, i) {
+    /* The UTF-16 offset of code point index i (i <= the code point length). */
+    let j = 0;
+    for (let k = 0; k < i; k++) j += s.codePointAt(j) > 0xFFFF ? 2 : 1;
+    return j;
+  }
+  function _cpi(s, j) {
+    /* The code point index of UTF-16 offset j. */
+    let n = 0;
+    for (let k = 0; k < j; k++) {
+      const c = s.charCodeAt(k);
+      if (!(c >= 0xDC00 && c <= 0xDFFF)) n += 1;
+    }
+    return n;
+  }
+  function _cp_len(s) {
+    let n = 0;
+    for (const _ of s) n += 1;
+    return n;
+  }
+
+  text_ns("index_of", "s part ?from")(function t_index_of(s, part, from) {
+    _str("text.index_of", s), _str("text.index_of", part);
+    from = from === NOPAY ? 0 : _pos("text.index_of", from);
+    if (from > _cp_len(s)) return NONE;
+    const j = s.indexOf(part, _u16(s, from));
+    return j < 0 ? NONE : new Tagged("some", _cpi(s, j));
+  });
+
+  text_ns("last_index_of", "s part")(function t_last_index_of(s, part) {
+    _str("text.last_index_of", s), _str("text.last_index_of", part);
+    const j = s.lastIndexOf(part);
+    return j < 0 ? NONE : new Tagged("some", _cpi(s, j));
+  });
+
+  text_ns("codes", "s")(s => Array.from(_str("text.codes", s), cp));
+
+  text_ns("from_codes", "codes")(function t_from_codes(codes) {
+    let out = "";
+    for (const c of _list("text.from_codes", codes)) {
+      if (!is_int(c) || c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+        throw new Fault("arg", `text.from_codes: not a Unicode scalar value: ${is_int(c) ? c : describe(c)}`);
+      out += String.fromCodePoint(c);
+    }
+    return out;
+  });
+
+  const MAX_TEXT = 1 << 24;
+
+  function _fill(what, fill) {
+    if (fill === NOPAY) return " ";
+    if (_cp_len(_str(what, fill)) !== 1) throw new Fault("arg", `${what}: the fill is one code point`);
+    return fill;
+  }
+
+  function _width(what, width) {
+    if (_int(what, width) > MAX_TEXT) throw new Fault("arg", `${what}: the text would be longer than ${MAX_TEXT}`);
+    return width;
+  }
+
+  text_ns("pad_start", "s width ?fill")(function t_pad_start(s, width, fill) {
+    _str("text.pad_start", s);
+    width = _width("text.pad_start", width);
+    fill = _fill("text.pad_start", fill);
+    return fill.repeat(Math.max(0, width - _cp_len(s))) + s;
+  });
+
+  text_ns("pad_end", "s width ?fill")(function t_pad_end(s, width, fill) {
+    _str("text.pad_end", s);
+    width = _width("text.pad_end", width);
+    fill = _fill("text.pad_end", fill);
+    return s + fill.repeat(Math.max(0, width - _cp_len(s)));
+  });
+
+  text_ns("repeat", "s n")(function t_repeat(s, n) {
+    _str("text.repeat", s);
+    _nat("text.repeat", n);
+    if (_cp_len(s) * n > MAX_TEXT) throw new Fault("arg", `text.repeat: the text would be longer than ${MAX_TEXT}`);
+    return s.repeat(n);
+  });
+
+  // -------------------------------------------------------------------------------------------- number parsing
+
+  const NUM_SYNTAX = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+  native("parse_num", "s")(function b_parse_num(s) {
+    if (!NUM_SYNTAX.test(_str("parse_num", s))) return NONE;
+    const v = Number(s);
+    return Number.isFinite(v) ? new Tagged("some", norm(v)) : NONE;
+  });
+
+  const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+  native("parse_int", "s ?radix")(function b_parse_int(s, radix) {
+    _str("parse_int", s);
+    radix = radix === NOPAY ? 10 : _int("parse_int", radix);
+    if (radix < 2 || radix > 36) throw new Fault("arg", `parse_int: the radix is 2 to 36, got ${radix}`);
+    let i = 0, neg = false;
+    if (s[0] === "+" || s[0] === "-") {
+      neg = s[0] === "-";
+      i = 1;
+    }
+    if (i === s.length) return NONE;
+    let v = 0;
+    for (; i < s.length; i++) {
+      const c = s[i];
+      const d = c.charCodeAt(0) < 128 ? DIGITS.indexOf(c.toLowerCase()) : -1;
+      if (d < 0 || d >= radix) return NONE;
+      if (v > (SAFE - d) / radix) return NONE;
+      v = v * radix + d;
+    }
+    return new Tagged("some", neg && v ? -v : v);
+  });
+
+  // ---------------------------------------------------------------------------------------------- JSON parsing
+
+  const MAX_JSON_DEPTH = 256;
+
+  class _JsonError extends Error {}
+
+  class _Json {
+    /* A strict JSON reader: see lisse/textlib.py _Json. Positions in messages are code points. */
+    constructor(s) {
+      this.s = Array.from(s);
+      this.i = 0;
+      this.n = this.s.length;
+      this.steps = 0;
+    }
+
+    fail(what) { throw new _JsonError(`${what} at ${this.i}`); }
+
+    ws() {
+      while (this.i < this.n && " \t\n\r".includes(this.s[this.i])) this.i += 1;
+    }
+
+    at(k) { return this.s.slice(this.i, this.i + k).join(""); }
+
+    value(depth) {
+      if ((++this.steps & 1023) === 0) poll_now();
+      this.ws();
+      if (this.i >= this.n) this.fail("unexpected end");
+      const c = this.s[this.i];
+      if (c === "{" || c === "[") {
+        if (depth >= MAX_JSON_DEPTH) this.fail("nested too deeply");
+        return c === "{" ? this.obj(depth) : this.arr(depth);
+      }
+      if (c === '"') return this.string();
+      for (const [word, v] of [["true", true], ["false", false], ["null", null]]) {
+        if (this.at(word.length) === word) {
+          this.i += word.length;
+          return v;
+        }
+      }
+      return this.number();
+    }
+
+    obj(depth) {
+      this.i += 1;
+      const out = new Map();
+      this.ws();
+      if (this.s[this.i] === "}") {
+        this.i += 1;
+        return out;
+      }
+      for (;;) {
+        this.ws();
+        if (this.s[this.i] !== '"') this.fail("expected a key");
+        const k = this.string();
+        if (out.has(k)) this.fail(`duplicate key ${quote(k)}`);
+        this.ws();
+        if (this.s[this.i] !== ":") this.fail("expected :");
+        this.i += 1;
+        out.set(k, this.value(depth + 1));
+        this.ws();
+        const c = this.s[this.i];
+        this.i += 1;
+        if (c === "}") {
+          const sorted = new Map();
+          for (const key of [...out.keys()].sort(cp_compare)) sorted.set(key, out.get(key));
+          return sorted;
+        }
+        if (c !== ",") {
+          this.i -= 1;
+          this.fail("expected , or }");
+        }
+      }
+    }
+
+    arr(depth) {
+      this.i += 1;
+      const out = [];
+      this.ws();
+      if (this.s[this.i] === "]") {
+        this.i += 1;
+        return out;
+      }
+      for (;;) {
+        out.push(this.value(depth + 1));
+        this.ws();
+        const c = this.s[this.i];
+        this.i += 1;
+        if (c === "]") return out;
+        if (c !== ",") {
+          this.i -= 1;
+          this.fail("expected , or ]");
+        }
+      }
+    }
+
+    string() {
+      const s = this.s, n = this.n;
+      const SIMPLE = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+      this.i += 1;
+      let out = "";
+      for (;;) {
+        if (this.i >= n) this.fail("unterminated string");
+        const c = s[this.i];
+        if (c === '"') {
+          this.i += 1;
+          return out;
+        }
+        if (c < " ") this.fail("a control character in a string");
+        if (c !== "\\") {
+          out += c;
+          this.i += 1;
+          continue;
+        }
+        const e = s[this.i + 1];
+        if (e !== undefined && Object.prototype.hasOwnProperty.call(SIMPLE, e)) {
+          out += SIMPLE[e];
+          this.i += 2;
+          continue;
+        }
+        if (e !== "u") this.fail("a bad escape");
+        let u = this.hex4(this.i + 2);
+        this.i += 6;
+        if (u >= 0xD800 && u <= 0xDBFF && s[this.i] === "\\" && s[this.i + 1] === "u") {
+          const lo = this.hex4(this.i + 2);
+          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            this.i += 6;
+            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+          }
+        }
+        if (u >= 0xD800 && u <= 0xDFFF) this.fail("a lone surrogate");
+        out += String.fromCodePoint(u);
+      }
+    }
+
+    hex4(j) {
+      const h = this.s.slice(j, j + 4);
+      if (h.length !== 4 || h.some(c => !"0123456789abcdefABCDEF".includes(c))) this.fail("a bad \\u escape");
+      return parseInt(h.join(""), 16);
+    }
+
+    number() {
+      const s = this.s, j = this.i, dig = c => c !== undefined && c >= "0" && c <= "9";
+      let i = j;
+      if (s[i] === "-") i += 1;
+      if (s[i] === "0") i += 1;
+      else if (s[i] !== undefined && s[i] >= "1" && s[i] <= "9") while (dig(s[i])) i += 1;
+      else this.fail("unexpected character");
+      if (s[i] === ".") {
+        i += 1;
+        const k = i;
+        while (dig(s[i])) i += 1;
+        if (i === k) this.fail("a bad number");
+      }
+      if (s[i] === "e" || s[i] === "E") {
+        i += 1;
+        if (s[i] === "+" || s[i] === "-") i += 1;
+        const k = i;
+        while (dig(s[i])) i += 1;
+        if (i === k) this.fail("a bad number");
+      }
+      this.i = i;
+      const v = Number(s.slice(j, i).join(""));
+      if (!Number.isFinite(v)) {
+        this.i = j;
+        this.fail("a number out of range");
+      }
+      return norm(v);
+    }
+  }
+
+  native("parse_json", "s")(function b_parse_json(s) {
+    const p = new _Json(_str("parse_json", s));
+    try {
+      const v = p.value(0);
+      p.ws();
+      if (p.i !== p.n) p.fail("trailing text");
+      return new Tagged("ok", v);
+    } catch (e) {
+      if (e instanceof _JsonError) return new Tagged("err", e.message);
+      throw e;
+    }
+  });
+
+  // ------------------------------------------------------------------------------------------------------ time
+
+  const time_ns = _namespace("time");
+  const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December"];
+  const MAX_OFFSET = 1439;
+  const MAX_TIME = 8640000000000;
+  const fdiv = (a, b) => Math.floor(a / b);
+  const fmod = (a, b) => a - Math.floor(a / b) * b;
+
+  function _offset(what, offset) {
+    if (offset === NOPAY) return 0;
+    if (_int(what, offset) < -MAX_OFFSET || offset > MAX_OFFSET)
+      throw new Fault("arg", `${what}: the offset is minutes east of UTC, at most ${MAX_OFFSET} either way`);
+    return offset;
+  }
+
+  function _civil_from_days(z) {
+    z += 719468;
+    const era = fdiv(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = fdiv(doe - fdiv(doe, 1460) + fdiv(doe, 36524) - fdiv(doe, 146096), 365);
+    const doy = doe - (365 * yoe + fdiv(yoe, 4) - fdiv(yoe, 100));
+    const mp = fdiv(5 * doy + 2, 153);
+    const d = doy - fdiv(153 * mp + 2, 5) + 1;
+    const m = mp < 10 ? mp + 3 : mp - 9;
+    return [yoe + era * 400 + (m <= 2 ? 1 : 0), m, d];
+  }
+
+  function _days_from_civil(y, m, d) {
+    y -= m <= 2 ? 1 : 0;
+    const era = fdiv(y, 400);
+    const yoe = y - era * 400;
+    const doy = fdiv(153 * (m > 2 ? m - 3 : m + 9) + 2, 5) + d - 1;
+    const doe = yoe * 365 + fdiv(yoe, 4) - fdiv(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+  }
+
+  const _leap = y => fmod(y, 4) === 0 && (fmod(y, 100) !== 0 || fmod(y, 400) === 0);
+  const _month_days = (y, m) => [31, _leap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+
+  function _seconds(what, t) {
+    if (!is_num(t)) throw new Fault("type", `${what}: expected a Num (seconds since 1970), got ${describe(t)}`);
+    if (t < -MAX_TIME || t > MAX_TIME) throw new Fault("arg", `${what}: the time is out of range (±${MAX_TIME} seconds)`);
+    return Math.floor(t);
+  }
+
+  function _civil(t, offset) {
+    const s = t + offset * 60;
+    const days = fdiv(s, 86400), r = fmod(s, 86400);
+    const [y, m, d] = _civil_from_days(days);
+    return { year: y, month: m, day: d, hour: fdiv(r, 3600), minute: fmod(fdiv(r, 60), 60), second: fmod(r, 60),
+      weekday: fmod(days + 3, 7) + 1, yday: days - _days_from_civil(y, 1, 1) + 1 };
+  }
+
+  time_ns("civil", "t ?offset")(function tm_civil(t, offset) {
+    return rec(_civil(_seconds("time.civil", t), _offset("time.civil", offset)));
+  });
+
+  time_ns("from_civil", "date ?offset")(function tm_from_civil(date, offset) {
+    const what = "time.from_civil";
+    if (!(date instanceof Map)) throw new Fault("type", `${what}: expected a Record, got ${describe(date)}`);
+    offset = _offset(what, offset);
+    const vals = {};
+    for (const [k, lo, hi, req] of [["year", -271820, 275759, true], ["month", 1, 12, true], ["day", 1, 31, true],
+      ["hour", 0, 23, false], ["minute", 0, 59, false], ["second", 0, 59, false]]) {
+      if (!date.has(k)) {
+        if (req) throw new Fault("arg", `${what}: the date has no ${k}`);
+        vals[k] = 0;
+        continue;
+      }
+      const v = _int(what, date.get(k));
+      if (v < lo || v > hi) throw new Fault("arg", `${what}: ${k} ${v} is out of range`);
+      vals[k] = v;
+    }
+    if (vals.day > _month_days(vals.year, vals.month))
+      throw new Fault("arg", `${what}: day ${vals.day} is past the end of the month`);
+    const days = _days_from_civil(vals.year, vals.month, vals.day);
+    return days * 86400 + vals.hour * 3600 + vals.minute * 60 + vals.second - offset * 60;
+  });
+
+  const p2 = n => String(n).padStart(2, "0");
+  const _z = (n, w) => (n < 0 ? "-" : "") + String(Math.abs(n)).padStart(w, "0");
+  const _zone = offset => (offset < 0 ? "-" : "+") + p2(fdiv(Math.abs(offset), 60)) + ":" + p2(Math.abs(offset) % 60);
+  const ISO = "%Y-%m-%dT%H:%M:%S%Z";
+
+  time_ns("format", "t ?pattern ?offset")(function tm_format(t, pattern, offset) {
+    const what = "time.format";
+    t = _seconds(what, t);
+    pattern = pattern === NOPAY ? ISO : _str(what, pattern);
+    offset = _offset(what, offset);
+    const c = _civil(t, offset);
+    const p = Array.from(pattern), n = p.length;
+    let out = "", i = 0;
+    while (i < n) {
+      const ch = p[i];
+      if (ch !== "%") {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const d = i + 1 < n ? p[i + 1] : "";
+      i += 2;
+      const h12 = c.hour % 12 || 12;
+      switch (d) {
+        case "Y": out += _z(c.year, 4); break;
+        case "y": out += p2(fmod(c.year, 100)); break;
+        case "m": out += p2(c.month); break;
+        case "d": out += p2(c.day); break;
+        case "e": out += String(c.day).padStart(2, " "); break;
+        case "H": out += p2(c.hour); break;
+        case "I": out += p2(h12); break;
+        case "p": out += c.hour < 12 ? "AM" : "PM"; break;
+        case "M": out += p2(c.minute); break;
+        case "S": out += p2(c.second); break;
+        case "j": out += String(c.yday).padStart(3, "0"); break;
+        case "u": out += String(c.weekday); break;
+        case "a": out += DAYS[c.weekday - 1].slice(0, 3); break;
+        case "A": out += DAYS[c.weekday - 1]; break;
+        case "b": out += MONTHS[c.month - 1].slice(0, 3); break;
+        case "B": out += MONTHS[c.month - 1]; break;
+        case "s": out += String(t); break;
+        case "z": out += _zone(offset); break;
+        case "Z": out += offset === 0 ? "Z" : _zone(offset); break;
+        case "%": out += "%"; break;
+        default: throw new Fault("arg", `time.format: unknown directive %${d}`);
+      }
+    }
+    return out;
+  });
+
+  function _digits(s, i, k) {
+    const part = s.slice(i, i + k);
+    if (part.length !== k || !/^[0-9]+$/.test(part)) return null;
+    return Number(part);
+  }
+
+  time_ns("parse", "s")(function tm_parse(s) {
+    /* See lisse/textlib.py tm_parse. Only ASCII is accepted, so UTF-16 offsets are code points here. */
+    _str("time.parse", s);
+    const y = _digits(s, 0, 4), mo = _digits(s, 5, 2), d = _digits(s, 8, 2);
+    if (y === null || mo === null || d === null || s[4] !== "-" || s[7] !== "-") return NONE;
+    let i = 10, h = 0, mi = 0, sec = 0, frac = "", off = 0;
+    if (i < s.length && "Tt ".includes(s[i])) {
+      h = _digits(s, i + 1, 2);
+      mi = _digits(s, i + 4, 2);
+      if (h === null || mi === null || s[i + 3] !== ":") return NONE;
+      i += 6;
+      if (s[i] === ":") {
+        sec = _digits(s, i + 1, 2);
+        if (sec === null) return NONE;
+        i += 3;
+        if (s[i] === "." || s[i] === ",") {
+          let j = i + 1;
+          while (j < s.length && s[j] >= "0" && s[j] <= "9") j += 1;
+          frac = s.slice(i + 1, j);
+          if (frac.length < 1 || frac.length > 9) return NONE;
+          i = j;
+        }
+      }
+      if (i < s.length && (s[i] === "Z" || s[i] === "z")) i += 1;
+      else if (i < s.length && (s[i] === "+" || s[i] === "-")) {
+        const oh = _digits(s, i + 1, 2);
+        const colon = s[i + 3] === ":";
+        const om = _digits(s, colon ? i + 4 : i + 3, 2);
+        if (oh === null || om === null || oh > 23 || om > 59) return NONE;
+        off = (oh * 60 + om) * (s[i] === "-" ? -1 : 1);
+        i += colon ? 6 : 5;
+      }
+    }
+    if (i !== s.length || !(mo >= 1 && mo <= 12 && d >= 1 && d <= _month_days(y, mo) && h <= 23 && mi <= 59 && sec <= 59))
+      return NONE;
+    const t = _days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - off * 60;
+    if (frac) return new Tagged("some", norm(t + Number(frac) / 10 ** frac.length));
+    return new Tagged("some", t);
+  });
+
+  // time.now: a standard operation (the runtime performs it, judged by the policy: js/lisse/hosting.js), not a native
+  {
+    const record = LIB.get("time");
+    record.set("now", new L.plans.Command("time.now", new L.types.Type("Record", [new Map(), new Set(), false]),
+      L.types.PRIM.get("Num")));
+    const sorted = [...record].sort((a, b) => cp_compare(a[0], b[0]));     // a Lisse record's keys are sorted
+    record.clear();
+    for (const [k, v] of sorted) record.set(k, v);
+  }
+
+  L.textlib = { _fold_text, _class, MAX_TEXT, MAX_JSON_DEPTH, MAX_TIME };
 })();
 // ---- js/lisse/hosting.js
 /* The hosting API for the extension library (spec/extension.md): what `Runtime` does with providers, contexts,
@@ -8382,16 +9692,127 @@
     FATAL, is_int } = L.values;
   const T = L.types;
   const S = L.stdlib;
-  const { Command, Approval, State, steps, from_host, to_host, _Reader, H } = L.plans;
+  const { Command, Approval, State, as_plan, steps, Turn, PAUSE, from_host, to_host, _Reader, H } = L.plans;
   const { is_rec, rec_keys, rec_get, is_thenable } = H;
   const { Env, Call, TailCall } = L.machine;       // read at load time: init.js replaces L.machine by its machine()
   const X = L.extension;
+  const { composite_decl } = X;
   const { Context, Provider, EffectContext, Execution, Registry, Operation, Auth, Cell, Watch, Reader, Writer, END,
     Bytes, Handle, TaskPromise, StreamHandle, evaluate_policy, intersect, is_raw } = X;
 
   const STD_NAMESPACES = ["extension", "auth", "bytes", "resource", "interfaces", "async", "watch", "stream", "handle", "ux"];
   const HANDLE_TYPE = "std:Handle";       // references to exported live handles (spec/composition.md §2)
   const CHAIN_MAX = 64;                   // locations above a resource a host follows (spec/composition.md §1.3)
+  const NAME_DEPTH = 256;                 // how deep the provider boundary looks for references to rename
+
+  // ------------------------------------------------------------------------------------ resource type names
+
+  /* The names of the registered resource types (spec/extension.md §5.1). A provider declares a short name
+     ("Session"); its qualified name is its namespace, a colon and that name ("git:Session", the form interface ids
+     have, which `Ref<git:Session>` reads). A type's canonical name, the one canonical references, policies and
+     results carry, is its short name while only one registered provider declares that short name, and its
+     qualified name otherwise. A spelling is resolved to a canonical name: the qualified name always, the short name
+     when it is unique, and, for a provider's own declarations and the data it gives, its own short names first. An
+     ambiguous short name is the fault `ambiguous`, naming the qualified alternatives. */
+  class TypeNames {
+    constructor(providers = []) {
+      this.names = new Map([[HANDLE_TYPE, HANDLE_TYPE]]);       // spelling -> canonical name
+      this.qualified = new Map([[HANDLE_TYPE, HANDLE_TYPE]]);   // canonical name -> qualified name
+      this.owner = new Map();                                   // canonical name -> [provider id, short name]
+      this.local = new Map();                                   // provider id -> Map(short name -> canonical name)
+      this.ambiguous = new Map();                               // short name -> [qualified names]
+      const by_short = new Map();
+      for (const p of Array.from(providers).sort((a, b) => cp_compare(a.id, b.id))) {
+        this.local.set(p.id, new Map());
+        for (const s of p.resource_types.keys()) {
+          if (!by_short.has(s)) by_short.set(s, []);
+          by_short.get(s).push(p);
+        }
+      }
+      for (const [s, ps] of by_short) {
+        for (const p of ps) {
+          const q = `${p.namespace}:${s}`;
+          const n = ps.length === 1 ? s : q;
+          this.names.set(q, n);
+          this.names.set(n, n);
+          this.qualified.set(n, q);
+          this.owner.set(n, [p.id, s]);
+          this.local.get(p.id).set(s, n);
+        }
+        if (ps.length > 1) this.ambiguous.set(s, ps.map(p => `${p.namespace}:${s}`).sort(cp_compare));
+      }
+    }
+
+    /* The canonical name `name` spells (provider: whose short names come first), null for a name that isn't a
+       registered resource type, or the fault `ambiguous`. */
+    resolve(name, provider = null) {
+      if (provider !== null) {
+        const own = this.local.get(provider);
+        if (own !== undefined && own.has(name)) return own.get(name);
+      }
+      const n = this.names.get(name);
+      if (n === undefined && this.ambiguous.has(name))
+        throw new Fault("ambiguous", `the resource type ${quote(name)} is ambiguous: several providers declare it ` +
+          `(name one of ${this.ambiguous.get(name).join(", ")})`);
+      return n === undefined ? null : n;
+    }
+
+    /* Every name that resolves to canonical name n (outside a provider's own declarations). */
+    spellings(n) {
+      const q = this.qualified.get(n);
+      return q === undefined || q === n ? [n] : [n, q];
+    }
+
+    /* The short name of canonical name n when it is ambiguous (n is then qualified), else null. */
+    short_of(n) {
+      const o = this.owner.get(n);
+      return o !== undefined && this.ambiguous.has(o[1]) ? o[1] : null;
+    }
+
+    /* TypeNames as one provider reads its declarations (its own short names first). */
+    view(provider) {
+      return { resolve: name => this.resolve(name, provider), spellings: n => this.spellings(n),
+        short_of: n => this.short_of(n), ambiguous: this.ambiguous };
+    }
+
+    // the provider boundary: a provider names its own types by their short names, in and out
+    /* Host data for `provider`: its own references named by their short names (the others canonical). */
+    to_local(provider, x) {
+      if (!this.ambiguous.size) return x;
+      return this._map(x, 0, t => {
+        const o = this.owner.get(t);
+        return o !== undefined && o[0] === provider ? o[1] : t;
+      });
+    }
+
+    /* Host data from `provider`: its own short names read as its own types' canonical names. */
+    from_local(provider, x) {
+      if (!this.ambiguous.size) return x;
+      const own = this.local.get(provider);
+      return this._map(x, 0, t => (own !== undefined && own.has(t) ? own.get(t) : t));
+    }
+
+    _map(x, depth, f) {
+      if (depth > NAME_DEPTH || x === null || typeof x !== "object") return x;
+      const RefValue = L.host.RefValue;
+      if (Array.isArray(x)) return x.map(y => this._map(y, depth + 1, f));
+      if (x instanceof RefValue) return new RefValue(f(x.type), this._map(x.ref, depth + 1, f));
+      if (x instanceof Tagged) return x.value !== NOPAY ? new Tagged(x.tag, this._map(x.value, depth + 1, f)) : x;
+      if (x instanceof Map) {
+        const out = new Map();
+        for (const [k, v] of x) out.set(k, this._map(v, depth + 1, f));
+        return out;
+      }
+      if (H.is_plain(x)) {
+        const out = {};
+        for (const k of Object.keys(x))         // defined, never assigned: a "__proto__" key stays a key
+          Object.defineProperty(out, k, { value: this._map(x[k], depth + 1, f), enumerable: true, writable: true,
+            configurable: true });
+        return out;
+      }
+      return x;
+    }
+  }
 
   /* A state's provenance as Lisse data: [{operation, principal, provider}], outermost first. */
   function _provenance(state) {
@@ -8465,6 +9886,16 @@
       } catch (e) { /* refused anyway */ }
     }
   }
+
+  /* A promise settled on a later macrotask: awaiting it lets timers, I/O and rendering run, not only microtasks
+     (setImmediate in Node; a MessageChannel message in a browser, which setTimeout's 4 ms clamp doesn't slow). */
+  const macrotask = typeof setImmediate === "function" ? () => new Promise(resolve => setImmediate(resolve))
+    : typeof MessageChannel === "function" ? () => new Promise(resolve => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => { ch.port1.close(); resolve(); };
+      ch.port2.postMessage(null);
+    })
+      : () => new Promise(resolve => setTimeout(resolve, 0));
 
   /* await r inside task (or anywhere, task null): a cancellation of the task abandons the wait at once. */
   function _wait(task, r) {
@@ -8587,22 +10018,19 @@
     const iface = _iface_id(a.get("interface"));
     const ref = a.get("ref");
     if (!(ref instanceof RefValue)) throw new Fault("type", `interfaces.resolve: expected a Ref, got ${describe(ref)}`);
-    const found = rt.registry.find(iface, ref.type);
+    const found = rt.registry.find(iface, rt._tname(ref.type));
     if (found === null) throw new Fault("no_implementation", `nothing implements ${iface} for ${ref.type}`);
     const ops = found[1];
     const out = new Map();
     for (const k of Array.from(ops.keys()).sort(cp_compare)) {
       const op = rt.ops.get(ops.get(k));
-      if (op.command === null) out.set(k, _bind_first(rt, op.handler, ref));     // a composite: given the ref first
+      // a composite operation: given the reference as `of`, like a native one (spec/extension.md §4.2)
+      if (op.command === null) out.set(k, new Partial(op.handler, new Map([["of", ref]])));
       else if (op.targets.length) out.set(k, new Partial(op.command, new Map([[op.targets[0], ref]])));
       else out.set(k, op.command);
     }
     return out;
   });
-
-  function _bind_first(rt, fn, ref) {
-    return rt.machine.call(rt._std_env.get("extension").get("_bind1"), [fn, ref]);
-  }
 
   /* The message of a refused invocation. For an operation with targets, deny, ask and a reference its provider
      refuses all read alike: else a context the policy refuses could tell which references are valid. */
@@ -8621,7 +10049,25 @@
       const names = Array.from(ops.keys()).sort(cp_compare);
       for (const k of names) {
         const op = rt.ops.get(ops.get(k));
-        if (op.command === null) continue;          // composite: decided invocation by invocation
+        if (op.command === null) {
+          // a composite applies when args meet its declared input (any args without one); it isn't decided as a
+          // whole (each invocation it makes is), except by the restrictions around it when it has a grant
+          if (op.handler.input !== null) {
+            try {
+              rt.machine.call(T.CHECK, [args, op.handler.input, `${op.name}: input`]);
+            } catch (f) {
+              if (!(f instanceof Fault) || f.fatal) throw f;
+              continue;
+            }
+          }
+          applicable += 1;
+          if (rt.grants.has(JSON.stringify([op.provider, op.local])) &&
+              rt._decide(ex, st, op, new Map(), [], null, false, [], false, true) !== "allow") {
+            ok = false;
+            break;
+          }
+          continue;
+        }
         let full, resources;
         try {
           full = rt.machine.call(T.CHECK, [args, op.command.input, `${op.name}: input`]);
@@ -8698,9 +10144,10 @@
         out.push("denied");
         continue;
       }
-      const d = rt._decide(ex, st, op, full, resources, null, false, [], true);
-      // a policy reading an input not given yet fails, and a failing policy denies: that deny says nothing
-      out.push(d === "allow" ? "allowed" : d === "ask" ? "ask" : pending ? "unknown" : "denied");
+      const d = rt._decide(ex, st, op, full, resources, null, false, [], true, false, pending);
+      // a policy reading an input not given yet fails: that failure says nothing (#unknown); a policy that answered
+      // deny on what is known did refuse
+      out.push(d === "allow" ? "allowed" : d === "ask" ? "ask" : d === "failed" ? "unknown" : "denied");
     }
     for (const d of ["denied", "unknown", "ask"]) if (out.includes(d)) return new Tagged(d);
     return dynamic ? unknown : new Tagged("allowed");
@@ -8781,6 +10228,11 @@
     return from_host(rt.machine, x, T.ANY, "stream item");
   }
 
+  /* The provider whose operation gave live handle h (null: the host's own). */
+  function _provider_of(h) {
+    return h.auth !== null && h.auth !== undefined ? h.auth.op.provider : null;
+  }
+
   /* An item for a provider's writer: a host copy (to_host) with Bytes as Uint8Arrays, at any depth (iterative). */
   function _item_out(x) {
     if (x instanceof Bytes) return x.data;
@@ -8848,7 +10300,7 @@
     _reauthorize(rt, h, "read", st);
     const done = x => {
       _reauthorize(rt, h, "read", st);         // again after any wait: nothing is delivered after revocation
-      return x === END ? NONE : new Tagged("some", _item_in(rt, x));
+      return x === END ? NONE : new Tagged("some", _item_in(rt, rt.names.from_local(_provider_of(h), x)));
     };
     return _maybe_await(ex, "read", _provider_call("read", () => h.end.read()), done);
   });
@@ -8856,7 +10308,7 @@
   _std("stream.write", (rt, ex, st, a) => {
     const h = _live_stream(a.get("stream"), "write", "writer");
     _reauthorize(rt, h, "write", st);
-    const item = _item_out(a.get("item"));
+    const item = rt.names.to_local(_provider_of(h), _item_out(a.get("item")));
     return _maybe_await(ex, "write", _provider_call("write", () => h.end.write(item)), () => null);
   });
 
@@ -8904,6 +10356,10 @@
       return new Fault("unsupported", "copy would wait: it needs an asynchronous execution (execute_async)");
     };
 
+    /* An item from the source's provider for the destination's: each names its own types by short names. */
+    const moved = x => (rt.names.ambiguous.size
+      ? rt.names.to_local(_provider_of(dst), rt.names.from_local(_provider_of(src), _item_out(x))) : _item_out(x));
+
     const step_sync = () => {
       let n = 0;
       while (true) {
@@ -8913,7 +10369,7 @@
         if (is_thenable(x)) throw would_wait(x);
         if (x === END) break;
         check();
-        const item = _item_out(x);
+        const item = moved(x);
         const w = _provider_call("copy", () => dst.end.write(item));
         if (is_thenable(w)) throw would_wait(w);
         n += 1;
@@ -8940,7 +10396,7 @@
         }
         if (x === END) break;
         check();
-        const item = _item_out(x);
+        const item = moved(x);
         const w = _provider_call("copy", () => dst.end.write(item));
         if (is_thenable(w)) {
           pending = w;
@@ -8970,7 +10426,8 @@
 
   function _state_of(rt, w, what, st) {
     _reauthorize(rt, w, what, st);
-    return new Map([["revision", w.cell.revision], ["value", from_host(rt.machine, w.cell.value, T.ANY, what)]]);
+    const value = rt.names.from_local(_provider_of(w), w.cell.value);
+    return new Map([["revision", w.cell.revision], ["value", from_host(rt.machine, value, T.ANY, what)]]);
   }
 
   _std("watch.snapshot", (rt, ex, st, a) =>
@@ -8992,6 +10449,7 @@
   /* Run two Extensions concurrently; the first to finish wins, the other is cancelled. */
   _std("watch.first_change", (rt, ex, st, a) => {
     _need_async(ex, "watch.next on a zip");
+    a = new Map([["a", as_plan(a.get("a"))], ["b", as_plan(a.get("b"))]]);
     for (const k of ["a", "b"])
       if (!(a.get(k) instanceof Extension))
         throw new Fault("type", `watch.first_change: ${k} is an Extension, got ${describe(a.get(k))}`);
@@ -9018,7 +10476,7 @@
 
   _std("async.spawn", (rt, ex, st, a) => {
     _need_async(ex, "async.spawn");
-    const m = a.get("computation");
+    const m = as_plan(a.get("computation"));
     if (!(m instanceof Extension)) throw new Fault("type", `async.spawn: expected an Extension, got ${describe(m)}`);
     const p = rt._spawn(ex, m, st);
     return new Map([["cancel", new Partial(STD_OPS.get("async.cancel").command, new Map([["promise", p]]))],
@@ -9128,6 +10586,35 @@
 
   _std("async.timeout", (rt, ex, st, a) => {
     throw new Fault("timeout", `the computation took more than ${numstr(a.get("seconds"))} s`);
+  });
+
+  /* The current time (spec/text.md §7): seconds since 1970-01-01T00:00Z, from the runtime's clock. Judged like a
+     provider's operation: action time.read, read-only, by the context's policy and the restrictions around it; on a
+     plain Host's runtime, by the restrictions then its authorize. */
+  _std("time.now", (rt, ex, st, a) => {
+    const { host_fault } = L.runtime;
+    const op = new Operation("time.now", "", "time.read", [], false, null, STD_OPS.get("time.now").command, "", "",
+      null, true);
+    rt._check(ex, st, op, new Map(), []);
+    if (!rt._own_host) {
+      try {
+        rt.host.check(new L.host.HostCall("time.now", to_host(new Map(), rt.poll), ex.context));
+      } catch (f) {
+        if (f instanceof Fault) throw host_fault(f);
+        throw f;
+      }
+    }
+    let t;
+    try {
+      t = rt.clock();
+    } catch (e) {
+      if (e instanceof Fault) throw host_fault(e);
+      throw new Fault("failed", `time.now failed: ${e instanceof Error ? e.name : typeof e}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const MAX_TIME = L.textlib.MAX_TIME;
+    if (typeof t !== "number" || !Number.isFinite(t) || Math.abs(t) > MAX_TIME)
+      throw new Fault("failed", `time.now: the clock gave ${String(t).slice(0, 100)}, not seconds since 1970 (at most ±${MAX_TIME})`);
+    return t === 0 ? 0 : t;
   });
 
   // ------------------------------------------------------------------------------------------------ pure natives
@@ -9337,7 +10824,6 @@
       }
       env.set(ns, record);
     }
-    env.get("extension").set("_bind1", L.init.machine(env).run(prepare(L.STD_AST.bind1)));
     env.get("extension").set("_framed", L.init.machine(env).run(prepare(L.STD_AST.framed)));
     env.get("extension").set("_as_provider_of", L.init.machine(env).run(prepare(L.STD_AST.as_provider_of)));
     _STD_CACHE = env;
@@ -9355,8 +10841,10 @@
       this.rtypes = new Map();
       this.rinfo = new Map();             // type -> its declaration (and provider)
       this.conv = new Map();              // target type -> [[provider id, source]]
+      this.names = new TypeNames();       // resource type names: spelling -> canonical name (spec/extension.md §5.1)
       this.grants = new Map();            // JSON [provider id, local operation] -> its Context (runtime.grant)
       this.table = new L.composition.HandleTable();
+      this._live = new Set();             // the executions in flight (each with the providers it used)
       this._canon_cache = new Map();
       this._chain_cache = new Map();
       this.audit = null;
@@ -9379,7 +10867,11 @@
           throw new Error(`providers ${JSON.stringify(p.id)} and ${JSON.stringify(provider.id)} both use the namespace ` +
             JSON.stringify(p.namespace));
       for (const rt of provider.resource_types.keys())
-        if (this.rtypes.has(rt)) throw new Error(`resource type ${JSON.stringify(rt)} is already defined by ${this.rtypes.get(rt)[0]}`);
+        // a provider declares short names; two providers may declare the same one (each type is also named
+        // qualified by its provider's namespace, so a short name has no colon: spec/extension.md §5.1)
+        if (typeof rt !== "string" || !rt || rt.includes(":"))
+          throw new Error(`provider ${JSON.stringify(provider.id)}: a resource type is declared by a short name, ` +
+            `without a colon (its qualified name is ${provider.namespace}:NAME), got ${JSON.stringify(rt)}`);
       this.providers.set(provider.id, provider);
       try {
         this._rebuild();
@@ -9388,6 +10880,47 @@
         this._rebuild();
         throw e;
       }
+    }
+
+    /* Remove a registered provider (administrative; spec/extension.md §2.1): its operations, pure functions and
+       composites, resource types, interface implementations, conversions, the preferences naming it and the grants
+       to its operations. Refused (Error, nothing changed) while an execution that used it (invoked one of its
+       operations) is in flight, or if the runtime can't be rebuilt without it. The context-lifetime handles it
+       issued are released, as closing their context would. Resets loaded modules. Gives back the provider. */
+    unregister(provider_id) {
+      if (typeof provider_id !== "string" || !this.providers.has(provider_id))
+        throw new Error(`no provider ${JSON.stringify(provider_id)}`);
+      let busy = 0;
+      for (const ex of this._live) if (ex.used.has(provider_id)) busy += 1;
+      if (busy) throw new Error(`provider ${JSON.stringify(provider_id)} is in use by ${busy} execution(s) in flight`);
+      const gone = this.providers.get(provider_id);
+      const FIELDS = ["host", "ops", "rtypes", "registry", "rinfo", "conv", "names", "_canon_cache", "_chain_cache",
+        "_env", "machine", "modules"];
+      const saved = FIELDS.map(f => this[f]);
+      const prefer = new Map(Array.from(this.registry.prefer).filter(([, v]) => v !== provider_id));
+      const providers = this.providers;
+      this.providers = new Map(Array.from(providers).filter(([k]) => k !== provider_id));
+      this.registry = Object.assign(new Registry(), this.registry, { prefer });
+      try {
+        this._rebuild();
+      } catch (e) {                 // all or nothing: the tables as they were (not rebuilt: loaded modules kept)
+        this.providers = providers;
+        FIELDS.forEach((f, i) => { this[f] = saved[i]; });
+        throw e;
+      }
+      const old = { rinfo: saved[FIELDS.indexOf("rinfo")], names: saved[FIELDS.indexOf("names")] };
+      const types = new Set((old.names.local.get(provider_id) || new Map()).values());   // canonical names (§5.1)
+      const entries = this.table.take(e => e.provider === provider_id ||
+        (e.kind === "resource" && types.has(e.ref.type)) ||
+        (e.obj && e.obj.auth && e.obj.auth.op && e.obj.auth.op.provider === provider_id));
+      for (const [k, ctx] of Array.from(this.grants)) {
+        if (ctx.grant !== null && ctx.grant[0] === provider_id) {
+          this.grants.delete(k);
+          ctx.set_policy(() => "deny");
+        }
+      }
+      for (const e of entries) for (const r of this._release_entry(e, old)) r.then(undefined, () => {});
+      return gone;
     }
 
     /* Where several providers implement interface for resource_type: use this one (administrative). */
@@ -9406,21 +10939,66 @@
       return new Context(this, principal, policy, approve);
     }
 
+    /* For p's pure functions: fault no_command once p is no longer registered here (a value made before
+       unregister may still hold them). */
+    _alive(p) {
+      return name => {
+        if (this.providers.get(p.id) !== p)
+          throw new Fault("no_command", `${name}: its provider ${p.id} is no longer registered`);
+      };
+    }
+
     _sorted_providers() {
       return Array.from(this.providers.values()).sort((a, b) => cp_compare(a.id, b.id));
     }
 
     _rebuild() {
-      const { Host, allow_all } = L.host;
+      const { Host, allow_all, ref_ctor, read_type, REF } = L.host;
+      const names = new TypeNames(this.providers.values());
+      /* A type a provider names in a declaration: its own short names first (null: not a registered type). */
+      const declared = (name, p, what) => {
+        try {
+          return names.resolve(name, p.id);
+        } catch (f) {
+          if (f instanceof Fault) throw new Error(`${p.id}: ${what}: ${f.message}`);
+          throw f;
+        }
+      };
       const domain = new Map();
       for (const p of this.providers.values())
-        for (const [rt, info] of p.resource_types) domain.set(rt, new Set(info.interfaces.concat([rt])));
-      for (const p of this.providers.values())
-        for (const [rtype, iface] of p.implementations) if (domain.has(rtype)) domain.get(rtype).add(iface);
+        for (const [rt, info] of p.resource_types) {
+          const n = names.local.get(p.id).get(rt);
+          domain.set(n, new Set(info.interfaces.concat([n])));
+        }
+      const impls = [];
+      for (const p of this._sorted_providers())
+        for (const [rtype, iface, opmap] of p.implementations) {
+          const n = declared(rtype, p, `implements ${iface} for ${JSON.stringify(rtype)}`) || rtype;
+          impls.push([p, n, iface, opmap]);
+          if (domain.has(n)) domain.get(n).add(iface);
+        }
+      // implements_any (spec/extension.md §4.1): every type whose domain (declared, or implemented explicitly)
+      // includes the source interface, unless an explicit implementation of the interface exists for it
+      const explicit = new Set(impls.map(([, n, iface]) => JSON.stringify([iface, n])));
+      const base = new Map(Array.from(domain).map(([k, v]) => [k, new Set(v)]));
+      const anys = [];
+      for (const p of this._sorted_providers())
+        for (const [source, iface, opmap] of p.implementations_any || []) {
+          anys.push([p, iface, opmap]);
+          for (const n of Array.from(base.keys()).sort(cp_compare)) {
+            if (base.get(n).has(source) && !explicit.has(JSON.stringify([iface, n]))) {
+              impls.push([p, n, iface, opmap]);
+              domain.get(n).add(iface);
+            }
+          }
+        }
       const dom = new Map(Array.from(domain).map(([k, v]) => [k, Array.from(v).sort(cp_compare)]));
       const host = new Host({ authorize: allow_all, domain: dom.size ? dom : null });
+      const snap = new Map(Array.from(dom).map(([k, v]) => [k, new Set(v)]));
+      if (dom.size) host.ref_type = ref_ctor(snap, names);
       const ops = new Map(), rtypes = new Map(), registry = new Registry();
       registry.prefer = this.registry.prefer;
+      registry.names = names;
       const pure_env = new Map();
       const by_name = m => Array.from(m.keys()).sort(cp_compare);
       const rinfo = new Map([[HANDLE_TYPE, { provider: "std", parent: null, runtime: true, release: null,
@@ -9428,25 +11006,32 @@
       rtypes.set(HANDLE_TYPE, ["std", null]);
       for (const p of this._sorted_providers()) {
         for (const [rt, info] of p.resource_types) {
-          rtypes.set(rt, [p.id, info.canonicalize]);
-          rinfo.set(rt, Object.assign({}, info, { provider: p.id }));
+          const n = names.local.get(p.id).get(rt);
+          rtypes.set(n, [p.id, info.canonicalize]);
+          rinfo.set(n, Object.assign({}, info, { provider: p.id }));
         }
         for (const c of p.conversions || []) {
           if (!p.resource_types.has(c.to))
             throw new Error(`${p.id}: a conversion to ${JSON.stringify(c.to)}, which isn't one of its resource types`);
-          if (!conv.has(c.to)) conv.set(c.to, []);
-          conv.get(c.to).push([p.id, c.source]);
+          const to = names.local.get(p.id).get(c.to);
+          const src = declared(c.source, p, `a conversion from ${JSON.stringify(c.source)}`) || c.source;
+          if (!conv.has(to)) conv.set(to, []);
+          conv.get(to).push([p.id, src]);
         }
+        // the provider's signatures read its own short names as its own types (Ref<Session> is its Session)
+        const env = dom.size ? new Map([["ref", REF], ["Ref", ref_ctor(snap, names.view(p.id))]]) : null;
         for (const n of by_name(p.effects)) {
           const e = p.effects.get(n);
           const full = `${p.namespace}.${n}`;
-          host.command(full, e.input, e.output, _never);
+          host.command(full, read_type(e.input === null || e.input === undefined ? "{}" : e.input, `${full}: input`, env),
+            read_type(e.output === null || e.output === undefined ? "Any" : e.output, `${full}: output`, env), _never);
           ops.set(full, new Operation(full, p.id, e.action, e.targets, e.domain, e.handler, host.command_named(full),
             p.version, e.doc, n, !!e.readonly));
         }
         for (const n of by_name(p.pures)) {
           if (!pure_env.has(p.namespace)) pure_env.set(p.namespace, new Map());
-          pure_env.get(p.namespace).set(n, _pure_native(`${p.namespace}.${n}`, p.pures.get(n), host));
+          pure_env.get(p.namespace).set(n, _pure_native(`${p.namespace}.${n}`, p.pures.get(n), env, names, p.id,
+            this._alive(p)));
         }
       }
       this.host = host;
@@ -9455,6 +11040,7 @@
       this.registry = registry;
       this.rinfo = rinfo;
       this.conv = conv;
+      this.names = names;
       this._canon_cache = new Map();
       this._chain_cache = new Map();
       this._env = host.values();
@@ -9475,25 +11061,33 @@
         this.modules = new L.modules.Modules(this.modules.loader, name => this._reserved(name),
           (e, b) => this._eval_module(e, b), this.poll);
       for (const p of this._sorted_providers()) {       // composites see the whole environment
+        const env = dom.size ? new Map([["ref", REF], ["Ref", ref_ctor(snap, names.view(p.id))]]) : null;
         for (const n of by_name(p.composites)) {
+          if (p.effects.has(n) || p.pures.has(n))
+            throw new Error(`${p.id}: ${JSON.stringify(n)} is declared both as a composite and as an operation`);
+          const d = composite_decl(p, n, p.composites.get(n));
           const full = `${p.namespace}.${n}`;
-          const src = p.composites.get(n);
-          const fn = this._composite(src, p.id, n, full);
+          const tin = d.input !== null ? read_type(d.input, `${full}: input`, env) : null;
+          if (tin !== null && tin.ctor !== "Record") throw new Error(`${full}: a composite's input is a record type`);
+          const tout = d.output !== null ? read_type(d.output, `${full}: output`, env) : null;
+          const fn = new L.plans.Composite(full, this._composite(d.source, p.id, n, full), tin, tout);
           this._env.get(p.namespace).set(n, fn);
-          ops.set(full, new Operation(full, p.id, full, [], false, fn, null, p.version, "", n));
+          ops.set(full, new Operation(full, p.id, d.action, [], false, fn, null, p.version, d.doc, n, d.readonly));
         }
       }
-      for (const p of this._sorted_providers()) {
-        for (const [rtype, iface, opmap] of p.implementations) {
-          const resolved = new Map();
-          for (const [k, local] of opmap) {
-            const full = `${p.namespace}.${local}`;
-            if (!ops.has(full)) throw new Error(`${p.id}: implements ${iface} with ${JSON.stringify(local)}, which it doesn't declare`);
-            resolved.set(k, full);
-          }
-          registry.add(iface, rtype, p.id, resolved);
+      for (const [p, rtype, iface, opmap] of impls) {
+        const resolved = new Map();
+        for (const [k, local] of opmap) {
+          const full = `${p.namespace}.${local}`;
+          if (!ops.has(full)) throw new Error(`${p.id}: implements ${iface} with ${JSON.stringify(local)}, which it doesn't declare`);
+          resolved.set(k, full);
         }
+        registry.add(iface, rtype, p.id, resolved);
       }
+      for (const [p, iface, opmap] of anys)       // checked even while no type matches
+        for (const local of opmap.values())
+          if (!ops.has(`${p.namespace}.${local}`))
+            throw new Error(`${p.id}: implements ${iface} with ${JSON.stringify(local)}, which it doesn't declare`);
     }
 
     // ------------------------------------------------------------------------------------------------- deciding
@@ -9505,9 +11099,10 @@
     _canon(ref, depth = 0) {
       const R = L.refs, RefValue = L.host.RefValue;
       if (depth > R.ID_DEPTH) throw new Fault("denied", "a reference nests too deeply");
-      const entry = this.rtypes.get(ref.type);
+      const n = this.names.resolve(ref.type);         // its canonical name (an ambiguous short name: the fault)
+      const entry = n !== null ? this.rtypes.get(n) : undefined;
       if (entry === undefined) throw new Fault("denied", `${quote(ref.type)} is not a resource type of this host`);
-      const k = JSON.stringify([ref.type, R.key(ref.ref)]);
+      const k = JSON.stringify([n, R.key(ref.ref)]);
       const hit = this._canon_cache.get(k);
       if (hit !== undefined) return hit;
       const nid = this._nested_canon(ref.ref, depth);
@@ -9516,9 +11111,10 @@
       if (canon === null || canon === undefined) out = nid;
       else {
         try {
-          const raw = canon(typeof nid !== "string" ? R.to_host(nid) : nid);
+          const pid = entry[0];
+          const raw = canon(typeof nid !== "string" ? this.names.to_local(pid, R.to_host(nid)) : nid);
           _refuse(raw);               // a promise is no canonical id (refused below), and never left unhandled
-          out = raw === undefined ? null : R.from_host(raw, `the canonical ${ref.type}`);
+          out = raw === undefined ? null : R.from_host(this.names.from_local(pid, raw), `the canonical ${ref.type}`);
         } catch (e) {
           if (e instanceof Fault && e.fatal) throw e;
           throw new Fault("denied", `the reference ${R.text(ref.ref).slice(0, 200)} isn't a valid ${ref.type}: ${_exmsg(e)}`);
@@ -9530,7 +11126,7 @@
           // a canonicalizer may rewrite its own part of an id, never the references inside it
           throw new Fault("denied", `the canonical ${ref.type} changed the references inside the id`);
       }
-      const v = new RefValue(ref.type, out);
+      const v = new RefValue(n, out);
       if (this._canon_cache.size > 4096) this._canon_cache.clear();
       this._canon_cache.set(k, v);
       return v;
@@ -9560,9 +11156,11 @@
         const pf = info.parent;
         let p;
         if (pf !== null && pf !== undefined) {
+          const pid = info.provider;
           try {
-            p = pf(typeof cur.ref !== "string" ? R.to_host(cur.ref) : cur.ref);
+            p = pf(typeof cur.ref !== "string" ? this.names.to_local(pid, R.to_host(cur.ref)) : cur.ref);
             _refuse(p);
+            p = this.names.from_local(pid, p);
           } catch (e) {
             if (e instanceof Fault && e.fatal) throw e;
             throw new Fault("denied", `the parent of a ${cur.type} couldn't be found: ${_exmsg(e)}`);
@@ -9644,9 +11242,16 @@
        around it, intersected (any failure is deny), then ask is allowed inside an approved, unended elevation scope.
        The request (spec/extension.md §3, spec/composition.md §4) carries the locations, authority mode, provenance
        and, for a secondary access, `via`. */
-    _decide(ex, state, op, args, resources, action = null, secondary = false, via = [], hypothetical = false) {
+    _decide(ex, state, op, args, resources, action = null, secondary = false, via = [], hypothetical = false,
+      restrictions_only = false, tell_failure = false) {
+      // tell_failure: "failed" in place of a deny that came from a policy failing, so ux.availability can tell "the
+      // policy refused" from "the policy couldn't judge yet" (audited as deny)
+      // restrictions_only: a composite operation with a grant of its own entered (spec/extension.md §4.2): only the
+      // restrictions around it decide
       const ctx = this._authority(ex, state);
-      const policies = (ctx instanceof Context ? [ctx.policy] : []).concat(state ? Array.from(state.restrictions) : []);
+      if (restrictions_only && !(state && state.restrictions.length)) return "allow";
+      const policies = (ctx instanceof Context && !restrictions_only ? [ctx.policy] : [])
+        .concat(state ? Array.from(state.restrictions) : []);
       const elevated = !!(state && state.elevated());
       const principal = ctx instanceof Context ? ctx.principal : (typeof ctx === "string" ? ctx : null);
       const audited = d => this._audited(d, principal, op, action, resources, state, secondary, via, hypothetical);
@@ -9654,7 +11259,7 @@
       // a runtime with providers and no context (null, a name, an object...): no policy to decide, so nothing is
       // allowed; allowing everything takes an explicit rt.create_context(name, "auth.allow_all"). (A plain Host's
       // runtime: its authorize hook decides, after the restrictions here.)
-      if (this._own_host && !(ctx instanceof Context)) return audited("deny");
+      if (this._own_host && !(ctx instanceof Context) && !restrictions_only) return audited("deny");
       if (!policies.length) return audited("allow");
       let locations;
       try {
@@ -9670,7 +11275,12 @@
         ["via", Array.from(via)]]);
       let d = "allow";
       for (const p of policies) {   // the context's own policy first: past a refusal, no restriction sees the request
-        d = intersect(d, evaluate_policy(this.machine, p, request));
+        const e = evaluate_policy(this.machine, p, request, tell_failure ? "failed" : "deny");
+        if (e === "failed") {
+          audited("deny");
+          return "failed";
+        }
+        d = intersect(d, e);
         if (d === "deny" || (d === "ask" && !elevated)) return audited(d);
       }
       if (d === "ask" && elevated) d = "allow";
@@ -9703,7 +11313,11 @@
       try {
         return to_host(this._drive_sync(steps(this.machine, plan), ex), this.poll);
       } finally {
-        for (const w of this._end(ex)) _abandon(w);
+        try {
+          for (const w of this._end(ex)) _abandon(w);
+        } finally {
+          this._live.delete(ex);
+        }
       }
     }
 
@@ -9722,16 +11336,21 @@
       }
       try {
         if (main !== null && main.cancelled) throw new Cancelled();
-        return to_host(await this._drive_async(steps(this.machine, plan), ex, main), this.poll);
+        const turn = this._turn();
+        return to_host(await this._drive_async(steps(this.machine, plan, null, turn), ex, main, null, turn), this.poll);
       } catch (e) {
         if (e instanceof Cancelled) throw new Fault("cancelled", "the execution was aborted by the embedder");
         throw e;
       } finally {
         if (on_abort !== null) signal.removeEventListener("abort", on_abort);
-        const waits = this._end(ex);
-        if (waits.length) await Promise.allSettled(waits);    // asynchronous releases (handle table) still run
-        const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
-        if (pending.length) await Promise.allSettled(pending);
+        try {
+          const waits = this._end(ex);
+          if (waits.length) await Promise.allSettled(waits);    // asynchronous releases (handle table) still run
+          const pending = ex.tasks.filter(p => p.task !== null && !p.task.finished).map(p => p.task.done);
+          if (pending.length) await Promise.allSettled(pending);
+        } finally {
+          this._live.delete(ex);        // only now: its releases (of its providers' streams) have run
+        }
       }
     }
 
@@ -9741,6 +11360,7 @@
       const ex = new Execution(context === undefined ? null : context, L.runtime._limit(max_effects));
       ex.is_async = is_async;
       ex.rt = this;
+      this._live.add(ex);
       return ex;
     }
 
@@ -9783,7 +11403,8 @@
         try {
           if (task.cancelled) throw new Cancelled();
           // settled in the step that finishes it (as an asyncio task is): a cancel can't come in between
-          await this._drive_async(steps(this.machine, m, state), ex, task, v => p.settle(["ok", v]));
+          const turn = this._turn();
+          await this._drive_async(steps(this.machine, m, state, turn), ex, task, v => p.settle(["ok", v]), turn);
         } catch (f) {
           if (f instanceof Fault) p.settle(["err", f]);
           else if (f instanceof Cancelled) p.settle(["cancelled"]);
@@ -9820,7 +11441,13 @@
       }
     }
 
-    async _drive_async(gen, ex, task = null, settle = null) {
+    /* A driver's time slice (spec/embedding.md §5), or null when the embedder turned slicing off. */
+    _turn() {
+      const s = this.slice;
+      return s === null || s === undefined ? null : new Turn(s);
+    }
+
+    async _drive_async(gen, ex, task = null, settle = null, turn = null) {
       const { _advance, _Done, _internal } = L.runtime;
       let send = null, thr = null;
       try {
@@ -9831,12 +11458,25 @@
             return req.value;
           }
           send = thr = null;
+          if (req === PAUSE) {
+            await _wait(task, macrotask());     // the slice is spent: other tasks, timers and I/O run
+            if (task !== null && task.cancelled) throw new Cancelled();
+            turn.reset();
+            continue;
+          }
           try {
             try {
               let r = req instanceof Approval ? this._approve(req, ex) : this._request(req, ex);
               if (is_thenable(r)) {
                 r = await _wait(task, r);
                 if (task !== null && task.cancelled) throw new Cancelled();    // cancelled while it resumed
+              }
+              if (turn !== null && turn.spent()) {
+                // invocations answered without waiting (sync handlers, promises already settled) only let
+                // microtasks run: a long run of them yields too
+                await _wait(task, macrotask());
+                if (task !== null && task.cancelled) throw new Cancelled();
+                turn.reset();
               }
               send = r;
             } catch (e) {
@@ -9901,8 +11541,11 @@
       }
       const cmd = this.host !== null ? this.host.command_named(req.name) : null;
       if (cmd === null) throw new Fault("no_command", `this host has no command ${req.name}`);
+      if (this.names.ambiguous.size)
+        this._unambiguous(req.args);      // said as such, before a signature's Ref<T> refuses it as a mismatch
       let args = this.machine.call(T.CHECK, [req.args, cmd.input, `${req.name}: input`]);
       let op = this.ops.get(req.name);
+      if (op !== undefined) ex.used.add(op.provider);
       if (op === undefined) {                        // a plain Host's command
         op = new Operation(req.name, "", req.name, [], false, null, cmd);
         const resources = Array.from(args.keys()).sort(cp_compare).map(k => args.get(k)).filter(v => v instanceof RefValue);
@@ -9921,7 +11564,8 @@
       [args, resources] = this._targets(op, args, this._authority(ex, req.state));
       this._check(ex, req.state, op, args, resources);
       const kwargs = new Map();
-      for (const [k, v] of args) kwargs.set(k, v instanceof Bytes ? v.data : to_host(v, this.poll));
+      for (const [k, v] of args)
+        kwargs.set(k, v instanceof Bytes ? v.data : this.names.to_local(op.provider, to_host(v, this.poll)));
       const auth = new Auth(op, [args, resources], req.state, ex.context);
       const ectx = new EffectContext(this, ex, op, req.state);
       let r;
@@ -9933,6 +11577,27 @@
       }
       return this._finish(cmd, r, req.name, [ex, auth], ex);
     }
+
+    /* The fault `ambiguous` if a reference in Lisse value x names its type by an ambiguous short name. */
+    _unambiguous(x) {
+      const RefValue = L.host.RefValue;
+      const work = [x];
+      let seen = 0;
+      while (work.length && seen < 100000) {
+        const y = work.pop();
+        seen += 1;
+        if (y instanceof Map) work.push(...y.values());
+        else if (Array.isArray(y)) work.push(...y);
+        else if (y instanceof Tagged) { if (y.value !== NOPAY) work.push(y.value); }
+        else if (y instanceof RefValue) {
+          this.names.resolve(y.type);
+          work.push(y.ref);
+        }
+      }
+    }
+
+    /* The canonical name a spelling names (itself if it names no registered type; ambiguous: the fault). */
+    _tname(name) { return this.names.resolve(name) || name; }
 
     _check(ex, state, op, args, resources) {
       const d = this._decide(ex, state, op, args, resources);
@@ -9984,6 +11649,7 @@
         if (is_raw(r)) r = new Bytes(r);
         if (r instanceof Bytes) return this.machine.call(T.CHECK, [r, cmd.output, `${cmd.name}: output (the host's fault)`]);
       }
+      if (live !== null) r = this.names.from_local(live[1].op.provider, r);     // its own short names: its own types
       let v = from_host(this.machine, r, cmd.output, `${cmd.name}: output`);
       v = this.machine.call(T.CHECK, [v, cmd.output, `${cmd.name}: output (the host's fault)`]);
       if (live !== null) this._adopt(live[1].op.provider, v, live[0], live[1].state);
@@ -9995,7 +11661,8 @@
   function _info_native(rt) {
     function info(t) {
       if (typeof t !== "string") throw new Fault("type", `resource.info: expected a resource type (Str), got ${describe(t)}`);
-      const i = rt.rinfo.get(t);
+      t = rt.names.resolve(t);
+      const i = t !== null ? rt.rinfo.get(t) : undefined;
       if (i === undefined) return NONE;
       const ifaces = new Set(i.interfaces || []);
       for (const k of rt.registry.impls.keys()) {
@@ -10004,7 +11671,8 @@
       }
       return new Tagged("some", new Map([["hierarchical", (i.parent !== null && i.parent !== undefined) || rt.conv.has(t)],
         ["identity", i.identity || "location"], ["interfaces", Array.from(ifaces).sort(cp_compare)],
-        ["provider", i.provider || ""], ["runtime", !!i.runtime]]));
+        ["provider", i.provider || ""], ["runtime", !!i.runtime], ["name", t],
+        ["qualified", rt.names.qualified.has(t) ? rt.names.qualified.get(t) : t]]));
     }
     return new Native("resource.info", [["type", true]], info, false);
   }
@@ -10022,22 +11690,24 @@
     throw new Fault("internal", "a provider's operation is run by the runtime, not through the Host");
   }
 
-  function _pure_native(name, e, host) {
+  /* A provider's pure function as a Native. env: the signature environment (its Ref reads the provider's own short
+     names first); names, provider: the provider boundary's renaming (§5.1); alive: the registration check. */
+  function _pure_native(name, e, env, names, provider, alive = null) {
     const { read_type } = L.host;
-    const env = host.domain !== null ? new Map([["ref", host.values().get("ref")], ["Ref", host.values().get("Ref")]]) : null;
     const it = read_type(e.input, `${name}: input`, env);
     const ot = read_type(e.output, `${name}: output`, env);
     const fn = e.handler;
     const fields = it.ctor === "Record" ? Array.from(it.args[0].keys()) : [];
     function* gen(...args) {
+      if (alive !== null) alive(name);
       let rec = new Map();
-      fields.forEach((f, i) => rec.set(f, args[i]));
+      fields.forEach((f, i) => { if (args[i] !== NOPAY) rec.set(f, args[i]); });     // an optional field not given is absent
       rec = yield new Call(T.CHECK, [rec, it, `${name}: input`]);
       const host_args = new Map();
-      for (const [k, v] of rec) host_args.set(k, to_host(v));
+      for (const [k, v] of rec) host_args.set(k, names.to_local(provider, to_host(v)));
       let out;
       try {
-        out = fn(host_args);
+        out = names.from_local(provider, fn(host_args));
         _refuse(out);                 // a promise isn't data (the fault contract below), never left unhandled
       } catch (ex) {
         if (ex instanceof Fault) throw ex;
@@ -10049,7 +11719,7 @@
     return new Native(name, fields.map(f => [f, !it.args[1].has(f)]), gen, true);
   }
 
-  L.hosting = { STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, _std, std_env, Hosting, Cancelled, Task, sleep,
+  L.hosting = { TypeNames, STD_NAMESPACES, StdOp, STD_OPS, _STD_DECL, _std_ops, _std, std_env, Hosting, Cancelled, Task, sleep,
     urlsplit, unquote, _item_in, _item_out, _reauthorize, _natives, HANDLE_TYPE, CHAIN_MAX, refusal, _iface_id, _State,
     _abandon, _refuse, _info_native, _provenance, _exmsg };
 })();
@@ -10067,7 +11737,7 @@
   const { Fault, Tagged, NONE, NOPAY, Extension, describe, well_formed, norm, cp_compare } = L.values;
   const T = L.types;
   const R = L.refs;
-  const { Invocation, State, steps, to_host, H } = L.plans;
+  const { Invocation, State, as_plan, steps, to_host, H } = L.plans;
   const { is_rec, rec_keys, rec_get, is_thenable } = H;
   const { Context, Execution, Operation, StreamHandle, Watch, TaskPromise, Handle, Bytes, END, _then } = L.extension;
   const HS = L.hosting;
@@ -10141,11 +11811,16 @@
       return e;
     }
 
-    /* Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity). */
-    ending(lifetime) {
-      const out = Array.from(this.entries.values()).filter(e => e.lifetime[0] === lifetime[0] && e.lifetime[1] === lifetime[1]);
+    /* Remove and give the entries pred(entry) holds for. */
+    take(pred) {
+      const out = Array.from(this.entries.values()).filter(pred);
       for (const e of out) this.entries.delete(_key(e.ref));
       return out;
+    }
+
+    /* Remove and give the entries whose lifetime is `lifetime` (kind, owner object, compared by identity). */
+    ending(lifetime) {
+      return this.take(e => e.lifetime[0] === lifetime[0] && e.lifetime[1] === lifetime[1]);
     }
 
     remove(e) { this.entries.delete(_key(e.ref)); }
@@ -10265,16 +11940,19 @@
     },
 
     /* End a handle: a runtime resource's provider is told; a live handle is closed (a writer aborted). Gives the
-       promises of asynchronous releases. */
-    _release_entry(e) {
+       promises of asynchronous releases. tables: {rinfo, names} to read the resource type's release and names from
+       (unregister gives the ones its provider was registered with; null: the current ones). */
+    _release_entry(e, tables = null) {
       e.released = true;
       const out = [];
       try {
         let r = null;
         if (e.kind === "resource") {
-          const info = this.rinfo.get(e.ref.type);
+          const t = tables === null ? this : tables;
+          const info = t.rinfo.get(e.ref.type);
           const f = info !== undefined ? info.release : null;
-          if (f !== null && f !== undefined) r = f(typeof e.ref.ref !== "string" ? R.to_host(e.ref.ref) : e.ref.ref);
+          if (f !== null && f !== undefined)
+            r = f(typeof e.ref.ref !== "string" ? t.names.to_local(info.provider, R.to_host(e.ref.ref)) : e.ref.ref);
         } else {
           const h = e.obj;
           if (h instanceof StreamHandle && !h.closed) {
@@ -10364,12 +12042,13 @@
       let st, vias = [];
       try {
         if (!(ref instanceof RefValue)) ref = new RefValue(ref[0], R.from_host(ref[1], "a reference"));
+        ref = this.names.from_local(op.provider, ref);      // its own short names: its own types
         st = this._nested_state(ectx, authority, false);
         const own = this.rtypes.has(ref.type) && this.rtypes.get(ref.type)[0] === op.provider && !R.nested(ref.ref).length;
         ref = own ? ref : this._canonical(ref);
         this._usable(ref, this._authority(ex, st));
         for (let v of via || []) {
-          if (!(v instanceof RefValue)) v = new RefValue(v[0], v[1]);
+          v = this.names.from_local(op.provider, v instanceof RefValue ? v : new RefValue(v[0], v[1]));
           const mine = this.rtypes.has(v.type) && this.rtypes.get(v.type)[0] === op.provider && !R.nested(v.ref).length;
           vias.push(mine ? v : this._canonical(v));     // its own references as it gives them (E7)
         }
@@ -10383,6 +12062,7 @@
     },
 
     _run_ext(ex, m, st) {
+      m = as_plan(m);
       if (!(m instanceof Extension)) throw new Fault("type", `expected an Extension, got ${describe(m)}`);
       if (ex.is_async) return this._drive_async(steps(this.machine, m, st), ex);
       return this._drive_sync(steps(this.machine, m, st), ex);
@@ -10393,26 +12073,26 @@
       if (ex.done) throw new Fault("cancelled", "the execution has ended");
       if (typeof name !== "string") throw new Fault("type", "an operation is named by its full name (\"ns.op\")");
       const st = this._nested_state(ectx, authority);
-      const vals = _host_in(this, args, ex);
+      const pid = ectx._op.provider;
+      const vals = _host_in(this, this.names.from_local(pid, args), ex);
       const op = this.ops.get(name);
       let r;
-      if (op !== undefined && op.command === null) {       // a composite: a Lisse function of one argument
+      if (op !== undefined && op.command === null) {       // a composite: given the record, as a native operation is
         const dot = name.lastIndexOf(".");
         const fn = this._env.get(name.slice(0, dot)).get(name.slice(dot + 1));
-        const arg = vals.size === 1 && vals.has("of") ? vals.get("of") : vals;
-        r = this._run_ext(ex, this.machine.call(fn, [arg]), st);
+        r = this._run_ext(ex, this.machine.call(fn, [vals]), st);
       } else {
         if (_std_ops().has(name) || op === undefined) throw new Fault("no_command", `this host has no provider operation ${name}`);
         r = this._request(new Invocation(name, vals, st), ex);
       }
-      return _then(r, _out_host);
+      return _then(r, v => this.names.to_local(pid, _out_host(v)));
     },
 
     _nested_resolve(ectx, iface, ref) {
       const RefValue = L.host.RefValue;
       iface = _iface_id(iface);
       if (!(ref instanceof RefValue)) throw new Fault("type", `resolve: expected a Ref, got ${describe(ref)}`);
-      const found = this.registry.find(iface, ref.type);
+      const found = this.registry.find(iface, this._tname(this.names.from_local(ectx._op.provider, ref).type));
       if (found === null) throw new Fault("no_implementation", `nothing implements ${iface} for ${ref.type}`);
       const out = new Map();
       for (const k of Array.from(found[1].keys()).sort(cp_compare)) {
@@ -10434,7 +12114,7 @@
       const ex = ectx._exec;
       const st = this._entered(ectx);
       const r = _std_ops().get("interfaces.discover").handler(this, ex, st,
-        new Map([["args", _host_in(this, args, ex)], ["interface", iface]]));
+        new Map([["args", _host_in(this, this.names.from_local(ectx._op.provider, args), ex)], ["interface", iface]]));
       const by_handler = new Map();
       for (const [n, o] of this.ops) if (o.command === null) by_handler.set(o.handler, n);
       return _then(r, ds => ds.map(d => new Map(Array.from(d, ([k, v]) =>
@@ -10445,8 +12125,10 @@
       const ex = ectx._exec;
       const st = this._entered(ectx);
       const std = _std_ops().get(name);
-      const a = this.machine.call(T.CHECK, [_host_in(this, args, ex), std.command.input, `${name}: input`]);
-      return _then(std.handler(this, ex, st, a), _out_host);
+      const pid = ectx._op.provider;
+      const a = this.machine.call(T.CHECK, [_host_in(this, this.names.from_local(pid, args), ex), std.command.input,
+        `${name}: input`]);
+      return _then(std.handler(this, ex, st, a), v => this.names.to_local(pid, _out_host(v)));
     },
 
     _stream_of(ex, h) {
@@ -10462,11 +12144,12 @@
       if (method === "read") {
         return _then(ops.get("stream.read").handler(this, ex, st, new Map([["stream", h]])), o => {
           if (o === NONE || (o instanceof Tagged && o.value === NOPAY)) return END;
-          return o.value instanceof Bytes ? o.value : _out_host(o.value);
+          return o.value instanceof Bytes ? o.value : this.names.to_local(ectx._op.provider, _out_host(o.value));
         });
       }
       if (method === "write")
-        return ops.get("stream.write").handler(this, ex, st, new Map([["item", _host_in(this, other, ex)], ["stream", h]]));
+        return ops.get("stream.write").handler(this, ex, st,
+          new Map([["item", _host_in(this, this.names.from_local(ectx._op.provider, other), ex)], ["stream", h]]));
       if (method === "close") return ops.get("stream.close").handler(this, ex, st, new Map([["stream", h]]));
       if (method === "abort") {
         if (h.closed) return null;
@@ -10483,10 +12166,11 @@
       const ex = ectx._exec;
       if (!(w instanceof Watch) || !ex.sees(w)) throw new Fault("closed", "not a watch of this execution");
       const ops = _std_ops();
+      const out = v => this.names.to_local(ectx._op.provider, _out_host(v));
       if (after === null || after === undefined)
-        return _out_host(ops.get("watch.snapshot").handler(this, ex, ectx._state, new Map([["watch", w]])));
+        return out(ops.get("watch.snapshot").handler(this, ex, ectx._state, new Map([["watch", w]])));
       return _then(ops.get("watch.next").handler(this, ex, ectx._state, new Map([["after", after], ["watch", w]])),
-        _out_host);
+        out);
     },
 
     // composites and provider authority in Lisse -----------------------------------------------------------------
@@ -10533,6 +12217,14 @@
     const tok = a.get("token");
     if (!(tok instanceof _FrameToken)) throw new Fault("type", "a frame needs the host's token");
     const ctx = rt._authority(ex, st);
+    if (st && st.restrictions.length && rt.grants.has(_gkey(tok.provider, tok.local))) {
+      // a composite with a grant of its own may act outside the restrictions around it (extension.as_provider drops
+      // them: authorities never merge), so they decide its entry, as an operation (its declared readonly and
+      // action); without a grant every invocation it makes is decided under them anyway
+      const op = rt.ops.get(tok.full);
+      if (op === undefined || rt._decide(ex, st, op, new Map(), [], null, false, [], false, true) !== "allow")
+        throw new Fault("denied", `${tok.full} is denied by a restriction around it (it has authority of its own)`);
+    }
     const frame = { provider: tok.provider, operation: tok.full, principal: _principal(ctx), token: tok };
     return rt._run_ext(ex, a.get("computation"), (st || new State()).enter(frame));
   });
@@ -10582,11 +12274,15 @@
   }
 
   _std("resource.convert", (rt, ex, st, a) => {
-    const ref = _ref_arg(a.get("ref"), "resource.convert"), to = a.get("to");
+    const ref = _ref_arg(a.get("ref"), "resource.convert"), to = rt._tname(a.get("to"));
     const c = rt._canon(ref);
     let cands = (rt.conv.get(to) || []).filter(([, src]) => src === c.type || rt._implements(c.type, src));
     if (cands.length > 1) {
-      const want = rt.registry.prefer.get(JSON.stringify(["convert:" + to, c.type]));
+      let want;
+      for (const t of rt.names.spellings(to)) {
+        want = rt.registry.preferred("convert:" + t, c.type);
+        if (want !== undefined) break;
+      }
       cands = cands.filter(x => x[0] === want);
       if (cands.length !== 1) throw new Fault("ambiguous", `several conversions of ${c.type} to ${to} and no preference`);
     }
@@ -10602,6 +12298,7 @@
   function _handle_op(rt, ex, st, name, action, ref, args, owner_only = true) {
     const ctx = rt._authority(ex, st);
     const op = new Operation(name, "std", action, ["ref"], false, null, null);
+    ref = new L.host.RefValue(rt._tname(ref.type), ref.ref);     // a qualified spelling names the same handle
     const info = rt.rinfo.get(ref.type);
     const e = info !== undefined && info.runtime ? rt.table.get(ref) : null;
     if (e === null || !(owner_only ? e.is_owner(ctx) : e.accessible(ctx))) throw new Fault("denied", refusal(op, "deny"));
@@ -10724,19 +12421,29 @@
   const { Fault, cp_compare, well_formed, FATAL } = L.values;
   const { Env } = L.machine;
   const T = L.types;
-  const { steps, Invocation, from_host, to_host, H } = L.plans;
+  const { steps, Invocation, from_host, to_host, H, SLICE } = L.plans;
   const { Host, HostCall } = L.host;
   const { is_rec, rec_keys, rec_has, rec_get, is_thenable, js_type, lib_has, lib_get } = H;
 
-  /* new Runtime(host = null, {poll, modules, audit} = {}). host: a Host (or null: no commands); its environment
-     (namespaces, domain) is read once, here. modules: a loader, name -> source | module envelope | null
+  /* new Runtime(host = null, {poll, modules, audit, slice, clock} = {}). host: a Host (or null: no commands); its
+     environment (namespaces, domain) is read once, here. slice: seconds of work an execute_async (and each task it
+     spawns) does before letting the event loop run (null: never; default 0.01). clock: what time.now reads, a
+     function giving seconds since 1970 (default the system's, Date.now() / 1000; a fixed one for tests and
+     reproducible runs); an attribute, as slice is. modules: a loader, name -> source | module envelope | null
      (spec/modules.md), e.g. DictLoader({...}) or DirectoryLoader(path). */
+  const system_clock = () => Date.now() / 1000;
+
   class Runtime extends L.hosting.Hosting {
-    constructor(host = null, { poll = null, modules = null, audit = null } = {}) {
+    constructor(host = null, { poll = null, modules = null, audit = null, slice = SLICE, clock = system_clock } = {}) {
       super();
       if (host !== null && host !== undefined && !(host instanceof Host)) throw new TypeError("host must be a Lisse Host");
       this.host = host === undefined ? null : host;
       this.poll = poll;
+      if (slice !== null && !(typeof slice === "number" && slice >= 0))
+        throw new TypeError("slice must be a non-negative number of seconds, or null");
+      this.slice = slice;      // execute_async lets the event loop run every `slice` seconds of work (spec/embedding.md §5)
+      if (typeof clock !== "function") throw new TypeError("clock must be a function giving seconds since 1970");
+      this.clock = clock;      // what time.now reads (spec/text.md §7)
       this._hosting_init(this.host);
       this._env = this.host !== null ? this.host.values() : new Map();
       for (const [ns, rec] of this._std_env) {
@@ -11264,11 +12971,11 @@
 // ---- js/lisse/prelude.js
 /* GENERATED by tools/js_prelude.py from lisse/prelude.lis: do not edit. Run `python3 tools/js_prelude.py`
  * after changing the prelude (tests/test_js.py checks this file is current). */
-(function () { (globalThis.Lisse || (globalThis.Lisse = {})).PRELUDE_AST = ["letrec",{"derive_apply":["fn",["d","mf","mx"],[["get","d",["quote","flat_map"]],"mf",["fn",["f"],[["op","d",["quote","map"]],"mx","f"]]]],"derive_map":["fn",["d","m","f"],[["get","d",["quote","flat_map"]],"m",["fn",["x"],[["get","d",["quote","pure"]],["f","x"]]]]],"derive_product":["fn",["d","a","b"],[["get","d",["quote","flat_map"]],"a",["fn",["x"],[["op","d",["quote","map"]],"b",["fn",["y"],["list","x","y"]]]]]],"op":["fn",["d","name"],["operation","d","name"]]},{"private":{"derive_apply":"derive_apply","derive_map":"derive_map","derive_product":"derive_product"},"public":{"flatten_m":["fn",["mm",{"default":null,"name":"ctx"}],["flat_map","mm",["fn",["m"],"m"],"ctx"]],"fold_m":["fn",["xs","init","f","ctx"],["reduce","xs",["pure","ctx","init"],["fn",["acc","x"],["flat_map","acc",["fn",["a"],["f","a","x"]],"ctx"]]]],"lift2":["fn",["f","a","b",{"default":null,"name":"ctx"}],["map",["product","a","b","ctx"],["fn",["pair"],["match","pair",[["list","x","y"],["f","x","y"]]]],"ctx"]],"map_m":["fn",["xs","f","ctx"],["traverse","xs","f","ctx"]]}}]; })();
+(function () { (globalThis.Lisse || (globalThis.Lisse = {})).PRELUDE_AST = ["letrec",{"derive_apply":["fn",["d","mf","mx"],[["get","d",["quote","flat_map"]],"mf",["fn",["f"],[["op","d",["quote","map"]],"mx","f"]]]],"derive_map":["fn",["d","m","f"],[["get","d",["quote","flat_map"]],"m",["fn",["x"],[["get","d",["quote","pure"]],["f","x"]]]]],"derive_product":["fn",["d","a","b"],[["get","d",["quote","flat_map"]],"a",["fn",["x"],[["op","d",["quote","map"]],"b",["fn",["y"],["list","x","y"]]]]]],"op":["fn",["d","name"],["operation","d","name"]]},["let",{"parse_lib":["let",{"none_yet":{"expected":["list"],"pos":-1}},["let",{"failed":["fn",["pos","what"],["err",{"expected":["list","what"],"pos":"pos"}]]},["let",{"farthest":["fn",["a","b"],["if",["gt",["get","a",["quote","pos"]],["get","b",["quote","pos"]]],"a",["if",["gt",["get","b",["quote","pos"]],["get","a",["quote","pos"]]],"b",{"expected":["unique",["add",["get","a",["quote","expected"]],["get","b",["quote","expected"]]]],"pos":["get","a",["quote","pos"]]}]]]},["let",{"good":["fn",["v","pos","far"],["ok",{"far":"far","pos":"pos","value":"v"}]]},["let",{"re":["fn",["pattern"],["fn",["s","pos"],["match",[["get","regex",["quote","match_at"]],"pattern","s","pos"],[["tag","some","m"],["good",["get","m",["quote","text"]],["get","m",["quote","end"]],"none_yet"]],[["tag","none"],["failed","pos",["add",["add",["quote","/"],"pattern"],["quote","/"]]]]]]]},["let",{"lit":["fn",["word"],["let",{"p":["re",[["get","regex",["quote","escape"]],"word"]]},["let",{"what":["add",["add",["quote","\""],"word"],["quote","\""]]},["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","r"],["ok","r"]],[["tag","err","_"],["failed","pos","what"]]]]]]]},["let",{"succeed":["fn",["v"],["fn",["s","pos"],["good","v","pos","none_yet"]]]},["let",{"fail_with":["fn",["what"],["fn",["s","pos"],["failed","pos","what"]]]},["let",{"map_p":["fn",["p","f"],["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","r"],["good",["f",["get","r",["quote","value"]]],["get","r",["quote","pos"]],["get","r",["quote","far"]]]],["e","e"]]]]},["let",{"bind_p":["fn",["p","f"],["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","r"],["match",[["f",["get","r",["quote","value"]]],"s",["get","r",["quote","pos"]]],[["tag","ok","q"],["good",["get","q",["quote","value"]],["get","q",["quote","pos"]],["farthest",["get","r",["quote","far"]],["get","q",["quote","far"]]]]],[["tag","err","e"],["err",["farthest",["get","r",["quote","far"]],"e"]]]]],["e","e"]]]]},["let",{"seq":["fn",["ps"],["fn",["s","pos"],["letrec",{"go":["fn",["i","at","acc","far"],["if",["eq","i",["len","ps"]],["good","acc","at","far"],["match",[["get","ps","i"],"s","at"],[["tag","ok","r"],["go",["add","i",1],["get","r",["quote","pos"]],["add","acc",["list",["get","r",["quote","value"]]]],["farthest","far",["get","r",["quote","far"]]]]],[["tag","err","e"],["err",["farthest","far","e"]]]]]]},["go",0,"pos",["list"],"none_yet"]]]]},["let",{"alt":["fn",["ps"],["fn",["s","pos"],["letrec",{"go":["fn",["i","best"],["if",["eq","i",["len","ps"]],["err","best"],["match",[["get","ps","i"],"s","pos"],[["tag","ok","r"],["good",["get","r",["quote","value"]],["get","r",["quote","pos"]],["farthest","best",["get","r",["quote","far"]]]]],[["tag","err","e"],["go",["add","i",1],["farthest","best","e"]]]]]]},["go",0,"none_yet"]]]]},["let",{"many":["fn",["p"],["fn",["s","pos"],["letrec",{"go":["fn",["at","acc","far"],["match",["p","s","at"],[["tag","ok","r"],["if",["eq",["get","r",["quote","pos"]],"at"],["good","acc","at",["farthest","far",["get","r",["quote","far"]]]],["go",["get","r",["quote","pos"]],["add","acc",["list",["get","r",["quote","value"]]]],["farthest","far",["get","r",["quote","far"]]]]]],[["tag","err","e"],["good","acc","at",["farthest","far","e"]]]]]},["go","pos",["list"],"none_yet"]]]]},["let",{"many1":["fn",["p"],["bind_p","p",["fn",["x"],["map_p",["many","p"],["fn",["xs"],["add",["list","x"],"xs"]]]]]]},["let",{"optional":["fn",["p"],["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","r"],["good",["some",["get","r",["quote","value"]]],["get","r",["quote","pos"]],["get","r",["quote","far"]]]],[["tag","err","e"],["good","none","pos","e"]]]]]},["let",{"left":["fn",["p","q"],["map_p",["seq",["list","p","q"]],["fn",["r"],["get","r",0]]]]},["let",{"right":["fn",["p","q"],["map_p",["seq",["list","p","q"]],["fn",["r"],["get","r",1]]]]},["let",{"sep_by1":["fn",["p","sep"],["bind_p","p",["fn",["x"],["map_p",["many",["right","sep","p"]],["fn",["xs"],["add",["list","x"],"xs"]]]]]]},["let",{"sep_by":["fn",["p","sep"],["alt",["list",["sep_by1","p","sep"],["succeed",["list"]]]]]},["let",{"label":["fn",["p","what"],["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","r"],["ok","r"]],[["tag","err","e"],["if",["eq",["get","e",["quote","pos"]],"pos"],["failed","pos","what"],["err","e"]]]]]]},["let",{"not_p":["fn",["p",{"default":["quote","something else"],"name":"what"}],["fn",["s","pos"],["match",["p","s","pos"],[["tag","ok","_"],["failed","pos","what"]],[["tag","err","_"],["good",null,"pos","none_yet"]]]]]},["let",{"end":["fn",["s","pos"],["if",["eq","pos",["len","s"]],["good",null,"pos","none_yet"],["failed","pos",["quote","the end"]]]]},["let",{"ws":["re",["quote","\\s*"]]},["let",{"number":["label",["bind_p",["re",["quote","[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?"]],["fn",["t"],["match",["parse_num","t"],[["tag","some","v"],["succeed","v"]],[["tag","none"],["fail_with",["quote","a finite number"]]]]]],["quote","a number"]]},{"alt":"alt","between":["fn",["open","p","close"],["left",["right","open","p"],"close"]],"bind":"bind_p","end":"end","fail":"fail_with","label":"label","lazy":["fn",["f"],["fn",["s","pos"],[["f"],"s","pos"]]],"left":"left","lit":"lit","many":"many","many1":"many1","map":"map_p","not":"not_p","number":"number","optional":"optional","re":"re","right":"right","run":["fn",["p","s"],["match",[["left","p","end"],"s",0],[["tag","ok","r"],["ok",["get","r",["quote","value"]]]],[["tag","err","e"],["let",{"exp":["sort",["unique",["get","e",["quote","expected"]]]]},["err",{"expected":"exp","message":["add",["add",["add",["quote","expected "],["join","exp",["quote"," or "]]],["quote"," at "]],["str",["get","e",["quote","pos"]]]],"pos":["get","e",["quote","pos"]]}]]]]],"sep_by":"sep_by","sep_by1":"sep_by1","seq":"seq","succeed":"succeed","token":["fn",["p"],["left","p","ws"]],"ws":"ws"}]]]]]]]]]]]]]]]]]]]]]]]]},{"private":{"derive_apply":"derive_apply","derive_map":"derive_map","derive_product":"derive_product"},"public":{"flatten_m":["fn",["mm",{"default":null,"name":"ctx"}],["flat_map","mm",["fn",["m"],"m"],"ctx"]],"fold_m":["fn",["xs","init","f","ctx"],["reduce","xs",["pure","ctx","init"],["fn",["acc","x"],["flat_map","acc",["fn",["a"],["f","a","x"]],"ctx"]]]],"lift2":["fn",["f","a","b",{"default":null,"name":"ctx"}],["map",["product","a","b","ctx"],["fn",["pair"],["match","pair",[["list","x","y"],["f","x","y"]]]],"ctx"]],"map_m":["fn",["xs","f","ctx"],["traverse","xs","f","ctx"]],"parse":"parse_lib"}}]]; })();
 // ---- js/lisse/std.js
 /* GENERATED by tools/js_std.py from lisse/std/*.lis and lisse/hosting.py: do not edit. Run
  * `python3 tools/js_std.py` after changing them (tests/test_js_extension.py checks this file is current). */
-(function () { (globalThis.Lisse || (globalThis.Lisse = {})).STD_AST = {"as_provider_of":["fn",["t","cmd"],["fn",["m"],["cmd",{"computation":"m","token":"t"}]]],"bind1":["fn",["f","x"],["fn",[],["f","x"]]],"framed":["fn",["f","t","frame"],["fn",["x"],["frame",{"computation":["f","x"],"token":"t"}]]],"modules":{"async":["let",{"spawn":["fn",["m"],[["get","native",["quote","spawn"]],{"computation":"m"}]]},["let",{"await":["fn",["p"],[["get","native",["quote","await"]],{"promise":"p"}]]},["let",{"poll":["fn",["p"],[["get","native",["quote","poll"]],{"promise":"p"}]]},["let",{"cancel":["fn",["task"],[["get","task",["quote","cancel"]]]]},["let",{"sleep":["fn",["seconds"],[["get","native",["quote","sleep"]],{"seconds":"seconds"}]]},["let",{"race":["fn",["ms"],["let",{"%C1":["as_dictionary","Extension"]},[["get","%C1",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],[["get","%C1",["quote","flat_map"]],[["get","native",["quote","await_any"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}],["fn",["i"],[["get","%C1",["quote","flat_map"]],["traverse","tasks",["fn",["t"],[["get","t",["quote","cancel"]]]],"Extension"],["fn",["_"],["in_context","%C1",["await",["get",["get","tasks","i"],["quote","promise"]]]]]]]]]]]]},["let",{"all":["fn",["ms"],["let",{"%C2":["as_dictionary","Extension"]},[["get","%C2",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],["in_context","%C2",[["get","native",["quote","join"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}]]]]]]},["let",{"timeout":["fn",["m","seconds"],["race",["list","m",[["get","Extension",["quote","flat_map"]],["sleep","seconds"],["fn",["%x3"],[["get","native",["quote","timeout"]],{"seconds":"seconds"}]]]]]]},{"all":"all","await":"await","cancel":"cancel","poll":"poll","race":"race","sleep":"sleep","spawn":"spawn","timeout":"timeout"}]]]]]]]],"auth":["let",{"allow":["tag",["quote","allow"]]},["let",{"ask":["tag",["quote","ask"]]},["let",{"deny":["tag",["quote","deny"]]},["let",{"rank":["fn",["d"],["if",["eq","d","allow"],0,["if",["eq","d","ask"],1,2]]]},["let",{"intersect":["fn",["a","b"],["if",["gte",["rank","a"],["rank","b"]],["if",["eq",["rank","a"],2],"deny","a"],["if",["eq",["rank","b"],2],"deny","b"]]]},["let",{"allow_all":["fn",["%x1"],"allow"]},["let",{"deny_all":["fn",["%x2"],"deny"]},["let",{"both":["fn",["p","q"],["fn",["r"],["intersect",["p","r"],["q","r"]]]]},["let",{"all_of":["fn",["ps"],["fn",["r"],["reduce","ps","allow",["fn",["d","p"],["intersect","d",["p","r"]]]]]]},["let",{"when":["fn",["pred","d"],["fn",["r"],["if",["pred","r"],"d","deny"]]]},["let",{"rules":["fn",["rs"],["fn",["r"],["match",["find","rs",["fn",["x"],[["get","x",0],"r"]]],[["tag","some","x"],["get","x",1]],[["tag","none"],"deny"]]]]},["let",{"on_resources":["fn",["pred"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","resources"]],"pred"],true,false],false]]]},["let",{"under":["fn",["root"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","locations"]],["fn",["chain"],["any","chain",["fn",["l"],["eq","l","root"]]]]],true,false],false]]]},["let",{"any_under":["fn",["root"],["fn",["r"],["any",["get","r",["quote","locations"]],["fn",["chain"],["any","chain",["fn",["l"],["eq","l","root"]]]]]]]},["let",{"beneath":["fn",["root","d"],["fn",["r"],["if",[["under","root"],"r"],"d","deny"]]]},{"all_of":"all_of","allow":"allow","allow_all":"allow_all","any_under":"any_under","ask":"ask","beneath":"beneath","both":"both","deny":"deny","deny_all":"deny_all","intersect":"intersect","on_resources":"on_resources","rank":"rank","rules":"rules","under":"under","when":"when"}]]]]]]]]]]]]]]],"extension":["let",{"pure":["fn",["x"],[["get","Extension",["quote","pure"]],"x"]]},["let",{"map":["fn",["m","f"],[["get","Extension",["quote","map"]],"m","f"]]},["let",{"flat_map":["fn",["m","f"],[["get","Extension",["quote","flat_map"]],"m","f"]]},["let",{"sequence":["fn",["ms"],[["get","Extension",["quote","sequence"]],"ms"]]},["let",{"restrict":["fn",["policy","m"],[["get","Extension",["quote","restrict"]],"policy","m"]]},["let",{"sudo":["fn",["m"],[["get","Extension",["quote","sudo"]],"m"]]},["let",{"seq":["fn",["m","k"],[["get","Extension",["quote","flat_map"]],"m",["fn",["%x1"],"k"]]]},["let",{"as_provider":["fn",["m"],[["get","native",["quote","as_provider"]],{"computation":"m","token":null}]]},{"as_provider":"as_provider","flat_map":"flat_map","map":"map","pure":"pure","restrict":"restrict","seq":"seq","sequence":"sequence","sudo":"sudo"}]]]]]]]],"handle":["let",{"promote":["fn",["r",{"default":["quote","context"],"name":"lifetime"}],[["get","native",["quote","promote"]],{"lifetime":"lifetime","ref":"r"}]]},["let",{"share":["fn",["r","principal"],[["get","native",["quote","share"]],{"principal":"principal","ref":"r"}]]},["let",{"unshare":["fn",["r","principal"],[["get","native",["quote","unshare"]],{"principal":"principal","ref":"r"}]]},["let",{"transfer":["fn",["r","principal"],[["get","native",["quote","transfer"]],{"principal":"principal","ref":"r"}]]},["let",{"release":["fn",["r"],[["get","native",["quote","release"]],{"ref":"r"}]]},["let",{"info":["fn",["r"],[["get","native",["quote","info"]],{"ref":"r"}]]},["let",{"export":["fn",["h"],[["get","native",["quote","export"]],{"handle":"h"}]]},["let",{"import":["fn",["r"],[["get","native",["quote","import"]],{"ref":"r"}]]},{"export":"export","import":"import","info":"info","promote":"promote","release":"release","share":"share","transfer":"transfer","unshare":"unshare"}]]]]]]]],"interfaces":["let",{"interface":["fn",["id","shape",{"default":{},"name":"laws"}],{"id":"id","laws":"laws","shape":"shape"}]},["let",{"resolve":["fn",["i","ref"],["match","i",[{"id":"id","shape":"shape"},[["get","Extension",["quote","map"]],[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}],["fn",["d"],["let",{"s":["shape",["get","ref",["quote","type"]]]},["check","d",["if",["conforms","s","Map"],["Record","s",{"open":true}],"s"],["add",["add",["add",["quote","interfaces.resolve: "],"id"],["quote"," for "]],["get","ref",["quote","type"]]]]]]]],["_",[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}]]]]},["let",{"discover":["fn",["i",{"default":{},"name":"args"}],[["get","native",["quote","discover"]],{"args":"args","interface":"i"}]]},["let",{"laws":["fn",["i","r",{"default":{},"name":"sample"}],[["get","Extension",["quote","flat_map"]],["resolve","i","r"],["fn",["d"],["traverse",["keys",["or_else",["get_opt","i",["quote","laws"]],["fn",[],{}]]],["fn",["k"],[["get","Extension",["quote","map"]],["attempt",[["get",["get","i",["quote","laws"]],"k"],"d","sample"]],["fn",["x"],{"law":"k","result":"x"}]]],"Extension"]]]]},["let",{"law_text":["fn",["s"],["or_else",["get_opt","s",["quote","text"]],["fn",[],["quote","lisse: a law's test text"]]]]},["let",{"stable":["fn",["d","s"],[["get","Extension",["quote","flat_map"]],[["get","d",["quote","get"]]],["fn",["a"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["b"],["eq","a","b"]]]]]]},["let",{"Readable":["interface",["quote","std.content:Readable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]]}],{"stable":"stable"}]},["let",{"Writable":["interface",["quote","std.content:Writable"],["fn",["T"],{"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"accepts":["fn",["d","s"],[["get","Extension",["quote","map"]],[["get","d",["quote","set"]],{"text":["law_text","s"]}],["fn",["%x1"],true]]]}]},["let",{"Editable":["interface",["quote","std.content:Editable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]],"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"read_back":["fn",["d","s"],["let",{"t":["law_text","s"]},[["get","Extension",["quote","flat_map"]],[["get","d",["quote","set"]],{"text":"t"}],["fn",["%x2"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["g"],["eq","g","t"]]]]]]],"stable":"stable"}]},{"Editable":"Editable","Readable":"Readable","Writable":"Writable","discover":"discover","interface":"interface","law_text":"law_text","laws":"laws","resolve":"resolve","stable":"stable"}]]]]]]]]],"resource":["let",{"parent":["fn",["r"],[["get","native",["quote","parent"]],{"ref":"r"}]]},["let",{"ancestors":["fn",["r"],[["get","native",["quote","ancestors"]],{"ref":"r"}]]},["let",{"within":["fn",["r","root"],[["get","native",["quote","within"]],{"ref":"r","root":"root"}]]},["let",{"convert":["fn",["r","to"],[["get","native",["quote","convert"]],{"ref":"r","to":"to"}]]},["let",{"conversions":["fn",["r"],[["get","native",["quote","conversions"]],{"ref":"r"}]]},{"ancestors":"ancestors","conversions":"conversions","convert":"convert","parent":"parent","within":"within"}]]]]],"stream":["let",{"reader_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","read":["fn",[],[["get","native",["quote","read"]],{"stream":"h"}]]}]},["let",{"writer_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","write":["fn",["x"],[["get","native",["quote","write"]],{"item":"x","stream":"h"}]]}]},["let",{"of_list":["fn",["xs"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","pure"]],null]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["lt","i",["len","xs"]],[["get","Extension",["quote","map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x1"],["some",["get","xs","i"]]]],[["get","Extension",["quote","pure"]],"none"]]]]]}]]]},["let",{"s_map":["fn",["input","f"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["some",["f","x"]]],[["tag","none"],"none"]]]]]}]},["letrec",{"s_filter":["fn",["input","pred"],{"close":["get","input",["quote","close"]],"read":["fn",[],["letrec",{"go":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["if",["pred","x"],[["get","Extension",["quote","pure"]],"o"],["go"]]],[["tag","none"],[["get","Extension",["quote","pure"]],"none"]]]]]]},["go"]]]}]},["let",{"s_take":["fn",["input","n"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["gte","i","n"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x2"],"none"]],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x3"],[["get","input",["quote","read"]]]]]]]]]}]]]},["let",{"s_concat":["fn",["a","b"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":false}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","close"]]],["fn",["%x5"],[["get","b",["quote","close"]]]]]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["on_b"],["if","on_b",[["get","b",["quote","read"]]],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","_"],[["get","Extension",["quote","pure"]],"o"]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":true}],["fn",["%x4"],[["get","b",["quote","read"]]]]]]]]]]]]]}]]]},["let",{"collect":["fn",["input"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["go",["concat",["list","acc",["list","x"]]]]],[["tag","none"],[["get","Extension",["quote","pure"]],"acc"]]]]]]},["go",["list"]]]]},["let",{"fold":["fn",["input","init","step"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["match",["step","acc","x"],[["tag","more","a"],["go","a"]],[["tag","stop","a"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x6"],"a"]]]]],[["tag","none"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x7"],"acc"]]]]]]]},["go","init"]]]},["let",{"copy":["fn",["input","output"],["if",["if",["has","input",["quote","handle"]],["if",["has","output",["quote","handle"]],true,false],false],[["get","native",["quote","pipe"]],{"sink":["get","output",["quote","handle"]],"source":["get","input",["quote","handle"]]}],["letrec",{"go":["fn",["n"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],[["get","Extension",["quote","flat_map"]],[["get","output",["quote","write"]],"x"],["fn",["%x8"],["go",["add","n",1]]]]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","close"]]],["fn",["%x9"],[["get","Extension",["quote","map"]],[["get","output",["quote","close"]]],["fn",["%x10"],"n"]]]]]]]]]},["go",0]]]]},["let",{"map":"s_map"},["let",{"filter":"s_filter"},["let",{"take":"s_take"},["let",{"concat":"s_concat"},["let",{"Replayable":{"id":["quote","std.stream:Replayable"],"shape":["fn",["T"],{"open":["Fn",["list"],["Extension","Any"]]}]}},["let",{"Seekable":{"id":["quote","std.stream:Seekable"],"shape":["fn",["T"],{"open_at":["Fn",["list",{"offset":"Int"}],["Extension","Any"]]}]}},["let",{"Retained":{"id":["quote","std.stream:Retained"],"shape":["fn",["T"],{"bounds":["Fn",["list"],["Extension",{"end":"Int","start":"Int"}]],"tail":["Fn",["list",{"follow":"Bool","offset":"Int"}],["Extension","Any"]]}]}},{"Replayable":"Replayable","Retained":"Retained","Seekable":"Seekable","collect":"collect","concat":"concat","copy":"copy","filter":"filter","fold":"fold","map":"map","of_list":"of_list","reader_of":"reader_of","s_concat":"s_concat","s_filter":"s_filter","s_map":"s_map","s_take":"s_take","take":"take","writer_of":"writer_of"}]]]]]]]]]]]]]]]]],"ux":["let",{"failing":["fn",["code","message"],[["get","Extension",["quote","flat_map"]],[["get","Extension",["quote","pure"]],null],["fn",["%x1"],["fail",{"code":"code","message":"message"}]]]]},["let",{"defer":["fn",["f"],[["get","Extension",["quote","flat_map"]],[["get","Extension",["quote","pure"]],null],["fn",["%x2"],["f"]]]]},["let",{"slug":["fn",["title"],["lower",["replace",["trim","title"],["quote"," "],["quote","-"]]]]},["let",{"reads_only":["fn",["r"],["if",["get","r",["quote","readonly"]],["get","auth",["quote","allow"]],["get","auth",["quote","deny"]]]]},["let",{"Node":["Union",["Tag",["quote","ux_group"],"Any"],["Tag",["quote","ux_information"],"Any"],["Tag",["quote","ux_collection"],"Any"],["Tag",["quote","ux_action"],"Any"]]},["let",{"Callable":["refine","Any",["fn",["f"],["if",["eq",[["get","native",["quote","kind_of"]],"f"],["quote","function"]],true,["if",["eq",[["get","native",["quote","kind_of"]],"f"],["quote","operation"]],true,false]]]]},["let",{"common":{"description":"Str","hints":"Map","icon":"Str","id":"Str","title":"Str"}},["let",{"common_optional":["list",["quote","id"],["quote","description"],["quote","icon"],["quote","hints"]]},["let",{"fields":["fn",["label","r","own","optional"],["let",{"checked":["check","r",["Record",["merge","common","own"],{"optional":["concat",["list","common_optional","optional"]]}],"label"]},["let",{"c":["merge",{"hints":{},"id":["slug",["get","checked",["quote","title"]]]},"checked"]},["if",["eq",["get","c",["quote","id"]],["quote",""]],["fail",{"code":["quote","contract"],"message":["add","label",["quote",": an empty id (give an id, or a title with text)"]]}],"c"]]]]},["let",{"kind":["fn",["n"],["match","n",[["tag","ux_group","_"],["quote","group"]],[["tag","ux_information","_"],["quote","information"]],[["tag","ux_collection","_"],["quote","collection"]],[["tag","ux_action","_"],["quote","action"]],["_",["fail",{"code":["quote","type"],"message":["quote","ux: not an experience node"]}]]]]},["let",{"body":["fn",["n"],["match","n",[["tag","ux_group","r"],"r"],[["tag","ux_information","r"],"r"],[["tag","ux_collection","r"],"r"],[["tag","ux_action","r"],"r"],["_",["fail",{"code":["quote","type"],"message":["quote","ux: not an experience node"]}]]]]},["let",{"ids_unique":["fn",["label","nodes"],["let",{"ids":["map","nodes",["fn",["n"],["get",["body","n"],["quote","id"]]]]},["if",["eq",["len",["unique","ids"]],["len","ids"]],"nodes",["fail",{"code":["quote","ux"],"message":["add","label",["quote",": two children have the same id"]]}]]]]},["let",{"group":["fn",["r"],["let",{"c":["fields",["quote","ux.group"],"r",{"children":["List","Node"]},["list"]]},["tag",["quote","ux_group"],["merge","c",{"children":["ids_unique",["add",["quote","ux.group "],["get","c",["quote","id"]]],["get","c",["quote","children"]]]}]]]]},["let",{"information":["fn",["r"],["tag",["quote","ux_information"],["fields",["quote","ux.information"],"r",{"value":"Any"},["list"]]]]},["let",{"collection":["fn",["r"],["tag",["quote","ux_collection"],["fields",["quote","ux.collection"],"r",{"item":"Callable","items":"Any","key":"Callable"},["list",["quote","item"],["quote","key"]]]]]},["let",{"Input":["Record",{"default":"Any","description":"Str","options":"Any","title":"Str"},{"optional":["list",["quote","title"],["quote","description"],["quote","options"],["quote","default"]]}]},["let",{"action":["fn",["r"],["let",{"c":["merge",{"confirm":false,"inputs":{}},["fields",["quote","ux.action"],"r",{"confirm":"Bool","effect":"Callable","inputs":["Map","Input"]},["list",["quote","inputs"],["quote","confirm"]]]]},["let",{"names":["map",["get",["sig",["get","c",["quote","effect"]]],["quote","params"]],["fn",["p"],["get","p",["quote","name"]]]]},["let",{"unknown":["filter",["keys",["get","c",["quote","inputs"]]],["fn",["k"],["not",["any","names",["fn",["n"],["eq","n","k"]]]]]]},["if",["gt",["len","unknown"],0],["fail",{"code":["quote","contract"],"message":["add",["add",["add",["add",["add",["add",["quote","ux.action "],["get","c",["quote","id"]]],["quote",": inputs: no input "]],["join","unknown",["quote",", "]]],["quote"," (inputs: "]],["if",["eq",["len","names"],0],["quote","none"],["join","names",["quote",", "]]]],["quote",")"]]}],["tag",["quote","ux_action"],"c"]]]]]]},["let",{"as_kind":["fn",["n","k","label"],["if",["eq",["kind","n"],"k"],["body","n"],["fail",{"code":["quote","type"],"message":["add",["add",["add",["add","label",["quote",": expected "]],"k"],["quote",", got "]],["kind","n"]]}]]]},["let",{"read":["fn",["v"],["match",[["get","native",["quote","kind_of"]],"v"],[["quote","extension"],[["get","extension",["quote","restrict"]],"reads_only",[["get","Extension",["quote","flat_map"]],"v",["fn",["x"],["if",["eq",[["get","native",["quote","kind_of"]],"x"],["quote","watch"]],[["get","Extension",["quote","map"]],[["get","watch",["quote","snapshot"]],"x"],["fn",["s"],["get","s",["quote","value"]]]],[["get","Extension",["quote","pure"]],"x"]]]]]],[["quote","watch"],[["get","extension",["quote","restrict"]],"reads_only",[["get","Extension",["quote","map"]],[["get","watch",["quote","snapshot"]],"v"],["fn",["s"],["get","s",["quote","value"]]]]]],["_",[["get","Extension",["quote","pure"]],"v"]]]]},["let",{"inputs":["fn",["a"],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.inputs"]]},["map",["get",["sig",["get","r",["quote","effect"]]],["quote","params"]],["fn",["p"],["let",{"given":["if",["has",["get","r",["quote","inputs"]],["get","p",["quote","name"]]],["get",["get","r",["quote","inputs"]],["get","p",["quote","name"]]],{}]},["let",{"unresolved":["is_tag",["get","p",["quote","type"]],["quote","unresolved"]]},["merge",{"name":["get","p",["quote","name"]],"required":["if",["get","p",["quote","required"]],["if",["not",["has","given",["quote","default"]]],true,false],false],"title":["get","p",["quote","name"]],"type":["get","p",["quote","type"]],"type_name":["if","unresolved",["quote","Any"],["type_name",["get","p",["quote","type"]]]]},"given"]]]]]]]},["let",{"positional":["fn",["ins","full"],["get",["reduce","ins",{"args":["list"],"done":false},["fn",["acc","i"],["if",["if",["get","acc",["quote","done"]],true,["if",["not",["has","full",["get","i",["quote","name"]]]],true,false]],{"args":["get","acc",["quote","args"]],"done":true},{"args":["concat",["list",["get","acc",["quote","args"]],["list",["get","full",["get","i",["quote","name"]]]]]],"done":false}]]],["quote","args"]]]},["let",{"perform":["fn",["a",{"default":{},"name":"values"}],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.perform"]]},["let",{"ins":["inputs","a"]},["let",{"given":["check","values","Map",["quote","ux.perform: values"]]},["let",{"unknown":["filter",["keys","given"],["fn",["k"],["not",["any","ins",["fn",["i"],["eq",["get","i",["quote","name"]],"k"]]]]]]},["let",{"defaults":[["get","native",["quote","record"]],["map",["filter","ins",["fn",["i"],["has","i",["quote","default"]]]],["fn",["i"],["list",["get","i",["quote","name"]],["get","i",["quote","default"]]]]]]},["let",{"full":["merge","defaults","given"]},["let",{"missing":["filter","ins",["fn",["i"],["if",["get","i",["quote","required"]],["if",["not",["has","full",["get","i",["quote","name"]]]],true,false],false]]]},["if",["gt",["len","unknown"],0],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": no input "]],["join","unknown",["quote",", "]]]}],["if",["gt",["len","missing"],0],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": missing "]],["join",["map","missing",["fn",["i"],["get","i",["quote","name"]]]],["quote",", "]]]}],["let",{"m":["if",["eq",[["get","native",["quote","kind_of"]],["get","r",["quote","effect"]]],["quote","operation"]],[["get","r",["quote","effect"]],"full"],[["get","native",["quote","call"]],["get","r",["quote","effect"]],["positional","ins","full"]]]},["if",["eq",[["get","native",["quote","kind_of"]],"m"],["quote","extension"]],"m",["fail",{"code":["quote","ux"],"message":["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": the effect didn't give an Extension"]]}]]]]]]]]]]]]]},["let",{"availability":["fn",["a",{"default":null,"name":"values"}],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.availability"]]},["if",["eq","values",null],[["get","native",["quote","availability"]],{"effect":["get","r",["quote","effect"]]}],[["get","native",["quote","availability"]],{"effect":["get","r",["quote","effect"]],"plan":["perform","a","values"]}]]]]},["letrec",{"has_action":["fn",["n"],["match","n",[["tag","ux_action","_"],true],[["tag","ux_group","r"],["any",["get","r",["quote","children"]],"has_action"]],["_",false]]]},["let",{"items":["fn",["c"],["let",{"r":["as_kind","c",["quote","collection"],["quote","ux.items"]]},[["get","Extension",["quote","flat_map"]],["read",["get","r",["quote","items"]]],["fn",["xs"],["defer",["fn",[],["let",{"list":["check","xs","List",["add",["quote","ux.items "],["get","r",["quote","id"]]]]},["let",{"out":["map",["range",["len","list"]],["fn",["i"],["let",{"x":["get","list","i"]},["let",{"k":["check",["if",["has","r",["quote","key"]],[["get","r",["quote","key"]],"x"],["str","i"]],"Str",["add",["add",["quote","ux.items "],["get","r",["quote","id"]]],["quote",": key"]]]},{"key":"k","node":["check",["if",["has","r",["quote","item"]],[["get","r",["quote","item"]],"x"],["information",{"id":"k","title":"k","value":"x"}]],"Node",["add",["add",["quote","ux.items "],["get","r",["quote","id"]]],["quote",": item"]]],"value":"x"}]]]]},["if",["neq",["len",["unique",["map","out",["fn",["o"],["get","o",["quote","key"]]]]]],["len","out"]],["failing",["quote","ux"],["add",["add",["quote","ux.items "],["get","r",["quote","id"]]],["quote",": two items have the same key"]]],["if",["if",["not",["has","r",["quote","key"]]],["if",["any","out",["fn",["o"],["has_action",["get","o",["quote","node"]]]]],true,false],false],["failing",["quote","ux"],["add",["add",["quote","ux.items "],["get","r",["quote","id"]]],["quote",": items with actions need a key (positions change between readings)"]]],[["get","Extension",["quote","pure"]],"out"]]]]]]]]]]]},["letrec",{"locate":["fn",["n","path"],["if",["eq",["len","path"],0],[["get","Extension",["quote","pure"]],"n"],["let",{"seg":["get","path",0]},["match","n",[["tag","ux_group","r"],["match",["find",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],"seg"]]],[["tag","some","c"],["locate","c",["drop","path",1]]],[["tag","none"],["failing",["quote","not_found"],["add",["add",["add",["quote","ux: "],["get","r",["quote","id"]]],["quote"," has no "]],"seg"]]]]],[["tag","ux_collection","r"],[["get","Extension",["quote","flat_map"]],["items","n"],["fn",["its"],["match",["find","its",["fn",["i"],["eq",["get","i",["quote","key"]],"seg"]]],[["tag","some","i"],["locate",["get","i",["quote","node"]],["drop","path",1]]],[["tag","none"],["failing",["quote","not_found"],["add",["add",["add",["quote","ux: "],["get","r",["quote","id"]]],["quote"," has no item "]],"seg"]]]]]]],["_",["failing",["quote","not_found"],["add",["add",["quote","ux: "],["get",["body","n"],["quote","id"]]],["quote"," has nothing under it"]]]]]]]]},["let",{"input_view":["fn",["i"],["let",{"base":["pick","i",["filter",["list",["quote","name"],["quote","type_name"],["quote","required"],["quote","title"],["quote","description"],["quote","default"]],["fn",["k"],["has","i","k"]]]]},["if",["has","i",["quote","options"]],[["get","Extension",["quote","map"]],["attempt",["read",["get","i",["quote","options"]]]],["fn",["o"],["merge","base",{"options":"o"}]]],[["get","Extension",["quote","pure"]],"base"]]]]},["letrec",{"view":["fn",["n",{"default":2,"name":"depth"},{"default":["list"],"name":"path"}],["let",{"r":["body","n"]},["let",{"base":["merge",["pick","r",["filter",["list",["quote","id"],["quote","title"],["quote","description"],["quote","icon"],["quote","hints"]],["fn",["k"],["has","r","k"]]]],{"kind":["kind","n"],"path":"path"}]},["match","n",[["tag","ux_group","_"],["if",["lte","depth",0],[["get","Extension",["quote","pure"]],["merge","base",{"children":"none"}]],[["get","Extension",["quote","map"]],["traverse",["get","r",["quote","children"]],["fn",["c"],["view","c",["sub","depth",1],["concat",["list","path",["list",["get",["body","c"],["quote","id"]]]]]]],"Extension"],["fn",["vs"],["merge","base",{"children":["some","vs"]}]]]]],[["tag","ux_information","_"],[["get","Extension",["quote","map"]],["attempt",["read",["get","r",["quote","value"]]]],["fn",["v"],["merge","base",{"value":"v"}]]]],[["tag","ux_collection","_"],["if",["lte","depth",0],[["get","Extension",["quote","pure"]],["merge","base",{"items":"none"}]],[["get","Extension",["quote","flat_map"]],["attempt",["items","n"]],["fn",["res"],["match","res",[["tag","ok","its"],[["get","Extension",["quote","map"]],["traverse","its",["fn",["i"],[["get","Extension",["quote","map"]],["view",["get","i",["quote","node"]],["sub","depth",1],["concat",["list","path",["list",["get","i",["quote","key"]]]]]],["fn",["v"],{"key":["get","i",["quote","key"]],"view":"v"}]]],"Extension"],["fn",["vs"],["merge","base",{"items":["some",["ok","vs"]]}]]]],[["tag","err","e"],[["get","Extension",["quote","pure"]],["merge","base",{"items":["some",["err","e"]]}]]]]]]]],[["tag","ux_action","_"],["let",{"%C3":["as_dictionary","Extension"]},[["get","%C3",["quote","flat_map"]],["traverse",["inputs","n"],"input_view","Extension"],["fn",["ins"],[["get","%C3",["quote","flat_map"]],["attempt",["availability","n"]],["fn",["av"],[["get","%C3",["quote","pure"]],["merge","base",{"availability":["match","av",[["tag","ok","x"],"x"],[["tag","err","_"],["tag",["quote","unknown"]]]],"confirm":["get","r",["quote","confirm"]],"inputs":"ins"}]]]]]]]]]]]]},["letrec",{"resolve":["fn",["n","path",{"default":["list"],"name":"done"}],["if",["if",["eq",["len","path"],0],true,["if",["eq",["kind","n"],["quote","action"]],true,false]],[["get","Extension",["quote","pure"]],{"node":"n","path":"done","rest":"path"}],[["get","Extension",["quote","flat_map"]],["locate","n",["list",["get","path",0]]],["fn",["c"],["resolve","c",["drop","path",1],["concat",["list","done",["list",["get","path",0]]]]]]]]]},["let",{"path_error":["fn",["what","path"],["fail",{"code":["quote","not_found"],"message":["add",["add",["add",["quote","ux."],"what"],["quote",": no node at "]],["join","path",["quote","/"]]]}]]},["letrec",{"at":["fn",["n","path","f","what"],["if",["eq",["len","path"],0],["f","n"],["match","n",[["tag","ux_group","r"],["if",["any",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],["get","path",0]]]],["group",["merge","r",{"children":["map",["get","r",["quote","children"]],["fn",["c"],["if",["eq",["get",["body","c"],["quote","id"]],["get","path",0]],["at","c",["drop","path",1],"f","what"],"c"]]]}]],["path_error","what","path"]]],["_",["path_error","what","path"]]]]]},["let",{"override":["fn",["n","path","patch"],["at","n","path",["fn",["m"],["let",{"k":["kind","m"]},["let",{"r":["merge",["body","m"],"patch"]},["match","k",[["quote","group"],["group","r"]],[["quote","information"],["information","r"]],[["quote","collection"],["collection","r"]],[["quote","action"],["action","r"]]]]]],["quote","override"]]]},["let",{"remove":["fn",["n","path"],["if",["eq",["len","path"],0],["fail",{"code":["quote","ux"],"message":["quote","ux.remove: can't remove the root"]}],["at","n",["take","path",["sub",["len","path"],1]],["fn",["g"],["let",{"r":["as_kind","g",["quote","group"],["quote","ux.remove"]]},["let",{"last":["get","path",["sub",["len","path"],1]]},["if",["any",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],"last"]]],["group",["merge","r",{"children":["filter",["get","r",["quote","children"]],["fn",["c"],["neq",["get",["body","c"],["quote","id"]],"last"]]]}]],["path_error",["quote","remove"],"path"]]]]],["quote","remove"]]]]},["let",{"insert":["fn",["n","path","child",{"default":null,"name":"at_index"}],["at","n","path",["fn",["g"],["let",{"r":["as_kind","g",["quote","group"],["quote","ux.insert"]]},["let",{"i":["if",["eq","at_index",null],["len",["get","r",["quote","children"]]],"at_index"]},["if",["if",["if",["not",["conforms","i","Int"]],true,["if",["lt","i",0],true,false]],true,["if",["gt","i",["len",["get","r",["quote","children"]]]],true,false]],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.insert: index "],["str","i"]],["quote"," outside 0.."]],["str",["len",["get","r",["quote","children"]]]]]}],["group",["merge","r",{"children":["concat",["list",["take",["get","r",["quote","children"]],"i"],["list",["check","child","Node",["quote","ux.insert: child"]]],["drop",["get","r",["quote","children"]],"i"]]]}]]]]]],["quote","insert"]]]},{"Callable":"Callable","Input":"Input","Node":"Node","action":"action","as_kind":"as_kind","at":"at","availability":"availability","body":"body","collection":"collection","common":"common","common_optional":"common_optional","defer":"defer","failing":"failing","fields":"fields","group":"group","has_action":"has_action","ids_unique":"ids_unique","information":"information","input_view":"input_view","inputs":"inputs","insert":"insert","items":"items","kind":"kind","locate":"locate","override":"override","path_error":"path_error","perform":"perform","positional":"positional","read":"read","reads_only":"reads_only","remove":"remove","resolve":"resolve","slug":"slug","view":"view"}]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],"watch":["let",{"map":["fn",["w","f"],["tag",["quote","watch_map"],{"f":"f","source":"w"}]]},["let",{"zip":["fn",["a","b"],["tag",["quote","watch_zip"],{"a":"a","b":"b"}]]},["letrec",{"snapshot":["fn",["w"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","source"]]],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot",["get","d",["quote","a"]]],["fn",["x"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","b"]]],["fn",["y"],{"revision":{"a":["get","x",["quote","revision"]],"b":["get","y",["quote","revision"]]},"value":["list",["get","x",["quote","value"]],["get","y",["quote","value"]]]}]]]]],["_",[["get","native",["quote","snapshot"]],{"watch":"w"}]]]]},["letrec",{"next":["fn",["w","after"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["next",["get","d",["quote","source"]],"after"],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot","w"],["fn",["s"],["if",["if",["gt",["get",["get","s",["quote","revision"]],["quote","a"]],["get","after",["quote","a"]]],true,["if",["gt",["get",["get","s",["quote","revision"]],["quote","b"]],["get","after",["quote","b"]]],true,false]],[["get","Extension",["quote","pure"]],"s"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","first_change"]],{"a":["next",["get","d",["quote","a"]],["get","after",["quote","a"]]],"b":["next",["get","d",["quote","b"]],["get","after",["quote","b"]]]}],["fn",["%x1"],["snapshot","w"]]]]]]],["_",[["get","native",["quote","next"]],{"after":"after","watch":"w"}]]]]},{"map":"map","next":"next","snapshot":"snapshot","zip":"zip"}]]]]},"types":{"async.await":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.await_any":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.cancel":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.fail":{"$type":["Record",{"error":"Any"},{"open":false,"optional":[]}]},"async.join":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.poll":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.sleep":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"async.spawn":{"$type":["Record",{"computation":"Any"},{"open":false,"optional":[]}]},"async.timeout":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"extension.as_provider":{"$type":["Record",{"computation":"Any","token":"Any"},{"open":false,"optional":[]}]},"handle.export":{"$type":["Record",{"handle":"Any"},{"open":false,"optional":[]}]},"handle.import":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.info":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.promote":{"$type":["Record",{"lifetime":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.release":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.share":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.transfer":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.unshare":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"interfaces.discover":{"$type":["Record",{"args":"Any","interface":"Any"},{"open":false,"optional":[]}]},"interfaces.resolve":{"$type":["Record",{"interface":"Any","ref":"Any"},{"open":false,"optional":[]}]},"resource.ancestors":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.conversions":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.convert":{"$type":["Record",{"ref":"Any","to":"Str"},{"open":false,"optional":[]}]},"resource.parent":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.within":{"$type":["Record",{"ref":"Any","root":"Any"},{"open":false,"optional":[]}]},"std.frame":{"$type":["Record",{"computation":"Any","token":"Any"},{"open":false,"optional":[]}]},"std.get":{"$type":["Record",{"state":"Any"},{"open":false,"optional":[]}]},"std.put":{"$type":["Record",{"state":"Any","value":"Any"},{"open":false,"optional":[]}]},"std.state":{"$type":["Record",{"initial":"Any"},{"open":false,"optional":[]}]},"stream.close":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.pipe":{"$type":["Record",{"sink":"Any","source":"Any"},{"open":false,"optional":[]}]},"stream.read":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.write":{"$type":["Record",{"item":"Any","stream":"Any"},{"open":false,"optional":[]}]},"ux.availability":{"$type":["Record",{"effect":"Any","plan":"Any"},{"open":false,"optional":["plan"]}]},"watch.first_change":{"$type":["Record",{"a":"Any","b":"Any"},{"open":false,"optional":[]}]},"watch.next":{"$type":["Record",{"after":"Int","watch":"Any"},{"open":false,"optional":[]}]},"watch.snapshot":{"$type":["Record",{"watch":"Any"},{"open":false,"optional":[]}]}}}; })();
+(function () { (globalThis.Lisse || (globalThis.Lisse = {})).STD_AST = {"as_provider_of":["fn",["t","cmd"],["fn",["m"],["cmd",{"computation":"m","token":"t"}]]],"bind1":["fn",["f","x"],["fn",[],["f","x"]]],"framed":["fn",["f","t","frame"],["fn",["x"],["frame",{"computation":["f","x"],"token":"t"}]]],"modules":{"async":["let",{"spawn":["fn",["m"],[["get","native",["quote","spawn"]],{"computation":"m"}]]},["let",{"await":["fn",["p"],[["get","native",["quote","await"]],{"promise":"p"}]]},["let",{"poll":["fn",["p"],[["get","native",["quote","poll"]],{"promise":"p"}]]},["let",{"cancel":["fn",["task"],[["get","task",["quote","cancel"]]]]},["let",{"sleep":["fn",["seconds"],[["get","native",["quote","sleep"]],{"seconds":"seconds"}]]},["let",{"race":["fn",["ms"],["let",{"%C1":["as_dictionary","Extension"]},[["get","%C1",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],[["get","%C1",["quote","flat_map"]],[["get","native",["quote","await_any"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}],["fn",["i"],[["get","%C1",["quote","flat_map"]],["traverse","tasks",["fn",["t"],[["get","t",["quote","cancel"]]]],"Extension"],["fn",["_"],["in_context","%C1",["await",["get",["get","tasks","i"],["quote","promise"]]]]]]]]]]]]},["let",{"all":["fn",["ms"],["let",{"%C2":["as_dictionary","Extension"]},[["get","%C2",["quote","flat_map"]],["traverse","ms","spawn","Extension"],["fn",["tasks"],["in_context","%C2",[["get","native",["quote","join"]],{"promises":["map","tasks",["fn",["t"],["get","t",["quote","promise"]]]]}]]]]]]},["let",{"timeout":["fn",["m","seconds"],["race",["list","m",[["get","Extension",["quote","flat_map"]],["sleep","seconds"],["fn",["%x3"],[["get","native",["quote","timeout"]],{"seconds":"seconds"}]]]]]]},{"all":"all","await":"await","cancel":"cancel","poll":"poll","race":"race","sleep":"sleep","spawn":"spawn","timeout":"timeout"}]]]]]]]],"auth":["let",{"allow":["tag",["quote","allow"]]},["let",{"ask":["tag",["quote","ask"]]},["let",{"deny":["tag",["quote","deny"]]},["let",{"rank":["fn",["d"],["if",["eq","d","allow"],0,["if",["eq","d","ask"],1,2]]]},["let",{"intersect":["fn",["a","b"],["if",["gte",["rank","a"],["rank","b"]],["if",["eq",["rank","a"],2],"deny","a"],["if",["eq",["rank","b"],2],"deny","b"]]]},["let",{"allow_all":["fn",["%x1"],"allow"]},["let",{"deny_all":["fn",["%x2"],"deny"]},["let",{"both":["fn",["p","q"],["fn",["r"],["intersect",["p","r"],["q","r"]]]]},["let",{"all_of":["fn",["ps"],["fn",["r"],["reduce","ps","allow",["fn",["d","p"],["intersect","d",["p","r"]]]]]]},["let",{"when":["fn",["pred","d"],["fn",["r"],["if",["pred","r"],"d","deny"]]]},["let",{"rules":["fn",["rs"],["fn",["r"],["match",["find","rs",["fn",["x"],[["get","x",0],"r"]]],[["tag","some","x"],["get","x",1]],[["tag","none"],"deny"]]]]},["let",{"on_resources":["fn",["pred"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","resources"]],"pred"],true,false],false]]]},["let",{"under":["fn",["root"],["fn",["r"],["if",["gt",["len",["get","r",["quote","resources"]]],0],["if",["all",["get","r",["quote","locations"]],["fn",["chain"],["any","chain",["fn",["l"],["eq","l","root"]]]]],true,false],false]]]},["let",{"any_under":["fn",["root"],["fn",["r"],["any",["get","r",["quote","locations"]],["fn",["chain"],["any","chain",["fn",["l"],["eq","l","root"]]]]]]]},["let",{"beneath":["fn",["root","d"],["fn",["r"],["if",[["under","root"],"r"],"d","deny"]]]},{"all_of":"all_of","allow":"allow","allow_all":"allow_all","any_under":"any_under","ask":"ask","beneath":"beneath","both":"both","deny":"deny","deny_all":"deny_all","intersect":"intersect","on_resources":"on_resources","rank":"rank","rules":"rules","under":"under","when":"when"}]]]]]]]]]]]]]]],"extension":["let",{"pure":["fn",["x"],[["get","Extension",["quote","pure"]],"x"]]},["let",{"map":["fn",["m","f"],[["get","Extension",["quote","map"]],"m","f"]]},["let",{"flat_map":["fn",["m","f"],[["get","Extension",["quote","flat_map"]],"m","f"]]},["let",{"sequence":["fn",["ms"],[["get","Extension",["quote","sequence"]],"ms"]]},["let",{"restrict":["fn",["policy","m"],[["get","Extension",["quote","restrict"]],"policy","m"]]},["let",{"sudo":["fn",["m"],[["get","Extension",["quote","sudo"]],"m"]]},["let",{"seq":["fn",["m","k"],[["get","Extension",["quote","flat_map"]],"m",["fn",["%x1"],"k"]]]},["let",{"as_provider":["fn",["m"],[["get","native",["quote","as_provider"]],{"computation":"m","token":null}]]},{"as_provider":"as_provider","flat_map":"flat_map","map":"map","pure":"pure","restrict":"restrict","seq":"seq","sequence":"sequence","sudo":"sudo"}]]]]]]]],"handle":["let",{"promote":["fn",["r",{"default":["quote","context"],"name":"lifetime"}],[["get","native",["quote","promote"]],{"lifetime":"lifetime","ref":"r"}]]},["let",{"share":["fn",["r","principal"],[["get","native",["quote","share"]],{"principal":"principal","ref":"r"}]]},["let",{"unshare":["fn",["r","principal"],[["get","native",["quote","unshare"]],{"principal":"principal","ref":"r"}]]},["let",{"transfer":["fn",["r","principal"],[["get","native",["quote","transfer"]],{"principal":"principal","ref":"r"}]]},["let",{"release":["fn",["r"],[["get","native",["quote","release"]],{"ref":"r"}]]},["let",{"info":["fn",["r"],[["get","native",["quote","info"]],{"ref":"r"}]]},["let",{"export":["fn",["h"],[["get","native",["quote","export"]],{"handle":"h"}]]},["let",{"import":["fn",["r"],[["get","native",["quote","import"]],{"ref":"r"}]]},{"export":"export","import":"import","info":"info","promote":"promote","release":"release","share":"share","transfer":"transfer","unshare":"unshare"}]]]]]]]],"interfaces":["let",{"interface":["fn",["id","shape",{"default":{},"name":"laws"}],{"id":"id","laws":"laws","shape":"shape"}]},["let",{"resolve":["fn",["i","ref"],["match","i",[{"id":"id","shape":"shape"},[["get","Extension",["quote","map"]],[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}],["fn",["d"],["let",{"s":["shape",["get","ref",["quote","type"]]]},["check","d",["if",["conforms","s","Map"],["Record","s",{"open":true}],"s"],["add",["add",["add",["quote","interfaces.resolve: "],"id"],["quote"," for "]],["get","ref",["quote","type"]]]]]]]],["_",[["get","native",["quote","resolve"]],{"interface":"i","ref":"ref"}]]]]},["let",{"discover":["fn",["i",{"default":{},"name":"args"}],[["get","native",["quote","discover"]],{"args":"args","interface":"i"}]]},["let",{"laws":["fn",["i","r",{"default":{},"name":"sample"}],[["get","Extension",["quote","flat_map"]],["resolve","i","r"],["fn",["d"],["traverse",["keys",["or_else",["get_opt","i",["quote","laws"]],["fn",[],{}]]],["fn",["k"],[["get","Extension",["quote","map"]],["attempt",[["get",["get","i",["quote","laws"]],"k"],"d","sample"]],["fn",["x"],{"law":"k","result":"x"}]]],"Extension"]]]]},["let",{"law_text":["fn",["s"],["or_else",["get_opt","s",["quote","text"]],["fn",[],["quote","lisse: a law's test text"]]]]},["let",{"stable":["fn",["d","s"],[["get","Extension",["quote","flat_map"]],[["get","d",["quote","get"]]],["fn",["a"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["b"],["eq","a","b"]]]]]]},["let",{"Readable":["interface",["quote","std.content:Readable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]]}],{"stable":"stable"}]},["let",{"Writable":["interface",["quote","std.content:Writable"],["fn",["T"],{"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"accepts":["fn",["d","s"],[["get","Extension",["quote","map"]],[["get","d",["quote","set"]],{"text":["law_text","s"]}],["fn",["%x1"],true]]]}]},["let",{"Editable":["interface",["quote","std.content:Editable"],["fn",["T"],{"get":["Fn",["list"],["Extension","Str"]],"set":["Fn",["list",{"text":"Str"}],["Extension","Null"]]}],{"read_back":["fn",["d","s"],["let",{"t":["law_text","s"]},[["get","Extension",["quote","flat_map"]],[["get","d",["quote","set"]],{"text":"t"}],["fn",["%x2"],[["get","Extension",["quote","map"]],[["get","d",["quote","get"]]],["fn",["g"],["eq","g","t"]]]]]]],"stable":"stable"}]},{"Editable":"Editable","Readable":"Readable","Writable":"Writable","discover":"discover","interface":"interface","law_text":"law_text","laws":"laws","resolve":"resolve","stable":"stable"}]]]]]]]]],"resource":["let",{"parent":["fn",["r"],[["get","native",["quote","parent"]],{"ref":"r"}]]},["let",{"ancestors":["fn",["r"],[["get","native",["quote","ancestors"]],{"ref":"r"}]]},["let",{"within":["fn",["r","root"],[["get","native",["quote","within"]],{"ref":"r","root":"root"}]]},["let",{"convert":["fn",["r","to"],[["get","native",["quote","convert"]],{"ref":"r","to":"to"}]]},["let",{"conversions":["fn",["r"],[["get","native",["quote","conversions"]],{"ref":"r"}]]},{"ancestors":"ancestors","conversions":"conversions","convert":"convert","parent":"parent","within":"within"}]]]]],"stream":["let",{"reader_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","read":["fn",[],[["get","native",["quote","read"]],{"stream":"h"}]]}]},["let",{"writer_of":["fn",["h"],{"close":["fn",[],[["get","native",["quote","close"]],{"stream":"h"}]],"handle":"h","write":["fn",["x"],[["get","native",["quote","write"]],{"item":"x","stream":"h"}]]}]},["let",{"of_list":["fn",["xs"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","pure"]],null]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["lt","i",["len","xs"]],[["get","Extension",["quote","map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x1"],["some",["get","xs","i"]]]],[["get","Extension",["quote","pure"]],"none"]]]]]}]]]},["let",{"s_map":["fn",["input","f"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["some",["f","x"]]],[["tag","none"],"none"]]]]]}]},["letrec",{"s_filter":["fn",["input","pred"],{"close":["get","input",["quote","close"]],"read":["fn",[],["letrec",{"go":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["if",["pred","x"],[["get","Extension",["quote","pure"]],"o"],["go"]]],[["tag","none"],[["get","Extension",["quote","pure"]],"none"]]]]]]},["go"]]]}]},["let",{"s_take":["fn",["input","n"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":0}],["fn",["c"],{"close":["get","input",["quote","close"]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["i"],["if",["gte","i","n"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x2"],"none"]],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":["add","i",1]}],["fn",["%x3"],[["get","input",["quote","read"]]]]]]]]]}]]]},["let",{"s_concat":["fn",["a","b"],[["get","Extension",["quote","map"]],[["get","native",["quote","state"]],{"initial":false}],["fn",["c"],{"close":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","close"]]],["fn",["%x5"],[["get","b",["quote","close"]]]]]],"read":["fn",[],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","get"]],{"state":"c"}],["fn",["on_b"],["if","on_b",[["get","b",["quote","read"]]],[["get","Extension",["quote","flat_map"]],[["get","a",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","_"],[["get","Extension",["quote","pure"]],"o"]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","put"]],{"state":"c","value":true}],["fn",["%x4"],[["get","b",["quote","read"]]]]]]]]]]]]]}]]]},["let",{"collect":["fn",["input"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["go",["concat",["list","acc",["list","x"]]]]],[["tag","none"],[["get","Extension",["quote","pure"]],"acc"]]]]]]},["go",["list"]]]]},["let",{"fold":["fn",["input","init","step"],["letrec",{"go":["fn",["acc"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],["match",["step","acc","x"],[["tag","more","a"],["go","a"]],[["tag","stop","a"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x6"],"a"]]]]],[["tag","none"],[["get","Extension",["quote","map"]],[["get","input",["quote","close"]]],["fn",["%x7"],"acc"]]]]]]]},["go","init"]]]},["let",{"copy":["fn",["input","output"],["if",["if",["has","input",["quote","handle"]],["if",["has","output",["quote","handle"]],true,false],false],[["get","native",["quote","pipe"]],{"sink":["get","output",["quote","handle"]],"source":["get","input",["quote","handle"]]}],["letrec",{"go":["fn",["n"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","read"]]],["fn",["o"],["match","o",[["tag","some","x"],[["get","Extension",["quote","flat_map"]],[["get","output",["quote","write"]],"x"],["fn",["%x8"],["go",["add","n",1]]]]],[["tag","none"],[["get","Extension",["quote","flat_map"]],[["get","input",["quote","close"]]],["fn",["%x9"],[["get","Extension",["quote","map"]],[["get","output",["quote","close"]]],["fn",["%x10"],"n"]]]]]]]]]},["go",0]]]]},["let",{"map":"s_map"},["let",{"filter":"s_filter"},["let",{"take":"s_take"},["let",{"concat":"s_concat"},["let",{"Replayable":{"id":["quote","std.stream:Replayable"],"shape":["fn",["T"],{"open":["Fn",["list"],["Extension","Any"]]}]}},["let",{"Seekable":{"id":["quote","std.stream:Seekable"],"shape":["fn",["T"],{"open_at":["Fn",["list",{"offset":"Int"}],["Extension","Any"]]}]}},["let",{"Retained":{"id":["quote","std.stream:Retained"],"shape":["fn",["T"],{"bounds":["Fn",["list"],["Extension",{"end":"Int","start":"Int"}]],"tail":["Fn",["list",{"follow":"Bool","offset":"Int"}],["Extension","Any"]]}]}},{"Replayable":"Replayable","Retained":"Retained","Seekable":"Seekable","collect":"collect","concat":"concat","copy":"copy","filter":"filter","fold":"fold","map":"map","of_list":"of_list","reader_of":"reader_of","s_concat":"s_concat","s_filter":"s_filter","s_map":"s_map","s_take":"s_take","take":"take","writer_of":"writer_of"}]]]]]]]]]]]]]]]]],"ux":["let",{"failing":["fn",["code","message"],[["get","Extension",["quote","flat_map"]],[["get","Extension",["quote","pure"]],null],["fn",["%x1"],["fail",{"code":"code","message":"message"}]]]]},["let",{"defer":["fn",["f"],[["get","Extension",["quote","flat_map"]],[["get","Extension",["quote","pure"]],null],["fn",["%x2"],["f"]]]]},["let",{"slug":["fn",["title"],["lower",["replace",["trim","title"],["quote"," "],["quote","-"]]]]},["let",{"reads_only":["fn",["r"],["if",["get","r",["quote","readonly"]],["get","auth",["quote","allow"]],["get","auth",["quote","deny"]]]]},["let",{"Node":["Union",["Tag",["quote","ux_group"],"Any"],["Tag",["quote","ux_information"],"Any"],["Tag",["quote","ux_collection"],"Any"],["Tag",["quote","ux_action"],"Any"]]},["let",{"Callable":["refine","Any",["fn",["f"],["if",["eq",[["get","native",["quote","kind_of"]],"f"],["quote","function"]],true,["if",["eq",[["get","native",["quote","kind_of"]],"f"],["quote","operation"]],true,false]]]]},["let",{"common":{"description":"Str","hints":"Map","icon":"Str","id":"Str","title":"Str"}},["let",{"common_optional":["list",["quote","id"],["quote","description"],["quote","icon"],["quote","hints"]]},["let",{"shape":["fn",["own","optional"],["Record",["merge","common","own"],{"optional":["concat",["list","common_optional","optional"]]}]]},["let",{"fields":["fn",["label","r","t"],["let",{"checked":["check","r","t","label"]},["let",{"c":["merge",{"hints":{},"id":["slug",["get","checked",["quote","title"]]]},"checked"]},["if",["eq",["get","c",["quote","id"]],["quote",""]],["fail",{"code":["quote","contract"],"message":["add","label",["quote",": an empty id (give an id, or a title with text)"]]}],"c"]]]]},["let",{"kind":["fn",["n"],["match","n",[["tag","ux_group","_"],["quote","group"]],[["tag","ux_information","_"],["quote","information"]],[["tag","ux_collection","_"],["quote","collection"]],[["tag","ux_action","_"],["quote","action"]],["_",["fail",{"code":["quote","type"],"message":["quote","ux: not an experience node"]}]]]]},["let",{"body":["fn",["n"],["match","n",[["tag","ux_group","r"],"r"],[["tag","ux_information","r"],"r"],[["tag","ux_collection","r"],"r"],[["tag","ux_action","r"],"r"],["_",["fail",{"code":["quote","type"],"message":["quote","ux: not an experience node"]}]]]]},["let",{"ids_unique":["fn",["label","nodes"],["let",{"ids":["map","nodes",["fn",["n"],["get",["body","n"],["quote","id"]]]]},["if",["eq",["len",["unique","ids"]],["len","ids"]],"nodes",["fail",{"code":["quote","ux"],"message":["add","label",["quote",": two children have the same id"]]}]]]]},["let",{"group_shape":["shape",{"children":["List","Node"]},["list"]]},["let",{"group":["fn",["r"],["let",{"c":["fields",["quote","ux.group"],"r","group_shape"]},["tag",["quote","ux_group"],["merge","c",{"children":["ids_unique",["add",["quote","ux.group "],["get","c",["quote","id"]]],["get","c",["quote","children"]]]}]]]]},["let",{"information_shape":["shape",{"value":"Any"},["list"]]},["let",{"information":["fn",["r"],["tag",["quote","ux_information"],["fields",["quote","ux.information"],"r","information_shape"]]]},["let",{"collection_shape":["shape",{"item":"Callable","items":"Any","key":"Callable"},["list",["quote","item"],["quote","key"]]]},["let",{"collection":["fn",["r"],["tag",["quote","ux_collection"],["fields",["quote","ux.collection"],"r","collection_shape"]]]},["let",{"Input":["Record",{"default":"Any","description":"Str","options":"Any","title":"Str"},{"optional":["list",["quote","title"],["quote","description"],["quote","options"],["quote","default"]]}]},["let",{"Requirement":["refine","Any",["fn",["f"],["eq",[["get","native",["quote","kind_of"]],"f"],["quote","operation"]]]]},["let",{"action_shape":["shape",{"confirm":"Bool","effect":"Callable","inputs":["Map","Input"],"requires":["Union","Requirement",["List","Requirement"]]},["list",["quote","inputs"],["quote","confirm"],["quote","requires"]]]},["let",{"action":["fn",["r"],["let",{"c0":["merge",{"confirm":false,"inputs":{}},["fields",["quote","ux.action"],"r","action_shape"]]},["let",{"c":["if",["if",["has","c0",["quote","requires"]],["if",["not",["conforms",["get","c0",["quote","requires"]],"List"]],true,false],false],["merge","c0",{"requires":["list",["get","c0",["quote","requires"]]]}],"c0"]},["let",{"names":["map",["get",["sig",["get","c",["quote","effect"]]],["quote","params"]],["fn",["p"],["get","p",["quote","name"]]]]},["let",{"unknown":["filter",["keys",["get","c",["quote","inputs"]]],["fn",["k"],["not",["any","names",["fn",["n"],["eq","n","k"]]]]]]},["if",["gt",["len","unknown"],0],["fail",{"code":["quote","contract"],"message":["add",["add",["add",["add",["add",["add",["quote","ux.action "],["get","c",["quote","id"]]],["quote",": inputs: no input "]],["join","unknown",["quote",", "]]],["quote"," (inputs: "]],["if",["eq",["len","names"],0],["quote","none"],["join","names",["quote",", "]]]],["quote",")"]]}],["tag",["quote","ux_action"],"c"]]]]]]]},["let",{"as_kind":["fn",["n","k","label"],["if",["eq",["kind","n"],"k"],["body","n"],["fail",{"code":["quote","type"],"message":["add",["add",["add",["add","label",["quote",": expected "]],"k"],["quote",", got "]],["kind","n"]]}]]]},["let",{"read":["fn",["v"],["match",[["get","native",["quote","kind_of"]],"v"],[["quote","extension"],[["get","extension",["quote","restrict"]],"reads_only",[["get","Extension",["quote","flat_map"]],"v",["fn",["x"],["if",["eq",[["get","native",["quote","kind_of"]],"x"],["quote","watch"]],[["get","Extension",["quote","map"]],[["get","watch",["quote","snapshot"]],"x"],["fn",["s"],["get","s",["quote","value"]]]],[["get","Extension",["quote","pure"]],"x"]]]]]],[["quote","watch"],[["get","extension",["quote","restrict"]],"reads_only",[["get","Extension",["quote","map"]],[["get","watch",["quote","snapshot"]],"v"],["fn",["s"],["get","s",["quote","value"]]]]]],["_",[["get","Extension",["quote","pure"]],"v"]]]]},["let",{"inputs":["fn",["a"],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.inputs"]]},["map",["get",["sig",["get","r",["quote","effect"]]],["quote","params"]],["fn",["p"],["let",{"given":["if",["has",["get","r",["quote","inputs"]],["get","p",["quote","name"]]],["get",["get","r",["quote","inputs"]],["get","p",["quote","name"]]],{}]},["let",{"unresolved":["is_tag",["get","p",["quote","type"]],["quote","unresolved"]]},["merge",{"name":["get","p",["quote","name"]],"required":["if",["get","p",["quote","required"]],["if",["not",["has","given",["quote","default"]]],true,false],false],"title":["get","p",["quote","name"]],"type":["get","p",["quote","type"]],"type_name":["if","unresolved",["quote","Any"],["type_name",["get","p",["quote","type"]]]]},"given"]]]]]]]},["let",{"by_name":["fn",["f","full"],["if",["eq",["len",["keys","full"]],0],"f",["bind","f","full"]]]},["let",{"perform":["fn",["a",{"default":{},"name":"values"}],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.perform"]]},["let",{"ins":["inputs","a"]},["let",{"given":["check","values","Map",["quote","ux.perform: values"]]},["let",{"unknown":["filter",["keys","given"],["fn",["k"],["not",["any","ins",["fn",["i"],["eq",["get","i",["quote","name"]],"k"]]]]]]},["let",{"defaults":[["get","native",["quote","record"]],["map",["filter","ins",["fn",["i"],["has","i",["quote","default"]]]],["fn",["i"],["list",["get","i",["quote","name"]],["get","i",["quote","default"]]]]]]},["let",{"full":["merge","defaults","given"]},["let",{"missing":["filter","ins",["fn",["i"],["if",["get","i",["quote","required"]],["if",["not",["has","full",["get","i",["quote","name"]]]],true,false],false]]]},["if",["gt",["len","unknown"],0],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": no input "]],["join","unknown",["quote",", "]]]}],["if",["gt",["len","missing"],0],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": missing "]],["join",["map","missing",["fn",["i"],["get","i",["quote","name"]]]],["quote",", "]]]}],["let",{"m":["if",["eq",[["get","native",["quote","kind_of"]],["get","r",["quote","effect"]]],["quote","operation"]],[["get","r",["quote","effect"]],"full"],[["get","native",["quote","call"]],["by_name",["get","r",["quote","effect"]],"full"],["list"]]]},["if",["eq",[["get","native",["quote","kind_of"]],"m"],["quote","extension"]],"m",["fail",{"code":["quote","ux"],"message":["add",["add",["quote","ux.perform "],["get","r",["quote","id"]]],["quote",": the effect didn't give an Extension"]]}]]]]]]]]]]]]]},["let",{"strictest":["fn",["ds"],["if",["any","ds",["fn",["d"],["eq","d",["tag",["quote","denied"]]]]],["tag",["quote","denied"]],["if",["any","ds",["fn",["d"],["eq","d",["tag",["quote","unknown"]]]]],["tag",["quote","unknown"]],["if",["any","ds",["fn",["d"],["eq","d",["tag",["quote","ask"]]]]],["tag",["quote","ask"]],["tag",["quote","allowed"]]]]]]},["let",{"availability":["fn",["a",{"default":null,"name":"values"}],["let",{"r":["as_kind","a",["quote","action"],["quote","ux.availability"]]},["let",{"judged":["if",["eq","values",null],[["get","native",["quote","availability"]],{"effect":["get","r",["quote","effect"]]}],[["get","native",["quote","availability"]],{"effect":["get","r",["quote","effect"]],"plan":["perform","a","values"]}]]},["if",["not",["has","r",["quote","requires"]]],"judged",[["get","Extension",["quote","flat_map"]],"judged",["fn",["d"],["if",["neq","d",["tag",["quote","unknown"]]],[["get","Extension",["quote","pure"]],"d"],[["get","Extension",["quote","map"]],["traverse",["get","r",["quote","requires"]],["fn",["q"],[["get","native",["quote","availability"]],{"effect":"q"}]],"Extension"],"strictest"]]]]]]]]},["letrec",{"has_action":["fn",["n"],["match","n",[["tag","ux_action","_"],true],[["tag","ux_group","r"],["any",["get","r",["quote","children"]],"has_action"]],["_",false]]]},["let",{"keyed":["fn",["r","label"],[["get","Extension",["quote","flat_map"]],["read",["get","r",["quote","items"]]],["fn",["xs"],["defer",["fn",[],["let",{"list":["check","xs","List",["add",["add","label",["quote"," "]],["get","r",["quote","id"]]]]},["let",{"out":["map",["range",["len","list"]],["fn",["i"],["let",{"x":["get","list","i"]},{"key":["check",["if",["has","r",["quote","key"]],[["get","r",["quote","key"]],"x"],["str","i"]],"Str",["add",["add",["add","label",["quote"," "]],["get","r",["quote","id"]]],["quote",": key"]]],"value":"x"}]]]},["if",["neq",["len",["unique",["map","out",["fn",["o"],["get","o",["quote","key"]]]]]],["len","out"]],["failing",["quote","ux"],["add",["add",["add","label",["quote"," "]],["get","r",["quote","id"]]],["quote",": two items have the same key"]]],[["get","Extension",["quote","pure"]],"out"]]]]]]]]]},["let",{"later":["fn",["x"],["if",["eq",[["get","native",["quote","kind_of"]],"x"],["quote","extension"]],[["get","extension",["quote","restrict"]],"reads_only","x"],[["get","Extension",["quote","pure"]],"x"]]]},["let",{"node_of":["fn",["r","label","k","x"],[["get","Extension",["quote","flat_map"]],["defer",["fn",[],["later",["if",["has","r",["quote","item"]],[["get","r",["quote","item"]],"x"],["information",{"id":"k","title":"k","value":"x"}]]]]],["fn",["m"],["defer",["fn",[],["let",{"n":["check","m","Node",["add",["add",["add","label",["quote"," "]],["get","r",["quote","id"]]],["quote",": item"]]]},["if",["if",["not",["has","r",["quote","key"]]],["if",["has_action","n"],true,false],false],["failing",["quote","ux"],["add",["add",["add","label",["quote"," "]],["get","r",["quote","id"]]],["quote",": items with actions need a key (positions change between readings)"]]],[["get","Extension",["quote","pure"]],"n"]]]]]]]]},["let",{"items":["fn",["c"],["let",{"r":["as_kind","c",["quote","collection"],["quote","ux.items"]]},[["get","Extension",["quote","flat_map"]],["keyed","r",["quote","ux.items"]],["fn",["ks"],["traverse","ks",["fn",["k"],[["get","Extension",["quote","map"]],["node_of","r",["quote","ux.items"],["get","k",["quote","key"]],["get","k",["quote","value"]]],["fn",["n"],["merge","k",{"node":"n"}]]]],"Extension"]]]]]},["letrec",{"locate":["fn",["n","path"],["if",["eq",["len","path"],0],[["get","Extension",["quote","pure"]],"n"],["let",{"seg":["get","path",0]},["match","n",[["tag","ux_group","r"],["match",["find",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],"seg"]]],[["tag","some","c"],["locate","c",["drop","path",1]]],[["tag","none"],["failing",["quote","not_found"],["add",["add",["add",["quote","ux: "],["get","r",["quote","id"]]],["quote"," has no "]],"seg"]]]]],[["tag","ux_collection","r"],[["get","Extension",["quote","flat_map"]],["keyed","r",["quote","ux.items"]],["fn",["ks"],["match",["find","ks",["fn",["i"],["eq",["get","i",["quote","key"]],"seg"]]],[["tag","some","i"],[["get","Extension",["quote","flat_map"]],["node_of","r",["quote","ux.items"],["get","i",["quote","key"]],["get","i",["quote","value"]]],["fn",["c"],["locate","c",["drop","path",1]]]]],[["tag","none"],["failing",["quote","not_found"],["add",["add",["add",["quote","ux: "],["get","r",["quote","id"]]],["quote"," has no item "]],"seg"]]]]]]],["_",["failing",["quote","not_found"],["add",["add",["quote","ux: "],["get",["body","n"],["quote","id"]]],["quote"," has nothing under it"]]]]]]]]},["let",{"input_view":["fn",["i"],["let",{"base":["pick","i",["filter",["list",["quote","name"],["quote","type_name"],["quote","required"],["quote","title"],["quote","description"],["quote","default"]],["fn",["k"],["has","i","k"]]]]},["if",["has","i",["quote","options"]],[["get","Extension",["quote","map"]],["attempt",["read",["get","i",["quote","options"]]]],["fn",["o"],["merge","base",{"options":"o"}]]],[["get","Extension",["quote","pure"]],"base"]]]]},["letrec",{"view":["fn",["n",{"default":2,"name":"depth"},{"default":["list"],"name":"path"}],["let",{"r":["body","n"]},["let",{"base":["merge",["pick","r",["filter",["list",["quote","id"],["quote","title"],["quote","description"],["quote","icon"],["quote","hints"]],["fn",["k"],["has","r","k"]]]],{"kind":["kind","n"],"path":"path"}]},["match","n",[["tag","ux_group","_"],["if",["lte","depth",0],[["get","Extension",["quote","pure"]],["merge","base",{"children":"none"}]],[["get","Extension",["quote","map"]],["traverse",["get","r",["quote","children"]],["fn",["c"],["view","c",["sub","depth",1],["concat",["list","path",["list",["get",["body","c"],["quote","id"]]]]]]],"Extension"],["fn",["vs"],["merge","base",{"children":["some","vs"]}]]]]],[["tag","ux_information","_"],[["get","Extension",["quote","map"]],["attempt",["read",["get","r",["quote","value"]]]],["fn",["v"],["merge","base",{"value":"v"}]]]],[["tag","ux_collection","_"],["if",["lte","depth",0],[["get","Extension",["quote","pure"]],["merge","base",{"items":"none"}]],[["get","Extension",["quote","flat_map"]],["attempt",["items","n"]],["fn",["res"],["match","res",[["tag","ok","its"],[["get","Extension",["quote","map"]],["traverse","its",["fn",["i"],[["get","Extension",["quote","map"]],["view",["get","i",["quote","node"]],["sub","depth",1],["concat",["list","path",["list",["get","i",["quote","key"]]]]]],["fn",["v"],{"key":["get","i",["quote","key"]],"view":"v"}]]],"Extension"],["fn",["vs"],["merge","base",{"items":["some",["ok","vs"]]}]]]],[["tag","err","e"],[["get","Extension",["quote","pure"]],["merge","base",{"items":["some",["err","e"]]}]]]]]]]],[["tag","ux_action","_"],["let",{"%C3":["as_dictionary","Extension"]},[["get","%C3",["quote","flat_map"]],["traverse",["inputs","n"],"input_view","Extension"],["fn",["ins"],[["get","%C3",["quote","flat_map"]],["attempt",["availability","n"]],["fn",["av"],[["get","%C3",["quote","pure"]],["merge","base",{"availability":["match","av",[["tag","ok","x"],"x"],[["tag","err","_"],["tag",["quote","unknown"]]]],"confirm":["get","r",["quote","confirm"]],"inputs":"ins"}]]]]]]]]]]]]},["let",{"Window":["Record",{"columns":["List","Str"],"depth":"Int","filter":"Str","limit":"Int","offset":"Int","sort":["Record",{"by":"Str","descending":"Bool"},{"optional":["list",["quote","by"],["quote","descending"]]}]},{"optional":["list",["quote","offset"],["quote","limit"],["quote","filter"],["quote","sort"],["quote","columns"],["quote","depth"]]}]},["let",{"outline_of":["fn",["c"],["let",{"b":["body","c"]},["merge",["pick","b",["filter",["list",["quote","id"],["quote","title"],["quote","icon"],["quote","description"],["quote","hints"]],["fn",["k"],["has","b","k"]]]],{"kind":["kind","c"]}]]]},["let",{"children_of":["fn",["n"],["match","n",[["tag","ux_group","r"],["get","r",["quote","children"]]],["_",["list"]]]]},["let",{"sort_value":["fn",["cell","field"],["match","cell",[["tag","some","v"],["match",["get","v",["quote","value"]],[["tag","ok","x"],["if",["eq","field",["quote",""]],["some","x"],["if",["if",["conforms","x","Map"],["if",["has","x","field"],true,false],false],["some",["get","x","field"]],"none"]]],["_","none"]]],["_","none"]]]},["let",{"order":["fn",["rows","descending"],["let",{"nums":["filter","rows",["fn",["r"],["match",["get","r",["quote","by"]],[["tag","some","x"],["conforms","x","Num"]],["_",false]]]]},["let",{"strs":["filter","rows",["fn",["r"],["match",["get","r",["quote","by"]],[["tag","some","x"],["conforms","x","Str"]],["_",false]]]]},["let",{"rest":["filter","rows",["fn",["r"],["match",["get","r",["quote","by"]],[["tag","some","x"],["if",["not",["conforms","x","Num"]],["if",["not",["conforms","x","Str"]],true,false],false]],["_",true]]]]},["let",{"sorted":["concat",["list",["sort_by","nums",["fn",["r"],["match",["get","r",["quote","by"]],[["tag","some","x"],"x"],["_",0]]]],["sort_by","strs",["fn",["r"],["match",["get","r",["quote","by"]],[["tag","some","x"],["lower","x"]],["_",["quote",""]]]]]]]},["concat",["list",["if","descending",["reverse","sorted"],"sorted"],"rest"]]]]]]]},["let",{"page":["fn",["c",{"default":{},"name":"w"},{"default":["list"],"name":"path"}],["let",{"r":["as_kind","c",["quote","collection"],["quote","ux.page"]]},["let",{"win":["check","w","Window",["add",["quote","ux.page "],["get","r",["quote","id"]]]]},["let",{"offset":["or_else",["get_opt","win",["quote","offset"]],["fn",[],0]]},["let",{"limit":["or_else",["get_opt","win",["quote","limit"]],["fn",[],100]]},["let",{"columns":["or_else",["get_opt","win",["quote","columns"]],["fn",[],["list"]]]},["let",{"depth":["or_else",["get_opt","win",["quote","depth"]],["fn",[],0]]},["let",{"node":["fn",["k"],["node_of","r",["quote","ux.page"],["get","k",["quote","key"]],["get","k",["quote","value"]]]]},["let",{"cells_of":["fn",["n","at","ids"],[["get","Extension",["quote","map"]],["traverse",["filter",["children_of","n"],["fn",["ch"],["any","ids",["fn",["x"],["eq","x",["get",["body","ch"],["quote","id"]]]]]]],["fn",["ch"],[["get","Extension",["quote","map"]],["view","ch",0,["concat",["list","at",["list",["get",["body","ch"],["quote","id"]]]]]],["fn",["v"],["list",["get",["body","ch"],["quote","id"]],"v"]]]],"Extension"],["fn",["pairs"],[["get","native",["quote","record"]],"pairs"]]]]},["let",{"row":["fn",["k","n"],["let",{"at":["concat",["list","path",["list",["get","k",["quote","key"]]]]]},["let",{"%C4":["as_dictionary","Extension"]},[["get","%C4",["quote","flat_map"]],["view","n","depth","at"],["fn",["v"],[["get","%C4",["quote","flat_map"]],["cells_of","n","at","columns"],["fn",["cs"],[["get","%C4",["quote","pure"]],{"cells":"cs","key":["get","k",["quote","key"]],"outline":["map",["children_of","n"],"outline_of"],"view":"v"}]]]]]]]]},["let",{"built":["fn",["k"],[["get","Extension",["quote","flat_map"]],["node","k"],["fn",["n"],["row","k","n"]]]]},[["get","Extension",["quote","flat_map"]],["keyed","r",["quote","ux.page"]],["fn",["ks"],["let",{"kept":["if",["if",["has","win",["quote","filter"]],["if",["neq",["get","win",["quote","filter"]],["quote",""]],true,false],false],["filter","ks",["fn",["k"],["contains",["lower",["get","k",["quote","key"]]],["lower",["get","win",["quote","filter"]]]]]],"ks"]},["let",{"windowed":["fn",["rows"],["take",["drop","rows","offset"],"limit"]]},["let",{"desc":["or_else",["get_opt",["get_opt","win",["quote","sort"]],["quote","descending"]],["fn",[],false]]},["if",["if",["has","win",["quote","sort"]],["if",["not",["has",["get","win",["quote","sort"]],["quote","by"]]],true,false],false],["let",{"by_key":["sort_by","kept",["fn",["k"],["lower",["get","k",["quote","key"]]]]]},[["get","Extension",["quote","map"]],["traverse",["windowed",["if","desc",["reverse","by_key"],"by_key"]],"built","Extension"],["fn",["its"],{"items":"its","offset":"offset","total":["len","kept"]}]]],["if",["has","win",["quote","sort"]],["let",{"parts":["split",["get",["get","win",["quote","sort"]],["quote","by"]],["quote","."]]},["let",{"col":["get","parts",0]},["let",{"field":["join",["drop","parts",1],["quote","."]]},[["get","Extension",["quote","flat_map"]],["traverse","kept",["fn",["k"],[["get","Extension",["quote","flat_map"]],["node","k"],["fn",["n"],[["get","Extension",["quote","map"]],["cells_of","n",["concat",["list","path",["list",["get","k",["quote","key"]]]]],["list","col"]],["fn",["cs"],{"by":["sort_value",["get_opt","cs","col"],"field"],"k":"k","n":"n"}]]]]],"Extension"],["fn",["rows"],[["get","Extension",["quote","map"]],["traverse",["windowed",["order","rows","desc"]],["fn",["x"],["row",["get","x",["quote","k"]],["get","x",["quote","n"]]]],"Extension"],["fn",["its"],{"items":"its","offset":"offset","total":["len","kept"]}]]]]]]],[["get","Extension",["quote","map"]],["traverse",["windowed","kept"],"built","Extension"],["fn",["its"],{"items":"its","offset":"offset","total":["len","kept"]}]]]]]]]]]]]]]]]]]]]]},["let",{"Experience":[["get","interfaces",["quote","interface"]],["quote","std.ux:Experience"],["fn",["T"],{"node":["Fn",["list"],["Extension","Node"]]}]]},["let",{"for":["fn",["r",{"default":null,"name":"fallback"}],[["get","Extension",["quote","flat_map"]],["attempt",[["get","interfaces",["quote","resolve"]],"Experience","r"]],["fn",["found"],["match","found",[["tag","ok","d"],[["get","Extension",["quote","flat_map"]],[["get","d",["quote","node"]]],["fn",["n"],["defer",["fn",[],[["get","Extension",["quote","pure"]],["check","n","Node",["quote","ux.for: what std.ux:Experience gave"]]]]]]]],[["tag","err","e"],["if",["if",["eq",["get","e",["quote","code"]],["quote","no_implementation"]],["if",["eq",[["get","native",["quote","kind_of"]],"fallback"],["quote","function"]],true,false],false],["later",["fallback","r"]],["failing",["get","e",["quote","code"]],["get","e",["quote","message"]]]]]]]]]},["let",{"step":["fn",["n"],{"kind":["kind","n"],"title":["get",["body","n"],["quote","title"]]}]},["letrec",{"resolve_from":["fn",["n","path","done","trail"],["if",["if",["eq",["len","path"],0],true,["if",["eq",["kind","n"],["quote","action"]],true,false]],[["get","Extension",["quote","pure"]],{"node":"n","path":"done","rest":"path","trail":"trail"}],[["get","Extension",["quote","flat_map"]],["locate","n",["list",["get","path",0]]],["fn",["c"],["resolve_from","c",["drop","path",1],["concat",["list","done",["list",["get","path",0]]]],["concat",["list","trail",["list",["step","c"]]]]]]]]]},["let",{"resolve":["fn",["n","path"],["resolve_from","n","path",["list"],["list",["step","n"]]]]},["let",{"path_error":["fn",["what","path"],["fail",{"code":["quote","not_found"],"message":["add",["add",["add",["quote","ux."],"what"],["quote",": no node at "]],["join","path",["quote","/"]]]}]]},["letrec",{"at":["fn",["n","path","f","what"],["if",["eq",["len","path"],0],["f","n"],["match","n",[["tag","ux_group","r"],["if",["any",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],["get","path",0]]]],["group",["merge","r",{"children":["map",["get","r",["quote","children"]],["fn",["c"],["if",["eq",["get",["body","c"],["quote","id"]],["get","path",0]],["at","c",["drop","path",1],"f","what"],"c"]]]}]],["path_error","what","path"]]],["_",["path_error","what","path"]]]]]},["let",{"override":["fn",["n","path","patch"],["at","n","path",["fn",["m"],["let",{"k":["kind","m"]},["let",{"r":["merge",["body","m"],"patch"]},["match","k",[["quote","group"],["group","r"]],[["quote","information"],["information","r"]],[["quote","collection"],["collection","r"]],[["quote","action"],["action","r"]]]]]],["quote","override"]]]},["let",{"remove":["fn",["n","path"],["if",["eq",["len","path"],0],["fail",{"code":["quote","ux"],"message":["quote","ux.remove: can't remove the root"]}],["at","n",["take","path",["sub",["len","path"],1]],["fn",["g"],["let",{"r":["as_kind","g",["quote","group"],["quote","ux.remove"]]},["let",{"last":["get","path",["sub",["len","path"],1]]},["if",["any",["get","r",["quote","children"]],["fn",["c"],["eq",["get",["body","c"],["quote","id"]],"last"]]],["group",["merge","r",{"children":["filter",["get","r",["quote","children"]],["fn",["c"],["neq",["get",["body","c"],["quote","id"]],"last"]]]}]],["path_error",["quote","remove"],"path"]]]]],["quote","remove"]]]]},["let",{"insert":["fn",["n","path","child",{"default":null,"name":"at_index"}],["at","n","path",["fn",["g"],["let",{"r":["as_kind","g",["quote","group"],["quote","ux.insert"]]},["let",{"i":["if",["eq","at_index",null],["len",["get","r",["quote","children"]]],"at_index"]},["if",["if",["if",["not",["conforms","i","Int"]],true,["if",["lt","i",0],true,false]],true,["if",["gt","i",["len",["get","r",["quote","children"]]]],true,false]],["fail",{"code":["quote","ux"],"message":["add",["add",["add",["quote","ux.insert: index "],["str","i"]],["quote"," outside 0.."]],["str",["len",["get","r",["quote","children"]]]]]}],["group",["merge","r",{"children":["concat",["list",["take",["get","r",["quote","children"]],"i"],["list",["check","child","Node",["quote","ux.insert: child"]]],["drop",["get","r",["quote","children"]],"i"]]]}]]]]]],["quote","insert"]]]},{"Callable":"Callable","Experience":"Experience","Input":"Input","Node":"Node","Requirement":"Requirement","Window":"Window","action":"action","action_shape":"action_shape","as_kind":"as_kind","at":"at","availability":"availability","body":"body","by_name":"by_name","children_of":"children_of","collection":"collection","collection_shape":"collection_shape","common":"common","common_optional":"common_optional","defer":"defer","failing":"failing","fields":"fields","for":"for","group":"group","group_shape":"group_shape","has_action":"has_action","ids_unique":"ids_unique","information":"information","information_shape":"information_shape","input_view":"input_view","inputs":"inputs","insert":"insert","items":"items","keyed":"keyed","kind":"kind","later":"later","locate":"locate","node_of":"node_of","order":"order","outline_of":"outline_of","override":"override","page":"page","path_error":"path_error","perform":"perform","read":"read","reads_only":"reads_only","remove":"remove","resolve":"resolve","resolve_from":"resolve_from","shape":"shape","slug":"slug","sort_value":"sort_value","step":"step","strictest":"strictest","view":"view"}]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],"watch":["let",{"map":["fn",["w","f"],["tag",["quote","watch_map"],{"f":"f","source":"w"}]]},["let",{"zip":["fn",["a","b"],["tag",["quote","watch_zip"],{"a":"a","b":"b"}]]},["letrec",{"snapshot":["fn",["w"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","source"]]],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot",["get","d",["quote","a"]]],["fn",["x"],[["get","Extension",["quote","map"]],["snapshot",["get","d",["quote","b"]]],["fn",["y"],{"revision":{"a":["get","x",["quote","revision"]],"b":["get","y",["quote","revision"]]},"value":["list",["get","x",["quote","value"]],["get","y",["quote","value"]]]}]]]]],["_",[["get","native",["quote","snapshot"]],{"watch":"w"}]]]]},["letrec",{"next":["fn",["w","after"],["match","w",[["tag","watch_map","d"],[["get","Extension",["quote","map"]],["next",["get","d",["quote","source"]],"after"],["fn",["s"],{"revision":["get","s",["quote","revision"]],"value":[["get","d",["quote","f"]],["get","s",["quote","value"]]]}]]],[["tag","watch_zip","d"],[["get","Extension",["quote","flat_map"]],["snapshot","w"],["fn",["s"],["if",["if",["gt",["get",["get","s",["quote","revision"]],["quote","a"]],["get","after",["quote","a"]]],true,["if",["gt",["get",["get","s",["quote","revision"]],["quote","b"]],["get","after",["quote","b"]]],true,false]],[["get","Extension",["quote","pure"]],"s"],[["get","Extension",["quote","flat_map"]],[["get","native",["quote","first_change"]],{"a":["next",["get","d",["quote","a"]],["get","after",["quote","a"]]],"b":["next",["get","d",["quote","b"]],["get","after",["quote","b"]]]}],["fn",["%x1"],["snapshot","w"]]]]]]],["_",[["get","native",["quote","next"]],{"after":"after","watch":"w"}]]]]},{"map":"map","next":"next","snapshot":"snapshot","zip":"zip"}]]]]},"types":{"async.await":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.await_any":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.cancel":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.fail":{"$type":["Record",{"error":"Any"},{"open":false,"optional":[]}]},"async.join":{"$type":["Record",{"promises":["List","Any"]},{"open":false,"optional":[]}]},"async.poll":{"$type":["Record",{"promise":"Any"},{"open":false,"optional":[]}]},"async.sleep":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"async.spawn":{"$type":["Record",{"computation":"Any"},{"open":false,"optional":[]}]},"async.timeout":{"$type":["Record",{"seconds":"Num"},{"open":false,"optional":[]}]},"extension.as_provider":{"$type":["Record",{"computation":"Any","token":"Any"},{"open":false,"optional":[]}]},"handle.export":{"$type":["Record",{"handle":"Any"},{"open":false,"optional":[]}]},"handle.import":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.info":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.promote":{"$type":["Record",{"lifetime":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.release":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"handle.share":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.transfer":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"handle.unshare":{"$type":["Record",{"principal":"Str","ref":"Any"},{"open":false,"optional":[]}]},"interfaces.discover":{"$type":["Record",{"args":"Any","interface":"Any"},{"open":false,"optional":[]}]},"interfaces.resolve":{"$type":["Record",{"interface":"Any","ref":"Any"},{"open":false,"optional":[]}]},"resource.ancestors":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.conversions":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.convert":{"$type":["Record",{"ref":"Any","to":"Str"},{"open":false,"optional":[]}]},"resource.parent":{"$type":["Record",{"ref":"Any"},{"open":false,"optional":[]}]},"resource.within":{"$type":["Record",{"ref":"Any","root":"Any"},{"open":false,"optional":[]}]},"std.frame":{"$type":["Record",{"computation":"Any","token":"Any"},{"open":false,"optional":[]}]},"std.get":{"$type":["Record",{"state":"Any"},{"open":false,"optional":[]}]},"std.put":{"$type":["Record",{"state":"Any","value":"Any"},{"open":false,"optional":[]}]},"std.state":{"$type":["Record",{"initial":"Any"},{"open":false,"optional":[]}]},"stream.close":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.pipe":{"$type":["Record",{"sink":"Any","source":"Any"},{"open":false,"optional":[]}]},"stream.read":{"$type":["Record",{"stream":"Any"},{"open":false,"optional":[]}]},"stream.write":{"$type":["Record",{"item":"Any","stream":"Any"},{"open":false,"optional":[]}]},"time.now":{"$type":["Record",{},{"open":false,"optional":[]}]},"ux.availability":{"$type":["Record",{"effect":"Any","plan":"Any"},{"open":false,"optional":["plan"]}]},"watch.first_change":{"$type":["Record",{"a":"Any","b":"Any"},{"open":false,"optional":[]}]},"watch.next":{"$type":["Record",{"after":"Int","watch":"Any"},{"open":false,"optional":[]}]},"watch.snapshot":{"$type":["Record",{"watch":"Any"},{"open":false,"optional":[]}]}}}; })();
 // ---- js/lisse/show.js
 /* show(v): a value as Lisse source text where it has one, for people (the REPL, the docs, error reports). Mirrors
  * lisse/show.py; `encode` is the faithful, portable form. */
@@ -11452,7 +13159,7 @@
   // the later modules' public names, as lisse/__init__.py re-exports them
   const later = [["runtime", ["Runtime"]], ["host", ["Host", "HostCall", "MockHost", "RefValue", "allow_all"]],
     ["modules", ["DictLoader", "DirectoryLoader"]],
-    ["extension", ["Provider", "Cell", "Reader", "Writer", "END", "Bytes", "RetainedLog"]], ["show", ["show"]]];
+    ["extension", ["Provider", "LisseProvider", "Cell", "Reader", "Writer", "END", "Bytes", "RetainedLog"]], ["show", ["show"]]];
   for (const [mod, names] of later)
     for (const n of names) if (L[mod] && L[mod][n] !== undefined) api[n] = L[mod][n];
   L.init = { standard_env, machine, evaluate, run, parse, _load_prelude };

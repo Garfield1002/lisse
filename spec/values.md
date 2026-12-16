@@ -41,6 +41,9 @@ at least once. No other keys.
 | a plan | `{"$extension": N}` (§4) |
 | a shared value | `{"$shared": i}` |
 
+A **Pure** (the context-free `pure([])` of an empty `traverse`, spec/dictionaries.md §2) has no encoding: encoding
+one is the fault `unencodable`; resolve it first (`Extension.map(m, f)`, `sequence(xs, Option)`).
+
 **Reserved keys.** A JSON object with a key starting with `$` is an encoded special value: it must be exactly one of
 the markers above, with exactly the keys shown. An ordinary record with such a key is escaped with `$record` (whose
 content is an ordinary record again, so `{"$record": {"$record": 1}}` is the record with the one key `$record`).

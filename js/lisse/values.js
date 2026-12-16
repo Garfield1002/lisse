@@ -174,6 +174,20 @@
   Extension.KIND = Extension.prototype.KIND = "extension";
   Extension.DESCRIBE = Extension.prototype.DESCRIBE = "Extension";
 
+  class Pure {
+    /* pure(value) in a context not known yet: what `traverse` and `sequence` give for an empty list when no
+       dictionary is passed (spec/dictionaries.md §2). Every dictionary operation of the library, a do block's binding
+       and the executor resolve it with the dictionary they work in (`d.pure(value)`), so it stands for that
+       dictionary's pure wherever it meets one; a user's dictionary called directly receives it as it is. */
+    constructor(value) { this.value = value; }
+
+    equal_parts(other) { return other instanceof Pure ? [[this.value, other.value]] : false; }
+
+    toString() { return "<pure>"; }
+  }
+  Pure.KIND = Pure.prototype.KIND = "pure";
+  Pure.DESCRIBE = Pure.prototype.DESCRIBE = "Pure";
+
   // An identifier no enclosing binder binds, in a prepared AST (core.js exports it; Python's core.Global, a str
   // subclass). Defined here so dumps can write it as its name, as Python's json does for the str subclass.
   class Global {
@@ -541,7 +555,7 @@
 
   L.values = {
     RUNNING, poll_now, SAFE, MAX_FLOAT_INT, QUOTE_MAX, FATAL, Fault, ValueError, quote, NOPAY, Tagged, NONE, ABSENT, Param, Closure,
-    Native, Partial, FUNCTIONS, is_function, Extension, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
+    Native, Partial, FUNCTIONS, is_function, Extension, Pure, Global, kind, describe, is_num, is_int, norm, numstr, well_formed,
     NO_EQUALITY, SHARED, equal, dumps, DuplicateKey, loads, _Lit,
     // JS helpers (no Python counterpart): code-point strings and ordering
     cp_compare, cp_len, cp_array, cp_slice, has_lone_surrogate, sorted_keys, is_plain_object, json_str, type_name,

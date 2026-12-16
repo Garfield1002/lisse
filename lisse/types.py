@@ -378,7 +378,7 @@ def _call_params(value, params_of):
     one record, not one argument per field: one parameter, required when a field still is (0 or 1 arguments)."""
     from .values import Partial
     base = value.fn if type(value) is Partial else value
-    if hasattr(base, "field_types"):
+    if hasattr(base, "field_types") or getattr(base, "open_record", False):
         return [("input", any(r for _, r in params_of(value)))]
     return params_of(value)
 
@@ -653,6 +653,9 @@ def _check_body(value, t, ctx, path):
             raise mismatch(ctx.label, t, value, path)
         return value
     if c == "Extension":
+        if k == "pure":             # a Pure checked as an Extension is one: its context is decided by the type
+            from .values import Extension
+            value, k = Extension(("pure", value.value)), "extension"
         if k != "extension":
             raise mismatch(ctx.label, t, value, path)
         if a[0].ctor == "Any":
@@ -710,8 +713,14 @@ def ref_ok(v, t):
     set of such resource types, taken from the host's domain when the type was made)."""
     if kind(v) != "ref":
         return False
-    iface, accepted = t.args
-    return iface is None or v.type == iface or v.type in accepted
+    iface, accepted = t.args[0], t.args[1]
+    if iface is None or v.type == iface or v.type in accepted:
+        return True
+    for short, alternatives in (t.args[2] if len(t.args) > 2 else ()):
+        if v.type == short:     # a short name two providers declare, one of them accepted here (spec/extension.md §5.1)
+            raise Fault("ambiguous", f"the resource type {quote(short)} is ambiguous: several providers declare it "
+                        f"(name one of {alternatives}; Ref<{iface}> expected)")
+    return False
 
 
 def conforms_gen(value, type_):

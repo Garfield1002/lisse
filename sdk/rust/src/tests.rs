@@ -1262,3 +1262,22 @@ fn canonicalize_and_parent_are_answered_at_any_time() {
         assert!(h.close().is_empty());
     }
 }
+
+#[test]
+fn composites_and_implements_any_in_the_manifest() {
+    let mut p = Provider::new("t.search", "search", "1");
+    p.composite(Composite::new("find", "x => extension.pure([x.of])").input("{of: Any, query: Str}").readonly()
+        .doc("search one resource"));
+    p.composite(Composite::new("plain", "x => extension.pure(x)"));
+    p.implements_any("std.fs:Listable", "std.search:Searchable", &[("search", "find")]);
+    let man = p.manifest();
+    assert_eq!(man.get("composites").unwrap(), &j(r#"[
+        {"name":"find","source":"x => extension.pure([x.of])","input":"{of: Any, query: Str}","output":null,
+         "readonly":true,"action":"t.search/find","doc":"search one resource"},
+        {"name":"plain","source":"x => extension.pure(x)","input":null,"output":null,"readonly":false,
+         "action":"t.search/plain","doc":""}]"#));
+    assert_eq!(man.get("implements_any").unwrap(), &j(r#"[{"source":"std.fs:Listable",
+        "interface":"std.search:Searchable","operations":{"search":"find"}}]"#));
+    let bare = Provider::new("t.b", "b", "1").manifest();
+    assert!(bare.opt("composites").is_none() && bare.opt("implements_any").is_none());
+}

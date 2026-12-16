@@ -51,8 +51,107 @@ class Availability(unittest.TestCase):
         # an input the policy reads isn't given yet: its failure (a deny) says nothing
         self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}',
                                  policy='r => if r.args.tag == "a" then auth.allow else auth.deny'), "unknown")
-        # any deny, while an input is still to be given: the deny may come from that input's absence
-        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}', policy="auth.deny_all"), "unknown")
+        # a policy failing on anything else while an input is still to be given: unknown too
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}', policy='r => r.args.nope'), "unknown")
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}', policy='r => 3'), "unknown")
+
+    def test_explicit_deny_with_inputs_pending(self):
+        # U8: a policy that answers deny on what is known refused, whatever is still to be given
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}', policy="auth.deny_all"), "denied")
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza")}',
+                                 policy='r => if r.action == "notes.tag" then auth.deny else auth.allow'), "denied")
+        # without inputs pending, a failing policy still denies (fail closed)
+        self.assertEqual(self.av('notes.read @ {of: ref("Note", "pizza")}', policy='r => r.args.nope'), "denied")
+
+    def test_explicit_deny_audited_once(self):
+        rt, ctx, _ = world('r => r.args.tag')
+        audits = []
+        rt.audit = audits.append
+        rt.execute(rt.run('ux.availability(ux.action({title: "A", effect: notes.tag @ {of: ref("Note", "pizza")}}))'),
+                   context=ctx)
+        self.assertEqual([(a["decision"], a["hypothetical"]) for a in audits], [("deny", True)])
+
+
+class Requires(unittest.TestCase):
+    """U7: an action whose effect can't be judged ahead says what it requires."""
+    FN = '(t: Str) => notes.tag({of: ref("Note", "pizza"), tag: t})'
+
+    def av(self, requires, effect=FN, policy=POLICY, values=None):
+        rt, ctx, log = world(policy)
+        src = f"ux.availability(ux.action({{title: 'A', effect: {effect}, requires: {requires}}})"
+        src += f", {values})" if values else ")"
+        r = rt.execute(rt.run(src), context=ctx)
+        self.assertEqual(log, [], "availability never runs anything")
+        return r.tag
+
+    def test_judged_in_place_of_a_function(self):
+        self.assertEqual(self.av('notes.read @ {of: ref("Note", "pizza")}'), "allowed")
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza"), tag: "x"}'), "ask")
+        self.assertEqual(self.av('notes.delete @ {of: ref("Note", "pizza")}'), "denied")
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza"), tag: "secret"}'), "denied")
+
+    def test_a_list_takes_the_strictest(self):
+        r, t, d = ('notes.read @ {of: ref("Note", "pizza")}', 'notes.tag @ {of: ref("Note", "pizza"), tag: "x"}',
+                   'notes.delete @ {of: ref("Note", "pizza")}')
+        self.assertEqual(self.av(f"[{r}, {t}]"), "ask")
+        self.assertEqual(self.av(f"[{t}, {d}, {r}]"), "denied")
+        self.assertEqual(self.av(f"[{r}]"), "allowed")
+        self.assertEqual(self.av("[]"), "allowed")
+        self.assertEqual(self.av(f"[{r}, notes.read]"), "unknown")         # a requirement whose target is unbound
+
+    def test_a_judgeable_effect_wins(self):
+        self.assertEqual(self.av('notes.delete @ {of: ref("Note", "pizza")}',
+                                 effect='notes.read @ {of: ref("Note", "pizza")}'), "allowed")
+        # judged with values: the known invocation decides, requires isn't consulted
+        self.assertEqual(self.av('notes.read @ {of: ref("Note", "pizza")}', values='{t: "secret"}'), "denied")
+
+    def test_with_values_when_still_unknown(self):
+        # the plan reads first, then tags: the tag is known only once it runs
+        effect = ('(t: Str) => Extension.flat_map(notes.tags({of: ref("Note", "pizza")}), '
+                  '_ => notes.tag({of: ref("Note", "pizza"), tag: t}))')
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza"), tag: "x"}', effect=effect,
+                                 values='{t: "y"}'), "ask")
+        self.assertEqual(self.av('[]', effect=effect, values='{t: "y"}'), "allowed")
+
+    def test_contract(self):
+        rt, ctx, _ = world("auth.allow_all")
+        for bad in ('5', '"notes.read"', '[x => x]', '[notes.read @ {of: ref("Note", "pizza")}, 1]'):
+            with self.assertRaises(lisse.Fault) as cm:
+                rt.execute(rt.run(f"ux.action({{title: 'A', effect: {self.FN}, requires: {bad}}})"), context=ctx)
+            self.assertEqual(cm.exception.code, "contract", bad)
+
+    def test_view_and_frontend_elevate(self):
+        asked = []
+        rt, ctx, log = world(POLICY, approve=lambda r: (asked.append(r), True)[1])
+        e = rt.run('ux.group({title: "G", children: [ux.action({title: "Tag", effect: ' + self.FN +
+                   ', requires: notes.tag @ {of: ref("Note", "pizza"), tag: "x"}}),'
+                   ' ux.action({title: "Plain", effect: ' + self.FN + '})]})')
+        v = rt.execute(rt.run("ux.view(e)", {"e": e}), context=ctx)
+        self.assertEqual([c["availability"].tag for c in v["children"].value], ["ask", "unknown"])
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(ux.cli(rt, ctx, e, ["tag", "work"], out=out, err=err), 0, err.getvalue())
+        self.assertEqual(len(asked), 1)
+        self.assertIn("notes.tag pizza work", " ".join(log))
+
+    def test_inputs_that_reveal_a_refusal_win(self):
+        # the view says ask (requires); with its inputs the invocation is known and refused: denied, nothing asked
+        rt, ctx, log = world(POLICY, approve=lambda r: True)
+        a = rt.run('ux.action({title: "Tag", effect: (t: Str) => notes.tag({of: ref("Note", "pizza"), tag: t}), '
+                   'requires: notes.tag @ {of: ref("Note", "pizza"), tag: "x"}})')
+        fe = ux.Frontend(rt, ctx, a)
+        view = fe.view(a, [])
+        self.assertEqual(view["availability"].tag, "ask")
+        self.assertEqual(fe.elevation(a, view, {"t": "secret"}), "denied")
+        self.assertEqual(fe.elevation(a, view, {"t": "fine"}), "ask")
+        self.assertEqual(log, [])
+
+    def test_guest_sees_disabled(self):
+        guest = 'r => if r.action == "notes.read" then auth.allow else auth.deny'
+        self.assertEqual(self.av('notes.tag @ {of: ref("Note", "pizza"), tag: "x"}', policy=guest), "denied")
+        # without requires the same action reads unknown (U7's gap)
+        rt, ctx, _ = world(guest)
+        self.assertEqual(rt.execute(rt.run(f"ux.availability(ux.action({{title: 'A', effect: {self.FN}}}))"),
+                                    context=ctx).tag, "unknown")
 
     def test_unknown_reference_reads_as_denied(self):
         rt, ctx, log = world("auth.allow_all")
@@ -292,6 +391,101 @@ class Review(unittest.TestCase):
         self.assertEqual(fe.parse_input({"name": "x", "type_name": "Any"}, "[1, 2]"), [1, 2])
         self.assertTrue(ux.parse_args(["a", "--yes"]).yes)
         self.assertFalse(ux.parse_args(["a", "--tag", "--yes"]).yes)        # a value, not the flag
+
+
+def typed_world(policy="auth.allow_all", node=None):
+    """The notes world with an experience for Note (std.ux:Experience) registered as a composite."""
+    rt, ctx, log = world(policy)
+    q = lisse.Provider("org.example.noteux", namespace="noteux")
+    q.composites = {"node": node or ('a => Extension.map(notes.read({of: a.of}), n => ux.group({id: a.of.ref, '
+                                     'title: "Note: " + n.title, children: [ux.information({title: "Text", value: n.text}), '
+                                     'ux.action({title: "Delete", effect: notes.delete @ {of: a.of}})]}))')}
+    q.implements("notes:Note", "std.ux:Experience", {"node": "node"})
+    rt.register(q)
+    return rt, ctx, log
+
+
+class ForType(unittest.TestCase):
+    """ux.for: a resource's node from its type's std.ux:Experience; collections whose items are Extensions."""
+    COLL = ('ux.collection({title: "C", items: map(["pizza", "q3-budget"], x => ref("Note", x)), key: r => r.ref, '
+            'item: r => ux.for(r, r => ux.information({title: "plain " + r.ref, value: 0}))})')
+
+    def x(self, rt, ctx, src, **v):
+        return rt.execute(rt.run(src, v), context=ctx)
+
+    def test_registered_node(self):
+        rt, ctx, log = typed_world()
+        n = self.x(rt, ctx, 'ux.for(ref("Note", "pizza"))')
+        self.assertEqual(ux_title(n), "Note: Pizza dough")
+        self.assertEqual(log, ["notes.read pizza"])
+
+    def test_fallback_and_no_fallback(self):
+        rt, ctx, _ = world("auth.allow_all")
+        n = self.x(rt, ctx, 'ux.for(ref("Note", "pizza"), r => ux.information({title: "plain", value: r.ref}))')
+        self.assertEqual(ux_title(n), "plain")
+        n = self.x(rt, ctx, 'ux.for(ref("Note", "pizza"), r => Extension.pure(ux.information({title: "later", value: 1})))')
+        self.assertEqual(ux_title(n), "later")
+        with self.assertRaises(lisse.Fault) as cm:
+            self.x(rt, ctx, 'ux.for(ref("Note", "pizza"))')
+        self.assertEqual(cm.exception.code, "no_implementation")
+
+    def test_failing_node_is_not_the_fallback(self):
+        rt, ctx, _ = typed_world()
+        with self.assertRaises(lisse.Fault) as cm:
+            self.x(rt, ctx, 'ux.for(ref("Note", "gone"), r => ux.information({title: "plain", value: 0}))')
+        self.assertEqual(cm.exception.code, "not_found")
+
+    def test_not_a_node(self):
+        rt, ctx, _ = typed_world(node="a => Extension.pure(42)")
+        with self.assertRaises(lisse.Fault) as cm:
+            self.x(rt, ctx, 'ux.for(ref("Note", "pizza"))')
+        self.assertIn(cm.exception.code, ("type", "contract"))
+
+    def test_collection_items_view_locate_page(self):
+        rt, ctx, _ = typed_world()
+        its = self.x(rt, ctx, f'Extension.map(ux.items({self.COLL}), xs => map(xs, i => [i.key, ux.body(i.node).title]))')
+        self.assertEqual(its, [["pizza", "Note: Pizza dough"], ["q3-budget", "Note: Q3 budget"]])
+        v = ux.plain(self.x(rt, ctx, f"ux.view({self.COLL}, 3)"))
+        item = v["items"]["value"]["value"][0]["view"]
+        self.assertEqual([c["id"] for c in item["children"]["value"]], ["text", "delete"])
+        self.assertEqual(item["children"]["value"][1]["availability"], {"$tag": "allowed"})
+        n = self.x(rt, ctx, f'ux.locate({self.COLL}, ["pizza", "text"])')
+        self.assertEqual(ux_title(n), "Text")
+        pg = self.x(rt, ctx, f'ux.page({self.COLL}, {{sort: {{by: "text", descending: true}}, columns: ["text"], limit: 1}})')
+        self.assertEqual((pg["total"], [i["key"] for i in pg["items"]]), (2, ["pizza"]))
+
+    def test_without_experience_items_fall_back(self):
+        rt, ctx, _ = world("auth.allow_all")
+        its = self.x(rt, ctx, f'Extension.map(ux.items({self.COLL}), xs => map(xs, i => ux.body(i.node).title))')
+        self.assertEqual(its, ["plain pizza", "plain q3-budget"])
+
+    def test_item_extensions_read_only(self):
+        rt, ctx, log = world("auth.allow_all")
+        v = ux.plain(self.x(rt, ctx, 'ux.view(ux.collection({title: "C", items: ["pizza"], key: x => x, item: x => '
+                                     'Extension.map(notes.delete({of: ref("Note", x)}), _ => ux.information({title: "X", value: 1}))}))'))
+        self.assertEqual(v["items"]["value"]["value"]["code"], "denied")
+        self.assertEqual(log, [])
+
+    def test_item_extension_keys_rule(self):
+        rt, ctx, _ = typed_world()
+        with self.assertRaises(lisse.Fault) as cm:          # an Extension giving a node with an action needs a key
+            self.x(rt, ctx, 'ux.items(ux.collection({title: "C", items: [ref("Note", "pizza")], item: r => ux.for(r)}))')
+        self.assertEqual(cm.exception.code, "ux")
+
+    def test_frontend_acts_on_a_typed_item(self):
+        rt, ctx, log = typed_world('r => if r.action == "notes.delete" then auth.ask else auth.allow')
+        asked = []
+        ctx = rt.create_context("alice", 'r => if r.action == "notes.delete" then auth.ask else auth.allow',
+                                approve=lambda r: (asked.append(r), True)[1])
+        e = rt.run(self.COLL)
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(ux.cli(rt, ctx, e, ["pizza", "delete"], out=out, err=err), 0, err.getvalue())
+        self.assertIn("notes.delete pizza", log)
+        self.assertEqual(len(asked), 1)
+
+
+def ux_title(n):
+    return n.value["title"]
 
 
 if __name__ == "__main__":

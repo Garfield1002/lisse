@@ -1,0 +1,37 @@
+// Archives as folders (Dolphin opens a .zip or a .tar.gz like a folder, through KIO/Ark): a file whose name says it
+// is an archive gets "Open as folder" (its members, in the generic tree browser, features/tree.lis) and "Extract
+// here" (cu.cp_r). Both go through the explicit conversion `resource.convert(r, "Archive")` (cu-archive reads any
+// cu.content:Openable resource as an archive): a File here, a Member for an archive inside an archive, the same code.
+// Nothing here names a provider's operation.
+
+let SUFFIXES = [".tar.gz", ".tgz", ".tar", ".zip"];
+let is_archive = name => any(SUFFIXES, s => ends_with(lower(name), s));
+
+// the name without its archive suffix ("pkg.tar.gz" -> "pkg"): Lisse has no substring, so the suffix is split off
+let stem = name => match find(SUFFIXES, x => ends_with(lower(name), x)) {
+  some(x) => (let parts = split(name, ".");
+              let kept = join(take(parts, len(parts) - (len(split(x, ".")) - 1)), ".");
+              if kept == "" then name + ".d" else kept),
+  none => name + ".d"
+};
+
+// the conversion, run when read (an experience's nodes are built before anything runs, so the node holds the
+// Extension, not the Archive reference)
+let archive_of = r => resource.convert(r, "Archive");
+
+// an archive's members as a folder; a member that is an archive opens the same way, at any depth
+letrec nested = e => if e.kind == "file" && is_archive(e.name) then [open_as_folder(e.ref, e.name)] else []
+and open_as_folder = (r, name) => ux.override(features.tree.browse(archive_of(r), "archive", "Open as folder",
+  {file: nested}), [], {icon: "package", description: "the members of " + name});
+
+// extract the archive r into a new folder `name` of the folder `dir`: cu.cp_r from the converted archive into any
+// cu.tree:Creatable (cu-fs here), streamed member by member; gives {files, dirs, skipped, errors}
+let extract = (r, dir, name) => Extension.flat_map(archive_of(r), a => cu.cp_r(a, dir, name));
+
+let file = (dir, e, root) => if e.kind != "file" || !is_archive(e.name) then [] else [
+  open_as_folder(e.ref, e.name),
+  ux.action({id: "extract-here", title: "Extract here", description: "into a new folder next to the archive",
+             effect: (name: Str) => extract(e.ref, ref("File", dir), name),
+             requires: [fs.get @ {of: e.ref}, fs.mkdir_in @ {of: ref("File", dir), name: stem(e.name)}],
+             inputs: {name: {title: "Folder", default: stem(e.name)}}, hints: {result: "kv"}})
+];

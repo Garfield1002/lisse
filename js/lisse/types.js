@@ -401,7 +401,7 @@
   // with one record, not one argument per field: one parameter, required when a field still is (0 or 1 arguments).
   function _call_params(value, params_of) {
     const base = value instanceof L.values.Partial ? value.fn : value;
-    if (base !== null && typeof base === "object" && typeof base.field_types === "function") {
+    if (base !== null && typeof base === "object" && (typeof base.field_types === "function" || base.open_record)) {
       return [["input", params_of(value).some(p => p[1])]];
     }
     return params_of(value);
@@ -713,6 +713,8 @@
       return value;
     }
     if (c === "Extension") {
+      if (k === "pure")            // a Pure checked as an Extension is one: its context is decided by the type
+        return yield* _check_body(new L.values.Extension(["pure", value.value]), t, ctx, path);
       if (k !== "extension") throw mismatch(ctx.label, t, value, path);
       if (a[0].ctor === "Any") return value;
       // a higher-order contract, like Fn: the result is checked when the plan runs
@@ -761,8 +763,12 @@
     /* Ref<I>: a resource reference whose type is I or, by the host's declared metadata, implements I (the frozen
        set of such resource types, taken from the host's domain when the type was made). */
     if (kind(v) !== "ref") return false;
-    const [iface, accepted] = t.args;
-    return iface === null || v.type === iface || in_set(accepted, v.type);
+    const [iface, accepted, amb] = t.args;
+    if (iface === null || v.type === iface || in_set(accepted, v.type)) return true;
+    if (amb && amb.has(v.type))     // a short name two providers declare, one of them accepted here (spec/extension.md §5.1)
+      throw new Fault("ambiguous", `the resource type ${quote(v.type)} is ambiguous: several providers declare it ` +
+        `(name one of ${amb.get(v.type)}; Ref<${iface}> expected)`);
+    return false;
   }
 
   function* conforms_gen(value, type_) {

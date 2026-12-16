@@ -134,7 +134,9 @@ class Modules:
     def __init__(self, loader, reserved, evaluate, poll=None):
         if not callable(loader):
             raise TypeError("modules: a loader is a callable name -> source | envelope | None")
+        import threading
         self.loader = loader
+        self.lock = threading.RLock()    # the runtime holds it while finding and loading (threads: each loads once)
         self.reserved = reserved
         self.evaluate = evaluate
         self.poll = poll

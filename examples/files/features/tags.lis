@@ -1,0 +1,50 @@
+// Tags, ratings and comments, like Dolphin's Information panel and its tags:/ place: a thin experience over the
+// shared module `tagging` (coreutils/lib/tagging.lis), which works for any reference. Files keep their metadata in
+// the extended attributes Dolphin uses (providers/meta.py implements std.meta:Tagged and TagIndex for File); other
+// types go to the generic sidecar store. All this module adds is what is about files:
+//   file:   tagging.panel (Tags, Rating, Comment and their actions), "Add tag" offering the tags in use under root
+//   folder: Tag / Untag files matching a glob (Lisse UX has no selection): fs.find, then tagging.add_all
+//   root:   tagging.browser over the root, each item being the explorer's own node for the file (`open`)
+
+let top = root => ref("File", root);
+
+let file = (dir, e, root) => tagging.panel(e.ref, some(tagging.in_use(top(root))));
+
+// the files under path whose name matches a glob (fs.find's * and ?)
+let files_matching = (path, pattern) => Extension.map(fs.find({of: ref("File", path), name: pattern}),
+  found => map(filter(found.items, x => x.kind == "file"), x => x.ref));
+
+let folder = (path, root) => [
+  ux.action({title: "Tag files matching", description: "every file under this folder whose name matches (* and ?)",
+             effect: (pattern: Str, tag: Str) => Extension.flat_map(files_matching(path, pattern),
+               rs => tagging.add_all(rs, tag)), confirm: true,
+             inputs: {pattern: {title: "Names", default: "*"}, tag: {title: "Tag", options: tagging.in_use(top(root))}},
+             hints: {result: "table"}}),
+  ux.action({title: "Untag files matching", effect: (pattern: Str, tag: Str) => Extension.flat_map(
+               files_matching(path, pattern), rs => tagging.remove_all(rs, tag)), confirm: true,
+             inputs: {pattern: {title: "Names", default: "*"}, tag: {title: "Tag", options: tagging.in_use(top(root))}},
+             hints: {result: "table"}})
+];
+
+// the dirname of a path relative to root, as an absolute path (what experience.file wants as `dir`)
+let dir_of = (root, rel) => (let parts = split(rel, "/");
+  if len(parts) == 1 then root else root + "/" + join(take(parts, len(parts) - 1), "/"));
+
+// the explorer's own node for a found file or folder, re-identified as "open" (its id is its name, which could
+// collide with a sibling's): there is no "go to" link in Lisse UX, so the node is embedded where it is found
+let opened = (root, f) => (
+  let n = if f.kind == "dir" then experience.folder(f.ref.ref, f.name, [], root)
+          else experience.file(dir_of(root, f.path), {ref: f.ref, name: f.name, kind: "file"}, [], root);
+  let b = ux.body(n);
+  ux.group({id: "open", title: "Open " + f.name, icon: b.icon, children: b.children}));
+
+// a file found under root (meta.tagged gives path, name and kind); anything else (an archive entry tagged in the
+// store) gets its type's own node (ux.for), else tagging's generic node
+let found = root => e => if !has(e, "path") then tagging.typed_node(e)
+  else ux.group({id: e.path, title: e.path, icon: if e.kind == "dir" then "folder" else "file", children: [
+    ux.information({title: "Tags", value: e.tags, hints: {format: "chips"}}),
+    ux.information({title: "Rating", value: e.rating, hints: {format: "rating"}}),
+    ux.information({title: "Path", value: e.path}),
+    opened(root, e)]});
+
+let root = root => [tagging.browser(top(root), {node_for: found(root), columns: ["path", "tags", "rating"]})];

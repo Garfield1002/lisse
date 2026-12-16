@@ -131,6 +131,25 @@ class Extension:
         return f"<plan {self.node[0]}>"
 
 
+class Pure:
+    """pure(value) in a context not known yet: what `traverse` and `sequence` give for an empty list when no
+    dictionary is passed (spec/dictionaries.md §2). Every dictionary operation of the library, a do block's binding
+    and the executor resolve it with the dictionary they work in (`d.pure(value)`), so it stands for that
+    dictionary's pure wherever it meets one; a user's dictionary called directly receives it as it is."""
+    KIND = "pure"
+    DESCRIBE = "Pure"
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self):
+        return f"<pure {self.value!r}>"
+
+    def equal_parts(self, other):
+        return [(self.value, other.value)] if type(other) is Pure else False
+
+
 def kind(v):
     if v is None:
         return "null"

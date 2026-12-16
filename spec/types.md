@@ -11,7 +11,7 @@ There is no static checker yet (D14): nothing here claims a guarantee establishe
 | `List(T)`, `Map(T)`, `Option(T)`, `Known(T)`, `Result(T, E)` | constructed types (surface `List<T>`) |
 | `Tuple(A, B, ...)` | a list of exactly those types |
 | `Record(fields, {optional?: [names], open?: Bool})` | a record type; closed unless `open` |
-| `Union(A, B, ...)` | the first alternative that checks |
+| `Union(A, B, ...)` | the first alternative that checks (surface `A \| B`, in a type or an expression) |
 | `Tag(name, T?)` | a tagged value with that tag (and a payload of `T`, or none) |
 | `Fn(params, returns)` | a function type; `params` a list of types (surface `(A, B) -> R`, `Fn<A, R>`) |
 | `refine(T, p)` | the values of `T` for which the pure predicate `p` gives `true` |
@@ -29,6 +29,11 @@ carry their computational dictionary as members (`Option.pure`, `List.flat_map`)
 type constructor (its default); `null` (the Null type); a **record whose values stand for types** (a closed record
 type: `{x: Int, y: Int}`); a **list** of them (a tuple type). Records and lists stay ordinary values everywhere else
 (D10). Surface sugar `{a: Int, b?: Str, ...}` is `Record({a: Int, b: Str}, {optional: ["b"], open: true})`.
+
+**Absent and null are different.** `b?: T` lets the field be absent; `b: T | Null` lets it be `null` but requires
+it; `b?: T | Null` allows both. A nullable type does not make a field optional: records tell an absent field from a
+null one everywhere (`has`, patterns, equality), so a type does too. Type strings given by embedders and providers
+(`input: "{a: Str | Null}"`) are Lisse expressions, so they read the same way.
 
 ## 2. Contracts
 

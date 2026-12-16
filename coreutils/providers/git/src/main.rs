@@ -495,7 +495,7 @@ fn main() {
 
     let g = git.clone();
     p.effect(
-        Effect::new("list", "{of: Ref<Entry>}", "List<{ref: Any, name: Str, kind: Str}>").action("tree.read")
+        Effect::new("list", "{of: Ref<Entry>}", "List<{ref: Any, name: Str, kind: Str}>").action("tree.read").readonly()
             .target("of").doc("A folder's entries, sorted by name."),
         move |_ctx, args| {
             let id = args.get("of")?.ref_id()?.to_string();
@@ -510,7 +510,7 @@ fn main() {
     );
     let g = git.clone();
     p.effect(
-        Effect::new("files", "{of: Ref<Commit>}", "List<{ref: Any, name: Str, kind: Str}>").action("tree.read")
+        Effect::new("files", "{of: Ref<Commit>}", "List<{ref: Any, name: Str, kind: Str}>").action("tree.read").readonly()
             .target("of").doc("A commit's top-level files and folders (its root tree)."),
         move |_ctx, args| {
             let c = commit_id(args.get("of")?.ref_id()?)?;
@@ -522,7 +522,7 @@ fn main() {
     let g = git.clone();
     p.effect(
         Effect::new("stat", "{of: Ref<Entry>}", "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}")
-            .action("entry.read").target("of").doc("What an entry is. modified is unknown: git keeps no file times."),
+            .action("entry.read").readonly().target("of").doc("What an entry is. modified is unknown: git keeps no file times."),
         move |_ctx, args| {
             let id = args.get("of")?.ref_id()?.to_string();
             let (c, p) = entry_id(&g, &id)?;
@@ -540,7 +540,7 @@ fn main() {
     let g = git.clone();
     p.effect(
         Effect::new("commit_stat", "{of: Ref<Commit>}", "{kind: Str, size: Known<Int>, modified: Known<Num>, name: Str}")
-            .action("entry.read").target("of").doc("A commit as a folder: modified is its committer time."),
+            .action("entry.read").readonly().target("of").doc("A commit as a folder: modified is its committer time."),
         move |_ctx, args| {
             let c = commit_id(args.get("of")?.ref_id()?)?;
             g.need_commit(&c)?;
@@ -556,7 +556,7 @@ fn main() {
     );
     let g = git.clone();
     p.effect(
-        Effect::new("open", "{of: Ref<Entry>}", "Any").action("content.read").target("of")
+        Effect::new("open", "{of: Ref<Entry>}", "Any").action("content.read").readonly().target("of")
             .doc("A file's bytes, as a stream of Bytes chunks."),
         move |_ctx, args| {
             let id = args.get("of")?.ref_id()?.to_string();
@@ -573,7 +573,7 @@ fn main() {
     );
     let g = git.clone();
     p.effect(
-        Effect::new("get", "{of: Ref<Entry>}", "Str").action("content.read").target("of")
+        Effect::new("get", "{of: Ref<Entry>}", "Str").action("content.read").readonly().target("of")
             .doc("A small file's text (UTF-8, at most 1 MiB)."),
         move |_ctx, args| {
             let id = args.get("of")?.ref_id()?.to_string();
@@ -595,7 +595,7 @@ fn main() {
     p.effect(
         Effect::new("show", "{of: Ref<Commit>}",
                     "{author: Str, time: Num, message: Str, parents: List<Ref<Commit>>}")
-            .action("content.read").target("of").doc("A commit's author, committer time, message and parents."),
+            .action("content.read").readonly().target("of").doc("A commit's author, committer time, message and parents."),
         move |_ctx, args| {
             let c = commit_id(args.get("of")?.ref_id()?)?;
             g.need_commit(&c)?;
@@ -618,7 +618,7 @@ fn main() {
     );
     let g = git.clone();
     p.effect(
-        Effect::new("log", "{of: Ref<Commit>, n: Int}", "List<{ref: Ref<Commit>, title: Str}>").action("content.read")
+        Effect::new("log", "{of: Ref<Commit>, n: Int}", "List<{ref: Ref<Commit>, title: Str}>").action("content.read").readonly()
             .target("of").doc("A commit and its ancestors, newest first: only those the context may read (each \
                                ancestor is asked about before its title is read)."),
         move |ctx, args| {
@@ -654,7 +654,7 @@ fn main() {
     );
     let g = git.clone();
     p.effect(
-        Effect::new("search", "{query: Str}", "List<{ref: Any, title: Str}>").action("search").domain()
+        Effect::new("search", "{query: Str}", "List<{ref: Any, title: Str}>").action("search").readonly().domain()
             .doc("Commit messages (the newest 1000 from HEAD) and HEAD's files containing the query (plain text, \
                   case-sensitive), among those this context may read: nothing else is read."),
         move |ctx, args| {

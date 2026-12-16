@@ -76,6 +76,28 @@ print(len(rt.execute(plan, context=clients[<span class="s">&quot;careful&quot;</
   <span class="k">match</span> result { ok(_) =&gt; <span class="s">&quot;tagged&quot;</span>, err(e) =&gt; <span class="s">&quot;skipped: &quot;</span> + e.code }
 }
 <span class="c">// =&gt; &quot;skipped: denied&quot;</span></code></pre>
+<h2 id="who-checks-what">Who checks what</h2>
+<p>The host decides every operation a program reaches, <strong>before</strong> the operation runs, on what the operation declares: its action and its targets (<code>authorization={&quot;action&quot;: &quot;tag&quot;, &quot;target&quot;: &quot;of&quot;}</code>). A provider never sees a call its policy refused, and needn't check the declared targets again. Everything else is the provider's job:</p>
+<ul><li><strong>Resources it reaches by itself.</strong> A domain operation (a search, a listing) names no target: it must ask <code>ctx.allows(action, ref)</code> for each resource it looks at, and skip the ones refused (<a href="providers.html">domains</a>). The same goes for secondary accesses, such as a file system provider following a link to another file.</li><li><strong>Calls it makes on the program's behalf.</strong> <code>ctx.invoke(...)</code> is decided for the caller, like a step of the program. A provider acting with its own authority needs a grant (<code>runtime.grant</code>).</li><li><strong>Its own data's rules.</strong> Validation, quotas and the meaning of its ids: the policy only sees references.</li></ul>
+<p>An approval (<code>sudo</code>) covers the <code>ask</code> steps of one computation: the ones listed in the request, and the ones that only appear while it runs (<code>request[&quot;effects&quot;][&quot;dynamic&quot;]</code>), such as the tags above. It never turns a <code>deny</code> into an <code>allow</code>, and it doesn't show the calls a provider will make inside an operation.</p>
+<h2 id="partial-writes">Partial writes</h2>
+<p>A program isn't a transaction. Each step runs when it is reached and is decided then; a later refusal stops the program, but <strong>the steps before it stay done</strong>. Here the <code>private</code> client may tag any note but <code>offsite</code>:</p>
+<pre class="code python"><code><span class="k">import</span> lisse
+<span class="k">from</span> examples.tour.demo <span class="k">import</span> runtime
+
+rt, clients = runtime()
+plan = rt.run(<span class="s">&#x27;&#x27;</span>&#x27;do {
+  _ &lt;- notes.tag({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;q3&quot;</span>), tag: <span class="s">&quot;review&quot;</span>});
+  _ &lt;- notes.tag({of: ref(<span class="s">&quot;Note&quot;</span>, <span class="s">&quot;offsite&quot;</span>), tag: <span class="s">&quot;review&quot;</span>});
+  notes.find({tag: <span class="s">&quot;review&quot;</span>})
+}<span class="s">&#x27;&#x27;</span>&#x27;)
+<span class="k">try</span>:
+    rt.execute(plan, context=clients[<span class="s">&quot;private&quot;</span>])
+<span class="k">except</span> lisse.<span class="y">Fault</span> <span class="k">as</span> f:
+    print(f.code)                                                    <span class="c"># -&gt; denied</span>
+print(lisse.show(rt.execute(rt.run(<span class="s">&#x27;notes.find({tag: &quot;review&quot;})&#x27;</span>), context=clients[<span class="s">&quot;alice&quot;</span>])))
+<span class="c"># -&gt; [ref(&quot;Note&quot;, &quot;q3&quot;)]</span></code></pre>
+<p>The first tag stayed. To avoid surprises: check what a program will do before running it (<code>rt.inspect(plan)</code>, or <code>ux.availability</code> in an experience), order the writes so that a refusal comes before them, handle refusals with <code>attempt</code>, or make operations idempotent so that running the program again is safe. Lisse has no rollback.</p>
 <h2 id="change-your-mind-revoking">Change your mind: revoking</h2>
 <p><code>context.set_policy(new_policy)</code> applies from the next decision, including steps of programs already running, streams already open and nested calls in flight.</p>
 <h2 id="limits">Limits</h2>

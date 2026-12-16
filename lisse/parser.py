@@ -29,8 +29,8 @@ ARITY = {"Type": 0, "Any": 0, "Null": 0, "Bool": 0, "Num": 0, "Int": 0, "Str": 0
 TYPE_NAMES = set(ARITY)
 KEYWORDS = {"let", "letrec", "and", "if", "then", "else", "match", "is", "true", "false", "null", "do", "strict"}
 CONSTANTS = {"true": True, "false": False, "null": None}
-BINARY = {"||": 3, "&&": 4, "==": 5, "!=": 5, "<": 6, "<=": 6, ">": 6, ">=": 6, "??": 7, "+": 8, "-": 8,
-          "*": 9, "/": 9, "%": 9}
+BINARY = {"||": 3, "&&": 4, "==": 5, "!=": 5, "<": 6, "<=": 6, ">": 6, ">=": 6, "|": 7, "??": 8, "+": 9, "-": 9,
+          "*": 10, "/": 10, "%": 10}
 LIB = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod", "==": "eq", "!=": "neq", "<": "lt",
        "<=": "lte", ">": "gt", ">=": "gte"}
 BLOCKED = {"lambda": "`_` inside `x => ...`: name the outer value instead of `_`",
@@ -540,7 +540,7 @@ class Parser:
         return ["if", c, a, self.try_lambda() or self.nested(self.ternary)]
 
     def binary(self, minp):
-        left = self.unary()
+        left, union = self.unary(), None       # union: the Union(...) node `A | B` built here, extended by `| C`
         while True:
             t = self.tok
             if t.kind == "name" and t.value == "is" and minp <= 5:
@@ -556,7 +556,12 @@ class Parser:
                 return left
             self.i += 1
             right = self.nested(self.binary, BINARY[t.value] + (t.value != "??"))     # ?? is right-associative
-            if t.value in ("&&", "||"):
+            if t.value == "|":                  # A | B | C is Union(A, B, C), as in a type
+                if left is union:
+                    union.append(right)
+                else:
+                    left = union = [self.lib("Union"), left, right]
+            elif t.value in ("&&", "||"):
                 right = ["if", right, True, False]
                 left = ["if", left, right, False] if t.value == "&&" else ["if", left, True, right]
             else:

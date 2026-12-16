@@ -1,0 +1,4 @@
+// A template for a feature module (files starting with _ are not discovered). See experience.lis for the hooks.
+let root = root => [ux.information({title: "Example", value: "added by features/_example.lis"})];
+let folder = (path, root) => [];
+let file = (dir, e, root) => [];
